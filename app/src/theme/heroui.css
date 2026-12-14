@@ -1,4 +1,4 @@
-/* Нативная тема HeroUI v3 + Tailwind CSS v4 (Meet 0.7.0, macOS 14+ / Windows 10+).
+/* Нативная тема HeroUI v3 + Tailwind CSS v4 (Meet 0.6.7, macOS 14+ / Windows 10+).
    Порядок слоёв гарантирует, что:
    1. `legacy-tokens` даёт только вспомогательные размеры/отступы/z-index/код-подсветку;
    2. `theme` — нативная светлая и тёмная тема HeroUI v3 + мост переменных для экранов Meet;

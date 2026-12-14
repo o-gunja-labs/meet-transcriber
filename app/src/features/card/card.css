@@ -37,7 +37,7 @@
 
 /* Строка под названием (0.6.1): одна строка текста без рамок — «дата · длительность · ● Категория ·
    знаки участников стопкой и имена». Кнопки — тихие, подложка только при наведении. */
-.card__meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; min-height: var(--control-sm); color: var(--ink-2); font-size: var(--text-sm); }
+.card__meta-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; min-height: var(--control-sm); color: var(--ink-2); font-size: var(--text-sm); }
 .card__meta { color: var(--ink-2); }
 .card__meta-dot { flex: none; color: var(--ink-3); }
 .btn.card__cat { max-width: 240px; padding: 0 6px; margin: 0 -6px; color: var(--ink-2); font-weight: 400; }

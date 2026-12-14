@@ -242,6 +242,11 @@ class _TrackStream:
         from gigaam.streaming import GigaAMStreaming
 
         self._stream = GigaAMStreaming(model, STREAM_CONTEXT_MS, word_timestamps=True)
+        # Двуглавая модель (v4) по умолчанию декодирует обе головы (e2e и raw),
+        # хотя _parts() берёт только e2e — отключаем лишний прогон raw на каждом тике.
+        decoders = getattr(self._stream, "_decoders", None)
+        if isinstance(decoders, dict) and "e2e" in decoders and len(decoders) > 1:
+            self._stream._decoders = {"e2e": decoders["e2e"]}
 
     @staticmethod
     def _parts(result) -> tuple[str, list]:

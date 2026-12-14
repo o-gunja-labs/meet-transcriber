@@ -1039,6 +1039,15 @@ class _TextPhase:
         self.run.bus.emit(events.TRANSCRIPT_TEXT, path=str(self.folder))
 
 
+def _unload_mlx() -> None:
+    """Освободить веса MLX Whisper в памяти перед тяжёлой MPS-диаризацией."""
+    import sys
+
+    mod = sys.modules.get("meet.mlx_asr")
+    if mod is not None:
+        mod.unload()
+
+
 def _transcribe_single(
     src: Path,
     speakers: int | None,
@@ -1057,7 +1066,10 @@ def _transcribe_single(
         stages.update(1)
         run.tracks = {"one": wav}
         stages.begin("asr")
-        segments = _recognize(wav, hotwords, run)
+        try:
+            segments = _recognize(wav, hotwords, run)
+        finally:
+            _unload_mlx()
         stages.update(1)
         _text_ready(run, [_unassigned(s) for s in _fix_terms(copy.deepcopy(segments), run, quiet=True)])
         align = _settle_align(align, run, stages)
@@ -1118,21 +1130,29 @@ def _transcribe_two_track(
         # распознавание, склейка дорожек и разбор микрофона видят выровненный
         # звук. Исходные дорожки не меняются.
         run.track_offset = _mic_offset(folder)
-        sys_wav = to_wav16k(sys_src, Path(td) / "sys16.wav", normalize=True)
-        stages.update(0.5)
-        mic_wav = to_wav16k(mic_src, Path(td) / "mic16.wav", offset_s=run.track_offset)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            sys_fut = pool.submit(to_wav16k, sys_src, Path(td) / "sys16.wav", normalize=True)
+            mic_fut = pool.submit(to_wav16k, mic_src, Path(td) / "mic16.wav", offset_s=run.track_offset)
+            sys_wav = sys_fut.result()
+            stages.update(0.5)
+            mic_wav = mic_fut.result()
         stages.update(1)
         _weigh_tracks(stages, sys_wav, mic_wav)
         run.tracks = {"sys": sys_wav, "mic": mic_wav}
         stages.begin("asr-sys")
-        sys_segs = _recognize(sys_wav, hotwords, run)
-        stages.update(1)
-        # Чем распознаны собеседники: выравнивание и латиница — по их движку, даже
-        # если на микрофоне GigaAM не вышла и дальше распознаёт Whisper.
-        sys_gigaam = run.gigaam
-        stages.begin("asr-mic")
-        mic_segs = _fix_terms(_recognize(mic_wav, hotwords, run), run)
-        stages.update(1)
+        try:
+            sys_segs = _recognize(sys_wav, hotwords, run)
+            stages.update(1)
+            # Чем распознаны собеседники: выравнивание и латиница — по их движку, даже
+            # если на микрофоне GigaAM не вышла и дальше распознаёт Whisper.
+            sys_gigaam = run.gigaam
+            stages.begin("asr-mic")
+            mic_segs = _fix_terms(_recognize(mic_wav, hotwords, run), run)
+            stages.update(1)
+        finally:
+            _unload_mlx()
         # Микрофонная дорожка — пока владелец машины (как его подписывать,
         # решает настройка, по умолчанию «Вы»); людей рядом с ним в комнате
         # отделит шаг mic-voices после диаризации.

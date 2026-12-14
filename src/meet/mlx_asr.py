@@ -147,7 +147,19 @@ def speech_chunks(audio, sr: int = SAMPLE_RATE) -> list[dict]:
 
 
 def _read(path: Path):
-    """Звук файла — float32, 16 кГц, моно (тем же декодером, что у faster-whisper)."""
+    """Звук файла — float32, 16 кГц, моно. Готовый WAV 16 кГц моно PCM16
+    читается напрямую через wave без PyAV; прочие форматы — через decode_audio."""
+    import wave
+
+    import numpy as np
+
+    try:
+        with wave.open(str(path), "rb") as wf:
+            if (wf.getframerate(), wf.getnchannels(), wf.getsampwidth()) == (SAMPLE_RATE, 1, 2):
+                pcm = np.frombuffer(wf.readframes(wf.getnframes()), dtype=np.int16)
+                return pcm.astype(np.float32) / 32768.0
+    except (OSError, EOFError, wave.Error):
+        pass
     from faster_whisper.audio import decode_audio
 
     return decode_audio(str(path), sampling_rate=SAMPLE_RATE)

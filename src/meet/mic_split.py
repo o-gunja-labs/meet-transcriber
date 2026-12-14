@@ -237,16 +237,21 @@ def _unit(x: np.ndarray) -> np.ndarray:
 
 
 def _embed(wins: list[Window], audio: np.ndarray, embed) -> None:
+    min_samples = int(EMBED_MIN * SAMPLE_RATE)
+    ready: list[tuple[Window, np.ndarray]] = []
     for win in wins:
         if win.short or win.emb is not None:
             continue
         a, b = int(win.start * SAMPLE_RATE), int(win.end * SAMPLE_RATE)
         clip = audio[max(0, a):max(0, b)].astype(np.float32) / 32768.0
-        if clip.size < int(EMBED_MIN * SAMPLE_RATE):
+        if clip.size < min_samples:
             win.short = True
             continue
-        vec = embed(clip)
-        vec = None if vec is None else np.asarray(vec, dtype=np.float64)
+        ready.append((win, clip))
+    batch_fn = getattr(embed, "batch", None)
+    vecs = batch_fn([c for _, c in ready]) if callable(batch_fn) and len(ready) > 1 else [embed(c) for _, c in ready]
+    for (win, _), raw in zip(ready, vecs):
+        vec = None if raw is None else np.asarray(raw, dtype=np.float64)
         if vec is None or not vec.size or not np.isfinite(vec).all() or not np.linalg.norm(vec):
             win.short = True
             continue
@@ -410,13 +415,14 @@ def _rebuild(segs: list[Segment], dropped: set, label_of=None, track: str | None
 
 
 def _release() -> None:
-    """Эмбеддер, загруженный здесь, отпущен: видеопамять — следующим шагам
-    (как распознавание: del model, empty_cache)."""
+    """Эмбеддер, загруженный здесь, отпущен: видеопамять (CUDA и MPS) —
+    следующим шагам."""
     try:
-        import torch
+        import sys
 
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+        from meet import memory
+
+        memory.release(sys.modules.get("torch"))
     except Exception:
         pass
 

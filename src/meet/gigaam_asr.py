@@ -775,6 +775,44 @@ def in_process_wav() -> bool:
     return True
 
 
+def _is_rnnt_decoder(dec) -> bool:
+    return "rnnt" in type(dec).__name__.lower()
+
+
+def _offload_mps_rnnt_head(model, device: str) -> None:
+    """На Apple Silicon (MPS) RNN-T декодер — Python-цикл по токенам с
+    `.tolist()` на каждом шаге: на MPS он тратит ~1 с из-за синхронизаций
+    Metal↔CPU, а на CPU те же 100 шагов занимают ~0,06 с. Переводим только
+    голову RNN-T на CPU, оставляя тяжёлый энкодер на MPS (×2.0 быстрее)."""
+    if device != "mps":
+        return
+    try:
+        if _dual(model):
+            head = model.heads.get(E2E_HEAD) if hasattr(model.heads, "get") else model.heads[E2E_HEAD]
+            dec = model.decodings.get(E2E_HEAD) if hasattr(model.decodings, "get") else model.decodings[E2E_HEAD]
+            if head is not None and _is_rnnt_decoder(dec) and hasattr(head, "to"):
+                head.to("cpu")
+        else:
+            head = getattr(model, "head", None)
+            dec = getattr(model, "decoding", None)
+            if head is not None and _is_rnnt_decoder(dec) and hasattr(head, "to"):
+                head.to("cpu")
+    except Exception:
+        pass
+
+
+def _head_device(model):
+    """Устройство головы декодирования (None — совпадает с энкодером или мок)."""
+    try:
+        head = (model.heads[E2E_HEAD] if _dual(model) else getattr(model, "head", None))
+        if head is None or not hasattr(head, "parameters"):
+            return None
+        first = next(head.parameters(), None)
+        return getattr(first, "device", None)
+    except Exception:
+        return None
+
+
 def load(name: str = MODEL_NAME, device: str = "cpu", on_line=None):
     """Модель GigaAM; веса при необходимости скачиваются (ensure) в cache_dir().
     Любой сбой — Unavailable: тогда распознаёт Whisper. Модель не загрузилась
@@ -790,7 +828,30 @@ def load(name: str = MODEL_NAME, device: str = "cpu", on_line=None):
         import gigaam
 
         _proto_tokenizer()
-        return gigaam.load_model(name, device=device, download_root=str(cache_dir()))
+        in_process_wav()
+        # ensure() уже проверил контрольную сумму (или .verified.json подтвердил):
+        # не читаем весь .ckpt (0,5–1,6 ГБ) второй раз в память ради повторного MD5.
+        expected = getattr(gigaam, "_HASHES", None)
+        orig_hash = getattr(gigaam, "hash_path", None)
+        skip_md5 = (isinstance(expected, dict) and callable(orig_hash)
+                    and (cache_dir() / f"{name}{_VERIFIED}").exists())
+        if skip_md5:
+            by_stem = {k: v for k, v in expected.items()}
+
+            def _trusted_hash(path: str) -> str:
+                stem = Path(path).stem
+                if stem in by_stem:
+                    return by_stem[stem]
+                return orig_hash(path)
+
+            gigaam.hash_path = _trusted_hash
+        try:
+            model = gigaam.load_model(name, device=device, download_root=str(cache_dir()))
+        finally:
+            if skip_md5:
+                gigaam.hash_path = orig_hash
+        _offload_mps_rnnt_head(model, device)
+        return model
     except Exception as e:
         (cache_dir() / f"{name}{_VERIFIED}").unlink(missing_ok=True)
         raise Unavailable(f"GigaAM не загрузилась ({type(e).__name__}: {e})") from e
@@ -867,6 +928,11 @@ def _run_batch(model, pieces, language: str | None = None) -> list:
     batch, lens, no_grad = _tensors(model, wav, lengths)
     with no_grad:
         encoded, encoded_len = model.forward(batch, lens, **_language_kw(language))
+        head_dev = _head_device(model)
+        if head_dev is not None and getattr(encoded, "device", None) != head_dev:
+            encoded = encoded.to(head_dev)
+            encoded_len = encoded_len.to(head_dev)
+            lens = lens.to(head_dev)
         if _dual(model):
             decoded = model._decode_head(model.heads[E2E_HEAD], model.decodings[E2E_HEAD],
                                          encoded, encoded_len, lens, True)
@@ -943,11 +1009,12 @@ def _transcribe(path: Path, *, model_name: str = MODEL_NAME, device: str = "cpu"
                 finally:
                     wav.unlink(missing_ok=True)
 
-            groups = (_batches([len(pieces[i]) for i in usable], sr) if _batch_api(model)
+            batch_api = _batch_api(model)
+            groups = (_batches([len(pieces[i]) for i in usable], sr) if batch_api
                       else [[k] for k in range(len(usable))])
             for group in groups:
                 ids = [usable[k] for k in group]
-                if len(ids) > 1:
+                if batch_api:
                     try:
                         for i, result in zip(ids, _run_batch(model, [pieces[i] for i in ids], language)):
                             results[i] = result

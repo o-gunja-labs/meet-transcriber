@@ -512,6 +512,10 @@ def decode(src: Path, rate: int = SAMPLE_RATE) -> np.ndarray:
     return np.frombuffer(proc.stdout, dtype=np.int16)
 
 
+# Размер пачки эмбеддингов на GPU/MPS (на CPU батчинг медленнее поштучного прогона).
+EMBED_BATCH_SIZE = 32
+
+
 def _build_embedder(device: str):
     import torch
 
@@ -525,32 +529,66 @@ def _build_embedder(device: str):
         vec = np.asarray(model(wav)[0], dtype=np.float32)
         return vec if np.isfinite(vec).all() else None
 
+    if device in ("cuda", "mps"):
+        def embed_batch(clips: list[np.ndarray]) -> list[np.ndarray | None]:
+            if not clips:
+                return []
+            if len(clips) == 1:
+                return [embed(clips[0])]
+            order = sorted(range(len(clips)), key=lambda i: clips[i].size)
+            out: list[np.ndarray | None] = [None] * len(clips)
+            for pos in range(0, len(order), EMBED_BATCH_SIZE):
+                group = order[pos: pos + EMBED_BATCH_SIZE]
+                max_len = max(clips[i].size for i in group)
+                buf = np.zeros((len(group), 1, max_len), dtype=np.float32)
+                # Бинарная маска (1 — реальный звук, 0 — дополнение нулями):
+                # пулинг WeSpeaker даёт точный вектор (cos = 1.000000 к поштучному).
+                masks = np.zeros((len(group), max_len), dtype=np.float32)
+                for row, idx in enumerate(group):
+                    arr = np.ascontiguousarray(clips[idx], dtype=np.float32)
+                    buf[row, 0, :arr.size] = arr
+                    masks[row, :arr.size] = 1.0
+                try:
+                    raw = model(torch.from_numpy(buf), weights=torch.from_numpy(masks))
+                except Exception:
+                    for idx in group:
+                        out[idx] = embed(clips[idx])
+                    continue
+                vecs = np.asarray(raw, dtype=np.float32)
+                for row, idx in enumerate(group):
+                    vec = vecs[row]
+                    out[idx] = vec if np.isfinite(vec).all() else None
+            return out
+
+        embed.batch = embed_batch
+
     return embed
 
 
 def load_embedder():
-    """Эмбеддер WeSpeaker из чекпойнта диаризации: видеокарта, если доступна,
-    иначе процессор. audio float32 16 кГц → вектор (256,) или None.
+    """Эмбеддер WeSpeaker из чекпойнта диаризации: видеокарта (CUDA) или
+    видеоядра Apple (MPS), если доступны, иначе процессор.
+    audio float32 16 кГц → вектор (256,) или None.
 
-    Видеокарта — когда torch её видит (`asr.torch_device`; «Процессор» в
-    настройках — процессор), а не по устройству распознавания: то после
-    `import torch` ещё и ошибалось (WinError 127). cuDNN torch грузит лениво,
-    на первой свёртке: на видеокарте — сразу пробный эмбеддинг секунды
-    тишины, без библиотеки CUDA — один повтор на процессоре (как у голосов
-    живого режима, `voice_id`), а не упавшая задача."""
-    from meet import asr
+    Устройство — по `asr.torch_device()` («Процессор» в настройках — процессор).
+    На CUDA и MPS — сразу пробный эмбеддинг секунды тишины: без библиотеки
+    CUDA или при сбое операции на MPS — один откат на процессор."""
+    from meet import asr, memory
 
-    if asr.torch_device() != "cuda":
+    dev = asr.torch_device()
+    if dev not in ("cuda", "mps"):
         return _build_embedder("cpu")
     try:
-        embed = _build_embedder("cuda")
+        embed = _build_embedder(dev)
         embed(np.zeros(16000, dtype=np.float32))
         return embed
     except Exception as e:
-        if not asr.missing_cuda_library(e):
-            raise
-        asr.torch_cuda_failed(e)
-        return _build_embedder("cpu")
+        if dev == "cuda" and asr.missing_cuda_library(e):
+            asr.torch_cuda_failed(e)
+            return _build_embedder("cpu")
+        if dev == "mps" and memory.mps_failed(e, "Голоса реплик"):
+            return _build_embedder("cpu")
+        raise
 
 
 def _clip(audio: np.ndarray, seg: dict) -> np.ndarray:
@@ -591,15 +629,42 @@ def compute(folder: Path, idx: list[int], bus=None, embed=None, load=decode, ene
     done = total - len(todo)
     bus.progress("voices", label="голоса реплик", done=done, total=total)
     offset = track_sync.applied_s(data)
+    batch_fn = getattr(embed, "batch", None)
+    min_samples = int(MIN_SECONDS * SAMPLE_RATE)
     for track in sorted({t for _, t, _ in todo}):
         audio = track_sync.load_track(folder, track, load, SAMPLE_RATE, offset=offset)
         if audio is None:
             raise RuntimeError(f"нет дорожки {track} — голоса реплик не посчитать")
-        for i, t, k in todo:
-            if t != track:
-                continue
+        track_items = [(i, k) for i, t, k in todo if t == track]
+        if callable(batch_fn) and len(track_items) > 1:
+            for pos in range(0, len(track_items), EMBED_BATCH_SIZE):
+                chunk = track_items[pos: pos + EMBED_BATCH_SIZE]
+                valid_keys: list[str] = []
+                valid_clips: list[np.ndarray] = []
+                for i, k in chunk:
+                    clip = _clip(audio, segments[i])
+                    if clip.size >= min_samples:
+                        valid_keys.append(k)
+                        valid_clips.append(clip)
+                    else:
+                        skipped += 1
+                        failed.append(k)
+                if valid_clips:
+                    for k, vec in zip(valid_keys, batch_fn(valid_clips)):
+                        if vec is None:
+                            skipped += 1
+                            failed.append(k)
+                        else:
+                            fresh[k] = vec
+                done += len(chunk)
+                bus.progress("voices", label="голоса реплик", done=done, total=total)
+                if len(fresh) >= 100:
+                    write_cache(folder, fresh, failed)
+                    fresh, failed = {}, []
+            continue
+        for i, k in track_items:
             clip = _clip(audio, segments[i])
-            vec = embed(clip) if clip.size >= int(MIN_SECONDS * SAMPLE_RATE) else None
+            vec = embed(clip) if clip.size >= min_samples else None
             if vec is None:
                 skipped += 1
                 failed.append(k)

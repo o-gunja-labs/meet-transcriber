@@ -201,6 +201,7 @@ def _load_pipeline(token: str):
 # классе, а любая ошибка — откат на штатный способ. Убрать, когда #2050 примут.
 
 FAST_EMBEDDINGS_VERSION = "4.0."
+FAST_EMBEDDINGS_VERSIONS = ("4.0.", "4.2.")
 # Отпечаток (sha256 исходника) штатного SpeakerDiarization.get_embeddings, с
 # которым правка сверена (выбор маски, NaN, порядок окон и слотов) — по
 # версии pyannote.audio. Другой исходник (новая версия, пересборка с правкой)
@@ -208,6 +209,7 @@ FAST_EMBEDDINGS_VERSION = "4.0."
 # (tests/test_diarize_fast.py в окружении с pyannote и моделью).
 STOCK_EMBEDDINGS_SHA256 = {
     "2c8c00b8b036488db70c9eb9cb55d1067f998339deefb659cf96680fc6ebe5f4": "4.0.7",
+    "dae9b5836060d985f60521774c2a4e1aa89ace2520391c792884d6e8f5a33884": "4.2.0",
 }
 # Пачка голосов pyannote (по умолчанию 32): 16 — пик памяти 1,9 ГБ вместо
 # 2,7 ГБ без потери скорости (замер 0.3.3); с проходом на окно это 16 окон,
@@ -239,16 +241,17 @@ def _stock_fingerprint(cls) -> str | None:
 
 
 def _fast_embeddings_ok(pipe) -> bool:
-    """Ставить ли ускорение: pyannote.audio 4.0.x со сверенным исходником
-    штатного get_embeddings (STOCK_EMBEDDINGS_SHA256), пайплайн —
-    SpeakerDiarization без своего get_embeddings, голоса —
+    """Ставить ли ускорение: pyannote.audio проверенной ветки (4.0.x / 4.2.x)
+    со сверенным исходником штатного get_embeddings (STOCK_EMBEDDINGS_SHA256),
+    пайплайн — SpeakerDiarization без своего get_embeddings, голоса —
     PyannoteAudioPretrainedSpeakerEmbedding."""
     try:
         import pyannote.audio as pa
         from pyannote.audio.pipelines.speaker_diarization import SpeakerDiarization
     except Exception:
         return False
-    return (str(getattr(pa, "__version__", "")).startswith(FAST_EMBEDDINGS_VERSION)
+    ver = str(getattr(pa, "__version__", ""))
+    return (any(ver.startswith(p) for p in FAST_EMBEDDINGS_VERSIONS)
             and isinstance(pipe, SpeakerDiarization)
             and type(pipe).get_embeddings is SpeakerDiarization.get_embeddings
             and type(getattr(pipe, "_embedding", None)).__name__ == "PyannoteAudioPretrainedSpeakerEmbedding"

@@ -207,7 +207,6 @@ export function CardHeader({
           {meta && <span className="card__meta num">{meta}</span>}
           {meta && category && <span className="card__meta-dot" aria-hidden="true">·</span>}
           {category}
-          {speakers.length > 0 && (meta || category) && <span className="card__meta-dot" aria-hidden="true">·</span>}
           {speakers.length > 0 && (
             <PeopleLine speakers={speakers} people={people} tones={tones} endpoint={endpoint} avatarVersion={avatarVersion}
               onNameSpeaker={onNameSpeaker} onOpenSpeakers={onOpenSpeakers} speakersOpen={speakersOpen} />

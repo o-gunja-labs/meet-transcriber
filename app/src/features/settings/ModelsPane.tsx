@@ -360,7 +360,7 @@ export function ModelsPane({ endpoint, usage = {} }: {
         </div>
         <ModelsFolder cache={models.cache} />
         {models.gigaam_cache && (
-          <Row label="Папка моделей GigaAM" hint="Внутри папки моделей; после загрузки работает без сети">
+          <Row label="Папка моделей GigaAM" stack hint="Внутри папки моделей; после загрузки работает без сети">
             <span className="folder"><PathText path={models.gigaam_cache} /></span>
           </Row>
         )}

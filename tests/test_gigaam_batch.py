@@ -66,8 +66,8 @@ def test_batches_are_sorted_by_length_and_words_stay_in_time_order(monkeypatch, 
     model = BatchModel()
     segs = g.transcribe(_wav(tmp_path / "a.wav", 53.0), regions=REGIONS, model=model)
     lengths = [n for batch in model.batches for n in batch]
-    # Пачка — по возрастанию длины; кусок, оставшийся один, — обычным путём.
-    assert lengths == sorted(lengths) and len(model.batches) == 1 and model.single == 1
+    # Пачка — по возрастанию длины; одиночный кусок тоже идёт из памяти без ffmpeg.
+    assert lengths == sorted(lengths) and len(model.batches) == 2 and model.single == 0
     assert all(len(b) <= 2 for b in model.batches)
     words = [w for s in segs for w in s.words]
     assert [w.start for w in words] == sorted(w.start for w in words)
