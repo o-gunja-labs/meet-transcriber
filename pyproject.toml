@@ -1,6 +1,6 @@
 [project]
 name = "meet-transcriber"
-version = "0.6.6"
+version = "0.6.7"
 requires-python = ">=3.12"
 license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]

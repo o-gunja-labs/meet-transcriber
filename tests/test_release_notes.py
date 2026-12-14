@@ -42,3 +42,13 @@ def test_v065_notes_offer_gigaam_v4_without_changing_the_model():
                  "модель распознавания не меняется без вашего согласия",
                  "Версии 0.6.4 нет"):
         assert part in text
+
+
+def test_v067_notes_cover_heroui_macos_models_and_codex():
+    text = " ".join((NOTES / "v0.6.7.md").read_text(encoding="utf-8").split())
+    for part in ("HeroUI v3",
+                 "macOS 14.0",
+                 "Модели речи на компьютере",
+                 "Codex",
+                 "Настройки нейросети"):
+        assert part in text
