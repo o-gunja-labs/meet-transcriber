@@ -602,7 +602,7 @@ def _drive(peer: _Peer, turn: _Turn, stopper: _Stopper, *, cwd, text, images, re
     except _RpcError as e:
         if e.code in _PROTOCOL:
             raise Unavailable(f"ошибка {e.code} в turn/start") from None
-        return AgentReply(text="", error=e.message[-_ERR_LIMIT:] or "Codex не начал ход", session_id=sid)
+        return AgentReply(text="", error=_codex.format_error(e.message) or "Codex не начал ход", session_id=sid)
     started_turn = started.get("turn") if isinstance(started.get("turn"), dict) else {}
     turn.turn_id = started_turn.get("id") if isinstance(started_turn.get("id"), str) else None
     stopper.interrupt()          # «Стоп» пришёл, пока ход начинался
@@ -626,16 +626,17 @@ def _drive(peer: _Peer, turn: _Turn, stopper: _Stopper, *, cwd, text, images, re
     final = turn.result or {}
     status = final.get("status")
     if not turn.done.is_set():
-        err = peer.stderr_tail() or "\n".join(turn.errors[-3:])
-        return AgentReply(text="", error=err[-_ERR_LIMIT:] or "Codex завершился посреди хода", session_id=sid)
+        err = _codex.format_error(peer.stderr_tail(), turn.errors)
+        return AgentReply(text="", error=err or "Codex завершился посреди хода", session_id=sid)
     if status == "completed":
         if not turn.text.strip():
             return AgentReply(text="", error=EMPTY_ERROR, session_id=sid)
         return AgentReply(text=turn.text.strip(), session_id=sid)
     error = final.get("error") if isinstance(final.get("error"), dict) else {}
-    message = str(error.get("message") or "") or "\n".join(turn.errors[-3:]) or (
+    final_msg = str(error.get("message") or "").strip()
+    message = (_codex.format_error(final_msg) if final_msg else _codex.format_error("", turn.errors)) or (
         "ход прерван" if status == "interrupted" else "ход не удался")
-    return AgentReply(text="", error=message[-_ERR_LIMIT:], session_id=sid)
+    return AgentReply(text="", error=message, session_id=sid)
 
 
 def _close(peer: _Peer, proc, grace: float = CLOSE_GRACE_S) -> None:

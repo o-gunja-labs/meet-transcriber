@@ -707,6 +707,65 @@ def _exec(exe: str, workdir: str, stdin_text: str, timeout_s: float,
     return reply
 
 
+_NOISE_SPLIT = re.compile(r"(?=(?:^|\s)(?:warning|hook|ERROR)\s*:)")
+_ERROR_PREFIX = re.compile(r"^ERROR\s*:\s*(.+)$", re.IGNORECASE)
+_NOISE_PREFIX = re.compile(r"^(?:warning|hook)\s*:", re.IGNORECASE)
+_CHATGPT_UNSUPPORTED_MODEL = re.compile(
+    r"(?:The\s+['\"]([^'\"]+)['\"]\s+model|model\s+['\"]([^'\"]+)['\"])\s+is\s+not\s+supported\s+when\s+using\s+Codex\s+with\s+a\s+ChatGPT\s+account",
+    re.IGNORECASE,
+)
+
+
+def _humanize_error(text: str) -> str:
+    m = _CHATGPT_UNSUPPORTED_MODEL.search(text)
+    if m:
+        name = m.group(1) or m.group(2)
+        return (
+            f"Модель «{name}» не поддерживается для входа в Codex через аккаунт ChatGPT — "
+            "выберите другую модель в «Настройки → Нейросеть» или проверьте ~/.codex/config.toml"
+        )
+    return text
+
+
+def format_error(stderr: str, event_errors=()) -> str:
+    """Чистый текст ошибки Codex без шума `warning:` / `hook:` и дублей, с
+    понятной подсказкой для несовместимой с аккаунтом ChatGPT модели."""
+    seen: list[str] = []
+    for raw in event_errors or ():
+        msg = str(raw or "").strip()
+        if msg and msg not in seen:
+            seen.append(msg)
+    if seen:
+        return _humanize_error("\n".join(seen[-3:]))[-_ERR_LIMIT:]
+    raw_err = (stderr or "").strip()
+    if not raw_err:
+        return ""
+    parts: list[str] = []
+    for line in raw_err.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if "ERROR:" in line or "error:" in line.lower():
+            for chunk in _NOISE_SPLIT.split(line):
+                chunk = chunk.strip()
+                if chunk:
+                    parts.append(chunk)
+        else:
+            parts.append(line)
+    extracted: list[str] = []
+    for part in parts:
+        m = _ERROR_PREFIX.match(part)
+        if m:
+            msg = m.group(1).strip()
+            if msg and msg not in extracted:
+                extracted.append(msg)
+    if extracted:
+        return _humanize_error("\n".join(extracted[-3:]))[-_ERR_LIMIT:]
+    clean = [p for p in parts if not _NOISE_PREFIX.match(p)]
+    body = "\n".join(clean) if clean else raw_err
+    return _humanize_error(body)[-_ERR_LIMIT:]
+
+
 def _reply(proc, stdout: str, stderr: str, text: str, event_sid, event_errors, keep_session: bool,
            resume: str | None, call) -> AgentReply:
     """Ответ вызова по его выводу (без событий хода работы)."""
@@ -721,15 +780,15 @@ def _reply(proc, stdout: str, stderr: str, text: str, event_sid, event_errors, k
         # без прошлого разговора — ответ и id не используем.
         return resume_failure(f"Codex начал другой сеанс ({reported}) вместо {resume}")
     sid = (reported or resume) if (keep_session or resume) else None
-    errors = stderr or "\n".join(event_errors[-3:])
+    error = format_error(stderr, event_errors)
     if proc.returncode != 0:
         return AgentReply(
             text="",
-            error=errors[-_ERR_LIMIT:] or f"Codex завершился с кодом {proc.returncode}",
+            error=error or f"Codex завершился с кодом {proc.returncode}",
             session_id=sid,
         )
     if not text:
-        return AgentReply(text="", error=errors[-_ERR_LIMIT:] or EMPTY_ERROR, session_id=sid)
+        return AgentReply(text="", error=error or EMPTY_ERROR, session_id=sid)
     return AgentReply(text=text, session_id=sid)
 
 

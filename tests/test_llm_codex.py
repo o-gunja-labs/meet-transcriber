@@ -973,3 +973,51 @@ def test_streaming_exec_starts_in_its_own_group_on_posix(monkeypatch, tmp_path):
     asyncio.run(codex.run("Вопрос?", system_prompt="s", cwd=tmp_path, on_event=lambda ev: None))
     kw = StreamPopen.calls[0].kw
     assert kw["start_new_session"] is True and "creationflags" not in kw
+
+
+def test_chatgpt_unsupported_model_strips_warnings_hooks_and_explains(monkeypatch, tmp_path):
+    noisy_stderr = (
+        "warning: when the model selects a subagent version, unless [features].multi_agent_v2 is enabled.\n"
+        "warning: Model metadata for gpt-6.3-astra not found. Defaulting to fallback metadata; "
+        "this can degrade performance and cause issues.\n"
+        "hook: SessionStart\n"
+        "hook: SessionStart\n"
+        "hook: SessionStart Completed\n"
+        "hook: SessionStart Failed\n"
+        "ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\n"
+        "ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account.\n"
+    ).encode("utf-8")
+    _setup(monkeypatch, code=1, answer=None, stderr=noisy_stderr)
+    reply = _run(cwd=tmp_path, model="gpt-6.3-astra")
+    assert reply.text == ""
+    assert "gpt-6.3-astra" in reply.error
+    assert "ChatGPT" in reply.error
+    assert "Настройки → Нейросеть" in reply.error
+    assert "multi_agent_v2" not in reply.error
+    assert "SessionStart" not in reply.error
+
+
+def test_stderr_error_lines_deduped_and_warnings_stripped(monkeypatch, tmp_path):
+    noisy_stderr = (
+        "warning: some deprecation notice\n"
+        "hook: SessionStart Completed\n"
+        "ERROR: rate limit exceeded\n"
+        "ERROR: rate limit exceeded\n"
+    ).encode("utf-8")
+    _setup(monkeypatch, code=1, answer=None, stderr=noisy_stderr)
+    reply = _run(cwd=tmp_path)
+    assert reply.error == "rate limit exceeded"
+
+
+def test_single_line_noisy_stderr_still_extracts_error(monkeypatch, tmp_path):
+    inline_stderr = (
+        "warning: Model metadata for gpt-6.3-astra not found. "
+        "hook: SessionStart hook: SessionStart Failed "
+        "ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account. "
+        "ERROR: The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."
+    ).encode("utf-8")
+    _setup(monkeypatch, code=1, answer=None, stderr=inline_stderr)
+    reply = _run(cwd=tmp_path)
+    assert "gpt-6.3-astra" in reply.error
+    assert "ChatGPT" in reply.error
+    assert "SessionStart" not in reply.error
