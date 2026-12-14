@@ -7,18 +7,20 @@
  */
 
 import { useCallback, useId, useState } from "react";
+import { Alert } from "@heroui/react";
 import {
-  type EngineState, type Endpoint, type ModelsState, downloadModel, GIGAAM_PREFIX,
+  type EngineState, type Endpoint, type ModelsState, canDownloadModel, downloadModel, GIGAAM_PREFIX,
 } from "../../lib/api";
 import { errorText } from "../../lib/format";
 import { inTauri, retryMlxInstall } from "../../lib/shell";
 import { jobActive, useTrackedJobs } from "../../state/useTrackedJob";
 import { Button } from "../../ui/Button";
+import { DownloadProgress } from "../../ui/DownloadProgress";
 import { Select } from "../../ui/Select";
 import { modelTitle } from "./AsrChoice";
 import { fieldClass } from "./fields";
 import { macChoices, macModelOf, macModelValues, macOptionDetail, macRoute } from "./macRoute";
-import { Row, type Raw, type SetFn } from "./Section";
+import { gbText, Row, type Raw, type SetFn } from "./Section";
 
 const OTHER = "\u0000other";
 
@@ -100,7 +102,11 @@ export function MacModel({ draft, set, engine, models, endpoint, onModelsChanged
     try { track(await downloadModel(endpoint, id)); } catch (e) { setError(errorText(e)); }
   };
   const action = route.action;
-  const job = action?.kind === "download" ? jobs[action.model.id] : undefined;
+  const chosen = models?.items.find((m) => m.id === value) ?? null;
+  const directDownload = !action && route.kind !== "off" && chosen && !chosen.downloaded && models && canDownloadModel(models, chosen)
+    ? chosen : null;
+  const targetModel = action?.kind === "download" ? action.model : directDownload;
+  const job = targetModel ? jobs[targetModel.id] : undefined;
   const loading = jobActive(job);
   const gigaam = value.startsWith(GIGAAM_PREFIX);
   const language = String(asr.language ?? "ru").trim().toLowerCase() || "ru";
@@ -131,21 +137,50 @@ export function MacModel({ draft, set, engine, models, endpoint, onModelsChanged
               placeholder="id модели Whisper на Hugging Face или путь к папке (faster-whisper или MLX)"
               value={gigaam ? "" : value} onChange={(e) => choose(e.target.value)} />
           )}
-          <p className="asr-route" role="status" aria-label="Как пойдёт модель">
+          <div className="asr-route" role="status" aria-label="Как пойдёт модель">
             <span>{route.text}</span>
             {action?.kind === "download" && !loading && (
-              <Button onClick={() => void download(action.model.id)}>Скачать</Button>
+              <Button variant="secondary" onClick={() => void download(action.model.id)}>Скачать</Button>
             )}
-            {loading && <span className="muted">Скачивается «{modelTitle(models, action?.kind === "download" ? action.model.id : "")}»…</span>}
+            {directDownload && !loading && (
+              <Button variant="secondary" onClick={() => void download(directDownload.id)}>
+                Скачать ({gbText(directDownload.size_gb)})
+              </Button>
+            )}
             {action?.kind === "install" && <InstallMlx onDone={onEngineChanged} />}
-          </p>
-          {job?.state === "failed" && <p className="error">{job.error}</p>}
-          {error && <p className="error">{error}</p>}
+          </div>
+          {loading && job && targetModel && (
+            <div className="asr-download" role="status">
+              <span className="asr-download__title">Скачивается «{modelTitle(models, targetModel.id)}»</span>
+              <DownloadProgress job={job} ariaLabel={`Загрузка модели ${modelTitle(models, targetModel.id)}`} />
+            </div>
+          )}
+          {job?.state === "failed" && (
+            <Alert status="danger" className="models-alert" role="alert">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Description>{job.error}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          )}
+          {error && (
+            <Alert status="danger" className="models-alert" role="alert">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Description>{error}</Alert.Description>
+              </Alert.Content>
+            </Alert>
+          )}
           {gigaam && language !== "ru" && language !== "auto" && (
-            <p className="notice" role="status">
-              Язык речи «{language}», а GigaAM понимает только русский: пока так, встречи распознаёт Whisper —{" "}
-              {modelTitle(models, String(asr.cpu_model ?? ""))}. Выберите модель Whisper или язык ru.
-            </p>
+            <Alert status="warning" className="models-alert" role="status">
+              <Alert.Indicator />
+              <Alert.Content>
+                <Alert.Description>
+                  Язык речи «{language}», а GigaAM понимает только русский: пока так, встречи распознаёт Whisper —{" "}
+                  {modelTitle(models, String(asr.cpu_model ?? ""))}. Выберите модель Whisper или язык ru.
+                </Alert.Description>
+              </Alert.Content>
+            </Alert>
           )}
         </div>
       </Row>

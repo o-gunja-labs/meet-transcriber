@@ -15,8 +15,8 @@ const ENGINE: EngineStatus = {
 test("Apple Silicon: без видеокарты NVIDIA, движок — для Apple Silicon", () => {
   render(<StepHardware engine={ENGINE} profile="mac" onNext={() => {}} />);
   expect(screen.getByText("Компьютер")).toBeInTheDocument();
-  expect(screen.getByText(/Apple Silicon — распознавание на процессоре/)).toBeInTheDocument();
-  expect(screen.getByText("для Apple Silicon (экспериментально)")).toBeInTheDocument();
+  expect(screen.getByText(/Apple Silicon — GigaAM, MLX Whisper/)).toBeInTheDocument();
+  expect(screen.getByText("для Apple Silicon (macOS)")).toBeInTheDocument();
   expect(screen.queryByText(/NVIDIA/)).not.toBeInTheDocument();
   expect(screen.getByText("60 мин встречи ≈ 29 мин обработки")).toBeInTheDocument();
 });

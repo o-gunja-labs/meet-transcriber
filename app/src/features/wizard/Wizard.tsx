@@ -9,6 +9,7 @@
  */
 
 import { useEffect, useId, useState } from "react";
+import { Alert } from "@heroui/react";
 import { type Endpoint, getSettings, getState, resolveEndpoint } from "../../lib/api";
 import type { Profile } from "../../lib/estimate";
 import { IS_MAC } from "../../lib/platform";
@@ -17,6 +18,7 @@ import { termsAccepted } from "../../lib/terms";
 import { X, Check } from "lucide-react";
 import { Button } from "../../ui/Button";
 import { Icon } from "../../ui/Icon";
+import { Loading } from "../../ui/Loading";
 import { MeetMark } from "../../ui/MeetMark";
 import { Tip } from "../../ui/Tip";
 import { StepDevices } from "./StepDevices";
@@ -153,10 +155,15 @@ export function Wizard({
   if (NEEDS_RESIDENT.includes(shown) && !service.endpoint) {
     body = service.failed === "crashed" ? (
       <>
-        <p className="wizard__error">Служба записи не запустилась</p>
-        <p className="muted">
-          Причина указана в журнале. Перезапустить службу можно из меню значка в области уведомлений.
-        </p>
+        <Alert status="danger" role="alert">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Title>Служба записи не запустилась</Alert.Title>
+            <Alert.Description>
+              Причина указана в журнале. Перезапустить службу можно из меню значка в области уведомлений.
+            </Alert.Description>
+          </Alert.Content>
+        </Alert>
         <div className="wizard__bar">
           <Button variant="primary" onClick={() => void openLogs().catch((cause) => console.warn("open_logs:", cause))}>
             Открыть журнал
@@ -166,12 +173,17 @@ export function Wizard({
       </>
     ) : service.failed ? (
       <>
-        <p className="wizard__error">Служба записи не запустилась за 90 секунд.</p>
+        <Alert status="danger" role="alert">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Description>Служба записи не запустилась за 90 секунд.</Alert.Description>
+          </Alert.Content>
+        </Alert>
         <div className="wizard__bar">
           <Button variant="primary" onClick={service.retry}>Подождать ещё</Button>
         </div>
       </>
-    ) : <p className="muted wizard__wait">Запуск службы записи…</p>;
+    ) : <div className="wizard__wait"><Loading label="Запуск службы записи…" delay={0} /></div>;
   } else {
     const ep = service.endpoint!;
     switch (shown) {

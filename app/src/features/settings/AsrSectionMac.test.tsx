@@ -126,6 +126,18 @@ test("Whisper с чекпоинтом MLX: «Скачать» чекпоинт; 
   await userEvent.click(within(route()).getByRole("button", { name: "Скачать" }));
   expect(api.downloadModel).toHaveBeenCalledWith(ep, STOCK_MLX);
   expect(await screen.findByText(/Скачивается/)).toBeInTheDocument();
+  expect(screen.getByRole("progressbar", { name: /Загрузка модели/ })).toBeInTheDocument();
+});
+
+test("выбрана нескачанная GigaAM — можно скачать прямо под выбором с полоской прогресса", async () => {
+  vi.mocked(api.downloadModel).mockResolvedValue({
+    id: "j2", kind: "download-model", folder: "gigaam/v3_e2e_ctc", state: "running", done: 1, total: 2,
+  } as never);
+  await open({ cpu_backend: "gigaam", gigaam_model: "v3_e2e_ctc" });
+  await userEvent.click(within(route()).getByRole("button", { name: /Скачать \(0,44 ГБ\)/ }));
+  expect(api.downloadModel).toHaveBeenCalledWith(ep, "gigaam/v3_e2e_ctc");
+  expect(await screen.findByRole("progressbar", { name: /GigaAM v3 CTC/ })).toBeInTheDocument();
+  expect(screen.getByText("50 %")).toBeInTheDocument();
 });
 
 test("выбор модели пишет прежние ключи строки процессора", async () => {

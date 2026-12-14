@@ -1,19 +1,24 @@
-/* «Оформление»: образцы палитр сияния — радио-кнопки (role=radio). Цвета — из палитры на
+/* «Оформление»: образцы палитр акцента — радио-кнопки (role=radio). Цвета — из палитры на
    самом образце (data-aurora на .swatch), а не hex: образец всегда совпадает с окном. */
 .appearance { display: flex; flex-direction: column; }
-.appearance__error { margin: var(--s-2) 0 var(--s-3); color: var(--danger); font-size: var(--text-sm); }
+.appearance__error { margin: var(--s-3) 0 var(--s-2); }
 .swatches { display: flex; flex-wrap: wrap; gap: var(--s-2); }
 .swatch {
   display: inline-flex; align-items: center; gap: var(--s-2);
   height: var(--control-sm); padding: 0 12px 0 4px; border-radius: var(--r-full);
-  border: 1px solid var(--hairline); background: transparent; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface); cursor: pointer;
   color: var(--ink-2); font: 500 var(--text-sm)/1 var(--font-body);
-  transition: border-color var(--d-fast), color var(--d-fast), background var(--d-fast);
+  transition: border-color var(--d-fast), color var(--d-fast), background var(--d-fast), transform 120ms var(--ease-spring);
 }
-.swatch:hover { color: var(--ink); background: var(--surface-2); }
+.swatch:hover { color: var(--ink); background: var(--surface-2); border-color: var(--border-secondary); }
+.swatch:active { transform: scale(0.96); }
 .swatch__chip {
-  flex: none; width: 24px; height: 24px; border-radius: var(--r-full);
+  flex: none; width: 22px; height: 22px; border-radius: var(--r-full);
   background: radial-gradient(circle at 35% 30%, var(--wave-5), var(--wave-4) 45%, var(--wave-2) 80%);
+  transition: transform 180ms var(--ease-bounce);
 }
-/* Выбранный — рамкой и насыщенным шрифтом (рамка — border: тень вытеснила бы рамку фокуса Aurora). */
-.swatch[aria-checked="true"] { border-color: var(--control-line); color: var(--ink); font-weight: 600; background: var(--surface-2); }
+.swatch:hover .swatch__chip { transform: scale(1.12); }
+/* Выбранный — акцентной рамкой и насыщенным шрифтом (рамка — border: тень вытеснила бы рамку фокуса). */
+.swatch[aria-checked="true"] {
+  border-color: var(--accent); color: var(--ink); font-weight: 600; background: var(--surface-2);
+}

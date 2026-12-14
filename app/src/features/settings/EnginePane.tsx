@@ -53,16 +53,25 @@ export function EnginePane({ endpoint, onReinstall }: {
           <Button onClick={onReinstall}>{engine.installed ? "Переустановить движок" : "Установить движок…"}</Button>
         )}
       </Row>
-      <Row label="Видеокарта" hint="Без видеокарты расшифровка идёт на процессоре и занимает больше времени">
-        <span className={`badge ${engine.gpu.available ? "badge--plain" : "badge--stale"}`}>
-          {engine.gpu.available ? (engine.gpu.name ?? "есть") : "не найдена"}
-        </span>
+      <Row label="Видеокарта"
+        hint={engine.flavor === "mac"
+          ? "Видеоядра Apple Silicon ускоряют GigaAM, MLX Whisper, разделение на спикеров и выравнивание"
+          : "Без видеокарты расшифровка идёт на процессоре и занимает больше времени"}>
+        {engine.flavor === "mac" ? (
+          <span className={`badge ${engine.mac?.mps ? "badge--fresh" : "badge--plain"}`}>
+            {engine.mac?.mps ? "Apple Silicon (MPS)" : "Apple Silicon"}
+          </span>
+        ) : (
+          <span className={`badge ${engine.gpu.available ? "badge--plain" : "badge--stale"}`}>
+            {engine.gpu.available ? (engine.gpu.name ?? "есть") : "не найдена"}
+          </span>
+        )}
       </Row>
       <Row label="ffmpeg" hint="Нужен для записи и преобразования аудио">
         <span className={`badge ${engine.ffmpeg ? "badge--fresh" : "badge--error"}`}>{engine.ffmpeg ? "есть" : "нет"}</span>
       </Row>
       <Row label="Компоненты" stack hint={engine.flavor === "cuda" ? "Сборка для видеокарты (CUDA)"
-        : engine.flavor === "mac" ? "Сборка для Apple Silicon (экспериментально)" : "Сборка для процессора (CPU)"}>
+        : engine.flavor === "mac" ? "Сборка для Apple Silicon (macOS)" : "Сборка для процессора (CPU)"}>
         <span className="tags tags--start">
           {engine.components.map((c) => (
             <span key={c.module} className={`badge ${c.installed ? "badge--plain" : "badge--stale"}`}>{c.title}</span>
@@ -89,18 +98,18 @@ export function EngineSection({ endpoint, draft, onReinstall, onOpenSpeakers }: 
 }) {
   return (
     <>
-      <SettingsCard title="Движок расшифровки" block="engine">
-        <EnginePane endpoint={endpoint} onReinstall={onReinstall} />
-      </SettingsCard>
-      <SettingsCard title="Хранение">
-        <StoragePane endpoint={endpoint} />
-      </SettingsCard>
       <SettingsCard title="Модели речи на компьютере">
         <ModelsPane endpoint={endpoint} usage={modelUsage(draft, IS_MAC)} />
         <SeeAlso>
           Токен Hugging Face для закрытых моделей — в разделе{" "}
           <Button variant="link" onClick={onOpenSpeakers}>«Спикеры»</Button>.
         </SeeAlso>
+      </SettingsCard>
+      <SettingsCard title="Движок расшифровки" block="engine">
+        <EnginePane endpoint={endpoint} onReinstall={onReinstall} />
+      </SettingsCard>
+      <SettingsCard title="Хранение">
+        <StoragePane endpoint={endpoint} />
       </SettingsCard>
     </>
   );

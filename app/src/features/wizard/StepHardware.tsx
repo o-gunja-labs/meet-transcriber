@@ -5,7 +5,7 @@ import { Button } from "../../ui/Button";
 const PROFILE_TEXT: Record<Profile, string> = {
   cuda: "для видеокарты (CUDA)",
   cpu: "для процессора",
-  mac: "для Apple Silicon (экспериментально)",
+  mac: "для Apple Silicon (macOS)",
 };
 
 /** Шаг 1 «Ваш компьютер»: видеокарта, профиль движка, сколько ждать расшифровку. */
@@ -20,7 +20,7 @@ export function StepHardware({ engine, profile, onNext }: {
       <dl className="wizard__facts">
         <dt>{profile === "mac" ? "Компьютер" : "Видеокарта"}</dt>
         <dd>
-          {profile === "mac" ? <span>Apple Silicon — распознавание на процессоре, разделение на спикеров — на графике (MPS)</span>
+          {profile === "mac" ? <span>Apple Silicon — GigaAM, MLX Whisper и разделение на спикеров на видеоядрах Apple</span>
             : engine === null ? <span className="muted">сведения доступны только в приложении</span>
             : engine.gpu ? <span>{engine.gpu}</span>
             : <span className="muted">Видеокарта NVIDIA не найдена — расшифровка пойдёт на процессоре</span>}

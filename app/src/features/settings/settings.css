@@ -40,8 +40,9 @@
   display: flex; align-items: center; gap: 8px; height: var(--control-sm); flex: none;
   padding: 0 10px; border: 0; border-radius: var(--r-control-sm); background: none;
   color: var(--ink-2); font: 400 var(--text-ui)/1 var(--font-body); text-align: left; cursor: pointer;
-  transition: background var(--d), color var(--d);
+  transition: background var(--d-fast), color var(--d-fast), transform 120ms var(--ease-spring);
 }
+.settings__item:active { transform: scale(0.985); }
 /* Наведение тише выбранного: выбранный — --surface-3 с контуром, под мышью — --surface-2. */
 .settings__item:hover { background: var(--surface-2); color: var(--ink); }
 /* Выбранное — не только цветом: рамка и насыщенный шрифт. Рамка — outline:
@@ -77,8 +78,13 @@
 }
 .settings__content { padding-top: var(--s-4); display: flex; flex-direction: column; gap: var(--s-4); }
 
-/* Подгруппа раздела — карточка Aurora (.card) с заголовком type-card-title. */
-.scard { padding: var(--s-1) var(--s-5); min-width: 0; }
+/* Подгруппа раздела — карточка с заголовком type-card-title и плавным появлением. */
+.scard {
+  padding: var(--s-1) var(--s-5); min-width: 0;
+  transition: border-color var(--d);
+  animation: meet-fade-up 190ms var(--ease-spring) both;
+}
+.scard:hover { border-color: var(--border-secondary); }
 .scard__title { margin: var(--s-4) 0 0; color: var(--ink); }
 .scard > .srow:last-child, .scard > :last-child .srow:last-child, .scard > .callapps:last-child { border-bottom: 0; }
 .see-also { margin: 0; }
@@ -407,6 +413,11 @@
   margin: 0; font-size: var(--text-sm); line-height: 1.45; color: var(--ink-2);
 }
 .asr-route__error { flex-basis: 100%; }
+.asr-download {
+  display: flex; flex-direction: column; gap: 6px; padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2);
+}
+.asr-download__title { font-size: var(--text-xs); font-weight: 500; color: var(--ink); }
 
 /* «Где хранить движок и модели»: папка, проверка перед переносом, ход, вопрос об остатках. */
 .storage { display: flex; flex-direction: column; gap: var(--s-2); width: 100%; min-width: 0; }
@@ -422,9 +433,66 @@
 .storage__line { font-size: var(--text-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .storage-missing .storage__actions { justify-content: center; margin-top: var(--s-2); }
 
-/* «Движок и модели»: строка модели — бейджи и кнопки по центру строки, загрузка с полоской во всю ширину. */
+/* «Модели речи на компьютере»: сводка, фильтр, группы по назначению и карточки прогресса. */
+.models-alert { margin: var(--s-3) 0 var(--s-1); }
+.models-alert__act { margin-top: var(--s-2); }
+.models-summary {
+  display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-2) var(--s-3);
+  margin: var(--s-3) 0 var(--s-1); padding: 10px 12px;
+  border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2);
+}
+.models-summary__stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-2) var(--s-4); font-size: var(--text-sm); color: var(--ink-2); }
+.models-summary__item strong { font-weight: 600; color: var(--ink); }
+.models-summary__controls { display: flex; align-items: center; gap: var(--s-2); margin-left: auto; }
+.models-filter {
+  display: inline-flex; align-items: center; gap: 2px; padding: 2px;
+  border-radius: var(--r-md); background: var(--fill);
+}
+.models-filter__btn {
+  height: 26px; padding: 0 10px; border: 0; border-radius: calc(var(--r-md) - 2px);
+  background: transparent; color: var(--ink-2); font: 500 var(--text-xs)/1 var(--font-body);
+  cursor: pointer; transition: background var(--d-fast), color var(--d-fast), box-shadow var(--d-fast), transform 120ms var(--ease-spring);
+}
+.models-filter__btn:hover:not([aria-pressed="true"]) { color: var(--ink); }
+.models-filter__btn:active { transform: scale(0.96); }
+.models-filter__btn[aria-pressed="true"] {
+  background: var(--segment); color: var(--segment-foreground); box-shadow: var(--surface-shadow);
+}
+.models-filter__btn[aria-pressed="true"]:focus-visible {
+  box-shadow: var(--focus-ring), var(--surface-shadow);
+}
+.models-group { margin-top: var(--s-3); }
+.models-group--storage { padding-top: var(--s-2); border-top: 1px solid var(--hairline); }
+.models-group__head { display: flex; align-items: center; gap: var(--s-2); padding: var(--s-2) 0 4px; }
+.models-group__title { margin: 0; font-size: var(--text-sm); font-weight: 600; color: var(--ink-2); }
+.models-group__count {
+  display: inline-flex; align-items: center; justify-content: center; min-width: 20px; height: 18px; padding: 0 6px;
+  border-radius: var(--r-full); background: var(--fill); color: var(--ink-2); font-size: var(--text-xs); font-weight: 600;
+}
+.models-empty {
+  display: flex; align-items: center; gap: var(--s-2); padding: var(--s-4) 0;
+  font-size: var(--text-sm);
+}
+.model-row {
+  margin-inline: -8px; padding-inline: 8px; border-radius: var(--r-md);
+  transition: background var(--d-fast);
+}
+.model-row:hover { background: var(--surface-2); }
 .model-row .srow__label { display: inline-flex; align-items: center; gap: var(--s-2); flex-wrap: wrap; }
+.model-row__meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px var(--s-2); margin-top: 4px; }
+.model-row__tag {
+  display: inline-flex; align-items: center; height: 22px; padding: 0 8px; border-radius: var(--r-xs);
+  background: var(--fill); color: var(--ink-2); font-size: var(--text-xs); font-weight: 500;
+}
+.model-row__size { font-size: var(--text-xs); font-weight: 500; color: var(--ink-2); }
+.model-row__id {
+  margin-top: 2px; font-family: var(--font-code); font-size: var(--text-xs); color: var(--ink-3);
+  word-break: break-all;
+}
 .model-row__progress { flex-basis: 100%; }
+.model-row__download {
+  padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-2);
+}
 
 /* «Диагностика»: заголовок журналов с кнопкой «Обновить». */
 .diag__logs-head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--s-2); }
@@ -478,6 +546,9 @@
 .settings__menu > .ssearch { margin-inline: 10px; }
 /* Системная «×» поля type=search — прочь: очищает своя кнопка (и Esc). */
 .ssearch__input::-webkit-search-cancel-button, .ssearch__input::-webkit-search-decoration { -webkit-appearance: none; appearance: none; }
+.ssearch__kbd {
+  position: absolute; right: 8px; top: 50%; transform: translateY(-50%); pointer-events: none;
+}
 .ssearch__clear {
   position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 22px; height: 22px; padding: 0;
   border: 0; border-radius: 50%; background: none; color: var(--ink-3); display: grid; place-items: center; cursor: pointer;

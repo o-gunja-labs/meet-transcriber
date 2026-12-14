@@ -17,11 +17,33 @@ export const jobActive = (j: Job | null | undefined) => j?.state === "queued" ||
 /** `folder` задачи → задача. */
 export type TrackedJobs = Record<string, Job>;
 
+const jobListeners = new Map<string, Set<(job: Job) => void>>();
+
+function emitTrackedJob(kind: string, job: Job): void {
+  jobListeners.get(kind)?.forEach((fn) => fn(job));
+}
+
 /** `onSettled` — задача кончилась (успехом или нет); должна быть стабильной (useCallback). */
 export function useTrackedJobs(endpoint: Endpoint, kind: string, onSettled: () => void) {
   const [jobs, setJobs] = useState<TrackedJobs>({});
-  /** Следить за задачей, которую только что поставили (или вернул резидент). */
-  const track = useCallback((job: Job) => setJobs((cur) => ({ ...cur, [job.folder]: job })), []);
+  /** Следить за задачей, которую только что поставили (или вернул резидент), и сообщить остальным блокам. */
+  const track = useCallback((job: Job) => {
+    setJobs((cur) => ({ ...cur, [job.folder]: job }));
+    emitTrackedJob(kind, job);
+  }, [kind]);
+
+  useEffect(() => {
+    let set = jobListeners.get(kind);
+    if (!set) { set = new Set(); jobListeners.set(kind, set); }
+    const onJob = (job: Job) => {
+      setJobs((cur) => (cur[job.folder]?.id === job.id ? cur : { ...cur, [job.folder]: job }));
+    };
+    set.add(onJob);
+    return () => {
+      set?.delete(onJob);
+      if (set && set.size === 0) jobListeners.delete(kind);
+    };
+  }, [kind]);
 
   // Вернулись на экран, пока задачи идут, — подхватить их, чтобы виден был ход.
   useEffect(() => {

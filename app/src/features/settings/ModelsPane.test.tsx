@@ -126,4 +126,30 @@ test("подхватывает все идущие загрузки, а не о�
   const small = await screen.findByRole("group", { name: "Whisper small" });
   expect(await within(small).findByText("25 %")).toBeInTheDocument();
   expect(within(screen.getByRole("group", { name: "GigaAM CTC" })).getByText("75 %")).toBeInTheDocument();
+  expect(screen.getByText("Скачивается: 2")).toBeInTheDocument();
+});
+
+test("сводка каталога, группировка по назначению и фильтр «Скачанные»", async () => {
+  vi.mocked(api.getModels).mockResolvedValue({
+    ...state(null),
+    can_download_gigaam: true,
+    items: [
+      model("Systran/faster-whisper-small", "Whisper small", { downloaded: true, size_gb: 1.5, size_on_disk: Math.round(1.5 * 1024 ** 3) }),
+      model("gigaam/v3_e2e_rnnt", "GigaAM RNNT", { backend: "gigaam", downloaded: false, size_gb: 0.45 }),
+      model("pyannote/speaker-diarization-3.1", "Разделение на спикеров", { kind: "diarization", downloaded: false, size_gb: 0.3 }),
+    ],
+  });
+  render(<ModelsPane endpoint={ep} />);
+  expect(await screen.findByText("1 из 3")).toBeInTheDocument();
+  expect(screen.getByRole("heading", { level: 4, name: "Распознавание речи" })).toBeInTheDocument();
+  expect(screen.getByRole("heading", { level: 4, name: "Спикеры и время слов" })).toBeInTheDocument();
+  expect(screen.getByRole("group", { name: "GigaAM RNNT" })).toBeInTheDocument();
+
+  await userEvent.click(screen.getByRole("button", { name: "Скачанные" }));
+  expect(screen.getByRole("group", { name: "Whisper small" })).toBeInTheDocument();
+  expect(screen.queryByRole("group", { name: "GigaAM RNNT" })).toBeNull();
+  expect(screen.queryByRole("group", { name: "Разделение на спикеров" })).toBeNull();
+
+  await userEvent.click(screen.getByRole("button", { name: "Все" }));
+  expect(screen.getByRole("group", { name: "Разделение на спикеров" })).toBeInTheDocument();
 });

@@ -22,6 +22,7 @@ import { asrFit, asrNow } from "./asrFit";
 import { TextRow } from "./fields";
 import { MacAccel, MacModel } from "./MacAsr";
 import { macModelOf, macView } from "./macRoute";
+import { bumpModels, useModelsTick } from "./ModelsPane";
 import { FineTuning, FitPanel, NowLine, SettingsCard, Switch, type Raw, type SetFn } from "./Section";
 import { AsrModelTip } from "./tips";
 
@@ -66,20 +67,58 @@ export function AsrSection({ draft, saved, set, endpoint, onOpenEngine, children
   const [modelsTried, setModelsTried] = useState(false);
   const loadEngine = useCallback(() => getEngine(endpoint).then(setEngine, () => {}), [endpoint]);
   const loadModels = useCallback(() => getModels(endpoint).then(setModels, () => {}), [endpoint]);
+  const modelsTick = useModelsTick();
   useEffect(() => {
     let alive = true;
     void getEngine(endpoint).then((e) => { if (alive) setEngine(e); }, () => {})
       .finally(() => { if (alive) setEngineTried(true); });
+    return () => { alive = false; };
+  }, [endpoint]);
+  useEffect(() => {
+    let alive = true;
     void getModels(endpoint).then((m) => { if (alive) setModels(m); }, () => {})
       .finally(() => { if (alive) setModelsTried(true); });
     return () => { alive = false; };
-  }, [endpoint]);
+  }, [endpoint, modelsTick]);
 
   const mac = macView(engine);
   // Подбор ждёт и каталог: в нём размеры моделей и какие из них только русские.
   const fitState = !engineTried || !modelsTried ? "loading" : engine ? "ready" : "unavailable";
   const fit = fitState === "ready" && engine ? asrFit(engine, draft.asr, models) : null;
   const gigaamOnMac = mac && macModelOf(draft.asr).startsWith(GIGAAM_PREFIX);
+  const onModelsChanged = useCallback(() => {
+    void loadModels();
+    bumpModels();
+  }, [loadModels]);
+
+  const modelCard = (
+    <SettingsCard key="model" title={mac ? "Модель и язык" : "Язык"}>
+      {mac && (
+        <MacModel draft={draft} set={set} engine={engine} models={models} endpoint={endpoint}
+          onModelsChanged={onModelsChanged} onEngineChanged={() => void loadEngine()} />
+      )}
+      <TextRow id="asr-language" label="Язык речи" short
+        hint={gigaamOnMac
+          ? "Для моделей Whisper: ru, en…; auto — определить по записи. GigaAM распознаёт только русский"
+          : mac ? "Код языка, например ru или en; auto — Whisper определит сам"
+            : "Код языка, например ru или en; auto — определить по записи. GigaAM понимает только русский: другие языки распознаёт Whisper"}
+        value={String(v("language") ?? "ru")} onChange={(x) => set("asr", "language", x)} />
+    </SettingsCard>
+  );
+
+  const deviceCard = (
+    <SettingsCard key="device" title="Устройство и движок">
+      <FitPanel state={fitState} plan={fit?.plan ?? null}
+        downloadNote={<>Скачать модели — в блоке{" "}
+          <Button variant="link" onClick={onOpenEngine}>«Модели речи на компьютере»</Button>.</>}
+        onApply={() => { for (const [k, x] of Object.entries(fit?.values ?? {})) set("asr", k, x); }} />
+      {mac ? <MacAccel engine={engine} onEngineChanged={() => void loadEngine()} /> : (
+        <AsrChoice draft={draft} saved={saved} set={set} engine={engine} engineTried={engineTried} models={models}
+          help={<AsrModelTip />} onOpenEngine={onOpenEngine} endpoint={endpoint} onModelsChanged={onModelsChanged} />
+      )}
+    </SettingsCard>
+  );
+
   return (
     <>
       {engineTried && <NowLine parts={asrNow(saved, engine, models, mac)} />}
@@ -88,28 +127,7 @@ export function AsrSection({ draft, saved, set, endpoint, onOpenEngine, children
           hint="Включено — расшифровка встаёт в очередь, как только запись остановлена; выключено — по кнопке «Расшифровать» в карточке"
           onChange={(x) => set("recording", "auto_transcribe", x)} />
       </SettingsCard>
-      <SettingsCard title="Устройство и движок">
-        <FitPanel state={fitState} plan={fit?.plan ?? null}
-          downloadNote={<>Скачать модели — в блоке{" "}
-            <Button variant="link" onClick={onOpenEngine}>«Модели речи на компьютере»</Button>.</>}
-          onApply={() => { for (const [k, x] of Object.entries(fit?.values ?? {})) set("asr", k, x); }} />
-        {mac ? <MacAccel engine={engine} onEngineChanged={() => void loadEngine()} /> : (
-          <AsrChoice draft={draft} saved={saved} set={set} engine={engine} engineTried={engineTried} models={models}
-            help={<AsrModelTip />} onOpenEngine={onOpenEngine} endpoint={endpoint} onModelsChanged={loadModels} />
-        )}
-      </SettingsCard>
-      <SettingsCard title={mac ? "Модель и язык" : "Язык"}>
-        {mac && (
-          <MacModel draft={draft} set={set} engine={engine} models={models} endpoint={endpoint}
-            onModelsChanged={() => void loadModels()} onEngineChanged={() => void loadEngine()} />
-        )}
-        <TextRow id="asr-language" label="Язык речи" short
-          hint={gigaamOnMac
-            ? "Для моделей Whisper: ru, en…; auto — определить по записи. GigaAM распознаёт только русский"
-            : mac ? "Код языка, например ru или en; auto — Whisper определит сам"
-              : "Код языка, например ru или en; auto — определить по записи. GigaAM понимает только русский: другие языки распознаёт Whisper"}
-          value={String(v("language") ?? "ru")} onChange={(x) => set("asr", "language", x)} />
-      </SettingsCard>
+      {mac ? [modelCard, deviceCard] : [deviceCard, modelCard]}
       {children}
       <FineTuning>
         <Switch label="Уточнять время каждого слова" hint="Точнее границы реплик; расшифровка занимает немного больше времени. После GigaAM не нужно: время слов у него своё"

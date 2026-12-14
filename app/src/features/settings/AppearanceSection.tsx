@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { Alert } from "@heroui/react";
 import { type Endpoint, patchSettings } from "../../lib/api";
 import { errorText } from "../../lib/format";
 import {
@@ -96,7 +97,14 @@ export function AppearanceSection({ endpoint, value, onPreview }: {
         value={value.auroraStyle} options={STYLE_OPTIONS} onChange={(auroraStyle) => change({ ...value, auroraStyle })} />
       <Switch label="Живое сияние" hint="Медленный дрейф сияния. При «Уменьшить движение» в системе выключено всегда"
         value={value.motion} onChange={(motion) => change({ ...value, motion })} />
-      {error && <p className="appearance__error" role="alert">Не удалось сохранить оформление: {error}</p>}
+      {error && (
+        <Alert status="danger" className="appearance__error" role="alert">
+          <Alert.Indicator />
+          <Alert.Content>
+            <Alert.Description>Не удалось сохранить оформление: {error}</Alert.Description>
+          </Alert.Content>
+        </Alert>
+      )}
     </div>
   );
 }
