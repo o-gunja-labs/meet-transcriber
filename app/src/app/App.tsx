@@ -152,6 +152,20 @@ export function App() {
   // Клик по уведомлению: оболочка присылает id записи (подписка одна — вопрос о настройках через ref).
   const leaveRef = useRef(leaveSettings);
   leaveRef.current = leaveSettings;
+  const selectRef = useRef(select);
+  selectRef.current = select;
+
+  // Глобальные шорткаты разделов: ⌘1 / Ctrl+1 (Записи), ⌘2 / Ctrl+2 (Голоса), ⌘3 или ⌘, / Ctrl+, (Настройки).
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey || e.defaultPrevented) return;
+      if (e.code === "Digit1") { e.preventDefault(); selectRef.current("recordings"); }
+      else if (e.code === "Digit2") { e.preventDefault(); selectRef.current("voices"); }
+      else if (e.code === "Digit3" || e.code === "Comma") { e.preventDefault(); selectRef.current("settings"); }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Крестик главного окна при несохранённых настройках: оболочка придержала
   // закрытие и спрашивает — тот же вопрос; ответ уходит обратно в оболочку.

@@ -6,8 +6,12 @@
   background: var(--surface-1); border-right: 1px solid var(--hairline);
   display: flex; flex-direction: column; align-items: center; gap: 4px;
 }
+/* macOS Tauri TitleBarStyle::Overlay: место под светофор ● ● ● сверху. */
+:root[data-os="macos"][data-shell="tauri"] .rail { padding-top: 38px; }
+.rail__tip { display: inline-flex; align-items: center; gap: 8px; }
 /* Знак Meet 24 px: над кнопкой записи 48 — с отступом 8, не теряется. */
-.rail__mark { flex: none; height: 40px; display: grid; place-items: center; margin-bottom: 8px; user-select: none; }
+.rail__mark { flex: none; height: 40px; display: grid; place-items: center; margin-bottom: 8px; user-select: none; transition: transform 180ms var(--ease-bounce); }
+.rail__mark:hover { transform: scale(1.06); }
 .rail__sep { flex: none; width: 32px; height: 1px; margin: 8px 0; background: var(--hairline); }
 /* «Настройки» и предупреждения — внизу рейки. */
 .rail__foot {
@@ -15,7 +19,9 @@
   display: flex; flex-direction: column; align-items: center; gap: 4px;
 }
 .rail .btn--lg.btn--icon { flex: none; width: var(--control-lg); }
-.rail .btn--lg svg { width: var(--icon-lg); height: var(--icon-lg); }
+.rail .btn--lg svg { width: var(--icon-lg); height: var(--icon-lg); transition: transform 160ms var(--ease-spring); }
+.rail .btn--lg:hover:not(:disabled) svg { transform: scale(1.08); }
+.rail .btn--lg:active:not(:disabled) svg { transform: scale(0.92); }
 /* Выбранный раздел — «глубокая» заливка и контур (контур — outline: box-shadow занят рамкой фокуса). */
 .rail__item[aria-current="page"] { outline: 1px solid var(--control-line); outline-offset: -1px; }
 

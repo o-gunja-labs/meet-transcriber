@@ -1,14 +1,16 @@
 /* «Улучшить расшифровку»: лист Aurora 560 по центру (макет «Диалог „Улучшить“») — список замен. */
 .sheet.improve {
   width: min(560px, 100%); max-height: calc(100vh - 2 * var(--s-4)); overflow-y: auto;
-  padding: var(--s-6); gap: 14px; font-size: var(--text-sm); color: var(--ink);
+  padding: var(--s-6); gap: 14px; font-size: var(--text-sm); color: var(--overlay-foreground);
+  background: var(--overlay); border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--overlay-shadow);
 }
 .improve__head { display: flex; align-items: center; gap: 8px; }
 .improve__head .agent-mark { color: var(--ink); }
 .improve__head h3 { flex: 1; min-width: 0; }
 .improve__head h3:focus { outline: none; } /* фокус ставится программно при открытии */
 .sheet .improve__lead { font-size: var(--text-sm); line-height: 1.45; }
-.improve__error { color: var(--danger); font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.improve__error { font-size: var(--text-sm); line-height: 1.45; overflow-wrap: anywhere; }
+.improve__error-act { margin-top: 8px; }
 .improve__work { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
 .sheet .improve__hint { font-size: var(--text-xs); line-height: 1.45; }
 .sheet .improve__empty { color: var(--ink); font-size: var(--text-sm); line-height: 1.45; }

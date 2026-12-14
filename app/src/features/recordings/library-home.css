@@ -24,12 +24,13 @@
 .lib-home__label { margin: 0; color: var(--ink-3); font: 500 var(--text-sm)/var(--lh-snug) var(--font-body); }
 /* Последняя встреча — карточка-кнопка: название и мета слева, состояние и стрелка справа. */
 .lib-home__rec {
-  display: flex; align-items: center; gap: var(--s-3); width: 100%; box-sizing: border-box;
+  display: flex; flex-direction: row; align-items: center; justify-content: space-between; gap: var(--s-3);
+  width: 100%; box-sizing: border-box;
   padding: var(--s-3) var(--s-4); color: var(--ink); font: inherit; text-align: left; cursor: pointer;
   transition: background var(--d), border-color var(--d);
 }
 .lib-home__rec:hover { background: var(--surface-2); border-color: var(--hairline-strong); }
-/* Тень карточки не вытесняет рамку фокуса Aurora. */
+/* Тень карточки не вытесняет рамку фокуса. */
 .lib-home__rec:focus-visible { box-shadow: var(--focus-ring), var(--elev-1); }
 .lib-home__rec-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .lib-home__rec-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }

@@ -52,9 +52,10 @@
 .card__person {
   flex: none; display: inline-grid; padding: 0; border: 0; border-radius: var(--r-full); background: none;
   box-shadow: 0 0 0 2px var(--canvas); cursor: pointer;
+  transition: transform 160ms var(--ease-spring);
 }
 .card__person + .card__person { margin-left: -6px; }
-.card__person:hover { position: relative; z-index: 1; }
+.card__person:hover { position: relative; z-index: 1; transform: translateY(-2px) scale(1.08); }
 .card__people-names {
   min-width: 0; padding: 2px 4px; margin: 0 -4px; border: 0; border-radius: var(--r-xs); background: none;
   color: var(--ink-2); font: inherit; text-align: left; overflow-wrap: anywhere;
@@ -93,8 +94,8 @@ button.card__people-names:hover { background: var(--surface-2); color: var(--ink
 
 /* Тело карточки — под вкладками (CardTabs), граница сверху; прокручивается только оно. */
 .card__body {
-  flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: 12px; padding: 8px 24px 16px;
-  overflow-y: auto; scrollbar-gutter: stable; border-top: 1px solid var(--hairline);
+  flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; margin-top: 12px; padding: 12px 24px 28px;
+  overflow-y: auto; overflow-x: hidden; scrollbar-gutter: stable; border-top: 1px solid var(--hairline);
 }
 .card__failed { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 .card__failed .card__error { margin: 0; }

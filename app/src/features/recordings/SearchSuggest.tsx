@@ -14,12 +14,14 @@
  * дату…») видны в списке, но не выбираются (`aria-disabled`).
  */
 
+import { Kbd } from "@heroui/react";
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Search } from "lucide-react";
 import { getParticipants, type Endpoint } from "../../lib/api";
 import {
   nameMatches, personQuery, suggestions, type PersonOption, type QueryContext, type Suggestion,
 } from "../../lib/libraryQuery";
+import { IS_MAC } from "../../lib/platform";
 import { CategoryDot } from "../../ui/Category";
 import { Icon } from "../../ui/Icon";
 
@@ -161,8 +163,14 @@ export function SearchSuggest({ value, onChange, onApply, onBackspaceEmpty, endp
         onKeyDown={onKeyDown}
         onBlur={() => setOpen(false)}
       />
+      {!value && (
+        <Kbd className="rec-search__kbd" aria-hidden="true">
+          <Kbd.Abbr keyValue={IS_MAC ? "command" : "ctrl"} />
+          <Kbd.Content>K</Kbd.Content>
+        </Kbd>
+      )}
       {/* Список в разметке всегда (aria-controls указывает на существующее), пустой — скрыт. */}
-      <ul id={listId} role="listbox" aria-label="Подсказки поиска" className="rec-suggest glass glass--dense" hidden={!shown}>
+      <ul id={listId} role="listbox" aria-label="Подсказки поиска" className="rec-suggest" hidden={!shown}>
         {shown && options.map((o, i) => (
           <li key={o.id} id={optionId(i)} role="option" aria-selected={i === at} aria-disabled={o.disabled || undefined}
             className={`rec-suggest__option rec-suggest__option--${o.kind}${i === at ? " rec-suggest__option--active" : ""}`}

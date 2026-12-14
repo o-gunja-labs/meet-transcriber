@@ -1,5 +1,7 @@
+import { Kbd } from "@heroui/react";
 import { AudioLines, Settings, Users, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { IS_MAC } from "../lib/platform";
 import { Button } from "../ui/Button";
 import { Icon } from "../ui/Icon";
 import { MeetMark } from "../ui/MeetMark";
@@ -9,15 +11,14 @@ import "./rail.css";
 export type Section = "recordings" | "voices" | "settings";
 
 const LABEL: Record<Section, string> = { recordings: "Записи", voices: "Голоса", settings: "Настройки" };
+const SHORTCUT: Record<Section, string> = { recordings: "1", voices: "2", settings: "," };
 const ICON: Record<Section, LucideIcon> = { recordings: AudioLines, voices: Users, settings: Settings };
 
 /**
- * Рейка разделов (60 px, по макету MeetApp): знак Meet, под ним — кнопка записи
- * (`record`, app/RecordingBadge), разделы «Записи» и «Голоса» кнопками-значками,
- * внизу — предупреждения записи (`alerts`) и «Настройки». Подписи — доступные
- * имена кнопок и подсказки справа. Группы встреч — не здесь, а кнопкой-списком
- * над списком записей (features/groups/GroupsPicker).
- * Пустое место рейки перетаскивает окно (атрибут — только у самой рейки).
+ * Рейка разделов (60 px): знак Meet, под ним — кнопка записи (`record`,
+ * app/RecordingBadge), разделы «Записи» и «Голоса» кнопками-значками,
+ * внизу — предупреждения записи (`alerts`) и «Настройки». В подсказках справа —
+ * название и горячая клавиша на HeroUI `<Kbd>` (`⌘1`/`⌘2`/`⌘,` на macOS).
  */
 export function Nav({ section, onSelect, record, alerts }: {
   section: Section;
@@ -27,9 +28,18 @@ export function Nav({ section, onSelect, record, alerts }: {
 }) {
   const item = (id: Section) => {
     const current = id === section;
+    const tip = (
+      <span className="rail__tip">
+        <span>{LABEL[id]}</span>
+        <Kbd>
+          <Kbd.Abbr keyValue={IS_MAC ? "command" : "ctrl"} />
+          <Kbd.Content>{SHORTCUT[id]}</Kbd.Content>
+        </Kbd>
+      </span>
+    );
     return (
       // Подсказка справа повторяет имя кнопки — диктору описанием не нужна.
-      <Tip content={LABEL[id]} side="right" describe={false}>
+      <Tip content={tip} side="right" describe={false}>
         <Button variant={current ? "deep" : "ghost"} size="lg" className="btn--icon rail__item"
           aria-label={LABEL[id]} aria-current={current ? "page" : undefined} onClick={() => onSelect(id)}>
           <Icon as={ICON[id]} />

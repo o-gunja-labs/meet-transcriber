@@ -188,6 +188,16 @@
 .pspeed__item[aria-checked="true"] { color: var(--accent-line); }
 .pspeed__check { display: inline-flex; width: var(--icon-sm); flex: none; }
 
+/* Узкая и средняя карточка: на ширине до 760 px правая часть плеера (сегмент дорожек,
+   скорость, «Только важное») переносится на отдельную строку, чтобы не наезжать на таймер. */
+@container (max-width: 760px) {
+  .player.player--yt:not(.player--compact) {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-areas: "bar" "left" "right";
+    gap: 6px;
+  }
+  .player__right { flex-wrap: wrap; justify-content: flex-start; }
+}
 /* Узкая карточка: подписи кнопок — только значки, название главы короче. */
 @container (max-width: 620px) {
   .player__btn-text { display: none; }

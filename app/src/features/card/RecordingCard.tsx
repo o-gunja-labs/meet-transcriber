@@ -362,7 +362,7 @@ export function RecordingCard({
     endpoint, id, folder: rec?.path ?? null, jobs, version: rec, head: rec?.edit_head,
     noModel: noProvider(assistantInfo), noModelReason: noModelText(assistantInfo),
     models: modelChoices(assistantInfo), playable: !!rec && Object.keys(rec.tracks).length > 0 && !audioFailed,
-    onPlay: playPhrase, onChanged: speakersChanged,
+    onPlay: playPhrase, onChanged: speakersChanged, onOpenSettings,
   });
   // Разметка по репликам — один раз на анализ (и на смену расшифровки или настроек).
   const segmentCount = segments?.length ?? 0;

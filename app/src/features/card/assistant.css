@@ -10,7 +10,7 @@
 .card-tabs__list { max-width: 100%; overflow-x: auto; scrollbar-width: none; }
 /* Агент записи работает (agentSessions): точка 6 px цвета акцента на вкладке «Агент». */
 .card-tabs__list .agent-live { flex: none; width: 6px; height: 6px; border-radius: var(--r-full); background: var(--accent); }
-.card-tabs__panel { flex: 1; display: flex; flex-direction: column; }
+.card-tabs__panel { flex: 1; display: flex; flex-direction: column; animation: meet-fade-up 170ms var(--ease-spring) both; }
 .card-tabs__panel[hidden] { display: none; }
 
 .assist { flex: 1; display: flex; flex-direction: column; gap: 10px; }

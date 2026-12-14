@@ -24,19 +24,30 @@
    своей рамки фокуса нет — её рисует `.field`. Значок и список подсказок отсчитываются от
    строки: подсказки — во всю её ширину, под полем и «Фильтрами», поверх списка записей. */
 .rec-list__search { position: relative; display: flex; align-items: center; gap: 6px; }
-.rec-search { flex: 1; min-width: 0; }
-.rec-list__search > .rec-search { position: static; }
-.rec-list__search .rec-search__input.field--md { padding-right: 12px; }
+.rec-search { flex: 1; min-width: 0; position: relative; }
+.rec-list__search > .rec-search { position: relative; }
+.rec-list__search .rec-search__input.field--md {
+  padding-right: 48px;
+  background: var(--field-background); border: 1px solid var(--border); box-shadow: var(--field-shadow);
+  border-radius: var(--r-control);
+}
+.rec-search__kbd {
+  position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+  pointer-events: none; opacity: 0.72;
+}
 .rec-suggest {
   position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: var(--z-dropdown);
   max-height: 300px; overflow-y: auto; margin: 0; padding: 6px; list-style: none;
   display: flex; flex-direction: column; gap: 2px;
-  border-radius: var(--r-lg); box-shadow: var(--elev-3);
+  background: var(--overlay); color: var(--overlay-foreground);
+  border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--overlay-shadow);
+  animation: meet-pop-in 150ms var(--ease-spring) both;
 }
 .rec-suggest[hidden] { display: none; }
 .rec-suggest__option {
   display: flex; align-items: center; gap: 8px; min-height: var(--control-sm); padding: 0 10px;
   border-radius: var(--r-control-sm); color: var(--ink-2); font-size: var(--text-sm); cursor: pointer;
+  transition: background var(--d-fast), color var(--d-fast);
 }
 .rec-suggest__option--active { background: var(--surface-3); color: var(--ink); }
 /* Пояснение («Не понял дату «абв»»): видно, но не выбирается. */
@@ -74,8 +85,9 @@
 /* Строки записей: заголовок (полужирный у выбранной), мета `--ink-3` 12 px — дата, длительность,
    точка категории; справа — бейдж статуса; ход расшифровки — полосой 4 px внизу строки. */
 .rec-list__items { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
-.rec-item { position: relative; border-radius: var(--r-sm); transition: background var(--d); }
+.rec-item { position: relative; border-radius: var(--r-sm); transition: background var(--d-fast), transform 120ms var(--ease-spring); }
 .rec-item:hover { background: var(--surface-2); }
+.rec-item:active { transform: scale(0.992); }
 /* Выбранная — заливка и контур (inset-тень на строке: у кнопки внутри тень занята рамкой фокуса). */
 .rec-item--selected, .rec-item--selected:hover { background: var(--surface-3); box-shadow: inset 0 0 0 1px var(--control-line); }
 .rec-item__main {

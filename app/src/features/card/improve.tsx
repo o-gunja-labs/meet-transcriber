@@ -13,6 +13,7 @@
 
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { Alert, Surface } from "@heroui/react";
 import { ChevronDown, ChevronRight, Pencil, Play, X } from "lucide-react";
 import {
   ApiError, applyImprove, dismissImproveHint, getImprove, runImprove, undoSpeakers, type Endpoint,
@@ -100,7 +101,7 @@ type Notice = { text: string; step?: string; undone?: boolean };
  * выбрасывает.
  */
 export function useImprove({
-  endpoint, id, folder, jobs, version, head, noModel, noModelReason, models = NO_MODELS, playable, onPlay, onChanged,
+  endpoint, id, folder, jobs, version, head, noModel, noModelReason, models = NO_MODELS, playable, onPlay, onChanged, onOpenSettings,
 }: {
   endpoint: Endpoint;
   id: string;
@@ -118,6 +119,8 @@ export function useImprove({
   onPlay: (start: number, until: number) => void;
   /** Применено или отменено: перечитать запись. */
   onChanged: () => void;
+  /** Перейти в раздел настроек (например, «ai» при сбое нейросети). */
+  onOpenSettings?: (section: string) => void;
 }) {
   const [state, setState] = useState<ImproveState | null>(null);
   const [open, setOpen] = useState(false);
@@ -244,6 +247,7 @@ export function useImprove({
   const dialog = open ? (
     <ImproveDialog state={shown} busy={busy} error={error} playable={playable} onPlay={onPlay}
       onApply={(ids, extra, rules, terms, targets) => void apply(ids, extra, rules, terms, targets)} onRerun={blocked ? undefined : () => void rerun()}
+      onOpenSettings={onOpenSettings}
       onClose={() => { setOpen(false); setError(null); }} />
   ) : null;
   const bar = notice ? (
@@ -463,7 +467,7 @@ function Target({ group, value, onChange, onInvalid }: {
 }
 
 /** Окно «Улучшить расшифровку»: ход задачи или короткий список замен. */
-export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, onRerun, onClose }: {
+export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, onRerun, onOpenSettings, onClose }: {
   state: ImproveState | null;
   busy: boolean;
   error: string | null;
@@ -474,6 +478,8 @@ export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, o
     targets?: Record<string, string>) => void;
   /** «Проверить заново»; нет — модель не подключена. */
   onRerun?: () => void;
+  /** Открыть раздел настроек (при ошибке нейросети — «ai»). */
+  onOpenSettings?: (section: string) => void;
   onClose: () => void;
 }) {
   const [scope, setScope] = useState<ImproveScope>("terms");
@@ -544,10 +550,25 @@ export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, o
   );
 
   const failure = state?.state === "failed" ? (
-    <div className="improve__error" role="alert">
-      Улучшение расшифровки не удалось{state.error ? `: ${state.error}` : ""}
-      {groups.length > 0 && <span className="muted"> · ниже — прежний список</span>}
-    </div>
+    <Alert status="danger" className="improve__error" role="alert">
+      <Alert.Indicator />
+      <Alert.Content>
+        <Alert.Title>Улучшение расшифровки не удалось{state.error ? ": " : ""}</Alert.Title>
+        {(state.error || groups.length > 0) && (
+          <Alert.Description>
+            {state.error}
+            {groups.length > 0 && <span className="muted"> · ниже — прежний список</span>}
+          </Alert.Description>
+        )}
+        {onOpenSettings && (
+          <div className="improve__error-act">
+            <Button variant="secondary" size="xs" onClick={() => { onClose(); onOpenSettings("ai"); }}>
+              Настройки нейросети
+            </Button>
+          </div>
+        )}
+      </Alert.Content>
+    </Alert>
   ) : null;
   let content: ReactNode;
   if (!state || state.state === "queued" || state.state === "running" || (state.state === "none" && busy)) {
@@ -704,7 +725,7 @@ export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, o
   return createPortal(
     <div className="backdrop backdrop--modal confirm-layer" role="presentation"
       onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="sheet improve" role="dialog" aria-modal="true" aria-labelledby="improve-title">
+      <Surface variant="default" className="sheet improve" role="dialog" aria-modal="true" aria-labelledby="improve-title">
         <div className="improve__head">
           <AgentMark size={18} />
           <h3 id="improve-title" tabIndex={-1} ref={title}>Улучшить расшифровку</h3>
@@ -714,7 +735,14 @@ export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, o
           ИИ ищет неверно распознанные термины и предлагает замены. Меняются только эти слова: фразы не
           переписываются, спикеры не меняются. Применённое можно отменить в истории изменений.
         </p>
-        {error && <div className="improve__error" role="alert">{error}</div>}
+        {error && (
+          <Alert status="danger" className="improve__error" role="alert">
+            <Alert.Indicator />
+            <Alert.Content>
+              <Alert.Description>{error}</Alert.Description>
+            </Alert.Content>
+          </Alert>
+        )}
         {state?.state === "failed" && groups.length > 0 && failure}
         {content}
         <div className="improve__foot">
@@ -736,7 +764,7 @@ export function ImproveDialog({ state, busy, error, playable, onPlay, onApply, o
             )}
           </span>
         </div>
-      </div>
+      </Surface>
     </div>,
     document.body,
   );
