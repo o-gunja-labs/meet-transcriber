@@ -2,13 +2,19 @@
    занятость (индикатор поверх подписи, ширина не меняется), ссылка в строке
    текста, «опасная» кнопка-значок (краснеет только при наведении), нажатая
    кнопка-переключатель. Корневой .btn объявлен в controls.css. */
-button.btn { position: relative; }
+button.btn {
+  position: relative;
+  transition: transform 120ms var(--ease-spring), background var(--d-fast), color var(--d-fast), border-color var(--d-fast), opacity var(--d-fast);
+}
 /* Плотная кнопка (xs, 28) — значок 14 px: «.btn svg» дизайн-системы ставит 16 при любой плотности. */
 .btn[data-density="compact"] svg { width: var(--icon-sm); height: var(--icon-sm); }
 /* «.btn:disabled» Aurora — pointer-events: none: подсказка (title с причиной недоступности)
    не всплывала, нажатие проваливалось к родителю. Кнопка и так неактивна — она disabled. */
-button.btn:disabled { pointer-events: auto; cursor: default; }
-button.btn:active:not(:disabled):not([aria-disabled="true"]) { transform: translateY(1px); }
+button.btn:disabled { pointer-events: auto; cursor: default; opacity: var(--disabled-opacity); }
+button.btn--primary:disabled { background: var(--default); color: var(--muted); opacity: 0.78; }
+button.btn--ghost:disabled { color: var(--muted); opacity: 0.45; }
+button.btn--link:disabled { color: var(--muted); opacity: 0.45; text-decoration-color: transparent; }
+button.btn:not(.btn--link):active:not(:disabled):not([aria-disabled="true"]) { transform: scale(0.97); }
 .btn__label { display: inline-flex; align-items: center; gap: inherit; min-width: 0; }
 /* Знак агента в кнопке («Спросить агента», «Улучшить») — цвета подписи: свой
    --ink-2 (.agent-mark) на заливке btn--aurora не читался. */
@@ -16,14 +22,16 @@ button.btn:active:not(:disabled):not([aria-disabled="true"]) { transform: transl
 .btn--busy { cursor: progress; }
 .btn--busy .btn__label { visibility: hidden; }
 .btn__spinner {
-  position: absolute; top: 50%; left: 50%; width: 14px; height: 14px; margin: -7px 0 0 -7px;
-  border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%;
-  animation: btn-spin 0.7s linear infinite;
+  position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);
 }
-.btn__spinner--static { position: static; margin: 0; flex: none; }
-@keyframes btn-spin { to { transform: rotate(360deg); } }
+.btn__spinner--static { position: static; transform: none; flex: none; }
+/* Плотная кнопка xs (28 px) поверх HeroUI sm. */
+.button.btn[data-density="compact"] { height: 28px; min-height: 28px; padding-inline: 10px; font-size: var(--text-xs); }
+.button.btn.btn--icon[data-density="compact"] { width: 28px; padding-inline: 0; }
+.button.btn--mono { background: var(--foreground); color: var(--background); }
+.button.btn--mono:hover:not(:disabled) { background: var(--primary-hover); }
 .btn--link {
-  height: auto; padding: 0; border: 0; background: none; color: var(--link); font: inherit;
+  height: auto; min-height: 0; padding: 0; border: 0; border-radius: 0; background: none; color: var(--link); font: inherit;
   text-decoration: underline; text-decoration-color: var(--hairline-strong); text-underline-offset: 3px;
 }
 .btn--link:hover { background: none; text-decoration-color: var(--ink-3); }
@@ -32,7 +40,7 @@ button.btn:active:not(:disabled):not([aria-disabled="true"]) { transform: transl
    у каждого варианта Aurora с :hover — его обычный вид (значения controls.css).
    Исключение — рамка «опасной»: обычная строится через color-mix(), которого в
    стилях окна нет (macOS 13); при наведении она полная --danger под opacity 0.5. */
-button.btn--primary:disabled:hover { --btn-g2: var(--accent-strong); }
+button.btn--primary:disabled:hover { --btn-g2: var(--accent-strong); background: var(--default); color: var(--muted); }
 button.btn--aurora:disabled:hover { background: var(--accent-soft); border-color: transparent; }
 button.btn--tonal:disabled:hover { background: var(--accent-soft); border-color: transparent; }
 button.btn--mono:disabled:hover { background: var(--primary); }

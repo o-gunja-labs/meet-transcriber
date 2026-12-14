@@ -1,15 +1,19 @@
-/* Круглый аватар (ui/Avatar): картинка человека или инициалы; цвет человека задаёт компонент, остальное — токены Aurora. */
+/* Круглый аватар на HeroUI v3 (`@heroui/react` `Avatar`): картинка человека или
+   инициалы; цвет человека — кольцом (`--person`), остальное — нативные токены. */
 .avatar {
   display: inline-flex; align-items: center; justify-content: center; flex: none;
-  border-radius: var(--r-full); overflow: hidden; background: var(--surface-3); color: var(--ink);
+  border-radius: var(--r-full); overflow: hidden; background: var(--default); color: var(--default-foreground);
   font-weight: 600; user-select: none;
 }
 .avatar img { width: 100%; height: 100%; object-fit: cover; }
-/* Человек с цветом: кольцо его цвета (--person) на --surface-2, инициалы — цветом текста темы.
-   Кольцо толщиной ~1/12 размера: 2 px у 24, 1.5 px у мелких (16–18), 3 px у крупных (72). */
+.avatar__initials {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 100%; height: 100%; background: transparent; color: inherit; font-size: inherit; font-weight: inherit;
+}
+/* Человек с цветом: кольцо его цвета (--person) на --surface-secondary, инициалы — цветом текста темы. */
 .avatar--person {
-  background: var(--surface-2);
+  background: var(--surface-secondary); color: var(--foreground);
   box-shadow: inset 0 0 0 clamp(1.5px, calc(1em * 0.2), 3px) var(--person);
 }
 /* Неназванный спикер: приглушённый, с тонким кольцом. */
-.avatar--unnamed { color: var(--ink-3); box-shadow: inset 0 0 0 1px var(--hairline-strong); }
+.avatar--unnamed { color: var(--muted); box-shadow: inset 0 0 0 1px var(--border); }

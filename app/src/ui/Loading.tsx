@@ -1,9 +1,10 @@
+import { Skeleton as HeroSkeleton, Spinner } from "@heroui/react";
 import { useEffect, useState, type ReactNode } from "react";
 import "./primitives.css";
 
 /**
- * Загрузка: индикатор и подпись — не сразу, а через `delay` мс. Быстрый
- * ответ не мигает индикатором, медленный не оставляет пустое место.
+ * Загрузка: индикатор HeroUI Spinner и подпись — не сразу, а через `delay` мс.
+ * Быстрый ответ не мигает индикатором, медленный не оставляет пустое место.
  */
 export function Loading({ label = "Загрузка…", delay = 300, className = "" }: {
   label?: string; delay?: number; className?: string;
@@ -16,14 +17,14 @@ export function Loading({ label = "Загрузка…", delay = 300, className 
   }, [delay]);
   return (
     <div className={`loading ${className}`.trim()} role="status" aria-live="polite" aria-busy="true">
-      {shown && <><span className="btn__spinner btn__spinner--static" aria-hidden="true" /><span>{label}</span></>}
+      {shown && <><Spinner size="sm" color="current" className="btn__spinner btn__spinner--static" aria-hidden="true" /><span>{label}</span></>}
     </div>
   );
 }
 
-/** Серая заготовка на месте строки, чипа или кнопки, пока нет данных. */
+/** Заготовка HeroUI Skeleton на месте строки, чипа или кнопки, пока нет данных. */
 export function Skeleton({ width, height = 12, className = "" }: { width?: number | string; height?: number; className?: string }) {
-  return <span className={`skeleton sk ${className}`.trim()} aria-hidden="true" style={{ width, height }} />;
+  return <HeroSkeleton className={`skeleton sk ${className}`.trim()} aria-hidden="true" style={{ width, height }} />;
 }
 
 /**

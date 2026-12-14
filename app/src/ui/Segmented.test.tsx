@@ -95,10 +95,10 @@ test("пояснение варианта — диктору; подсказка
   expect(personal).not.toHaveAttribute("title");
 });
 
-test("стили — только токены Aurora; выбранный по aria-checked как выбранная вкладка", () => {
+test("стили — только токены темы; выбранный по aria-checked как выбранная вкладка", () => {
   const css = readFileSync(join(process.cwd(), "src", "ui", "segmented.css"), "utf8").replace(/\/\*[\s\S]*?\*\//g, "");
   expect(css).not.toMatch(/#[0-9a-f]{3,8}\b|\brgba?\(|\bhsla?\(|\boklch\(/i);
-  expect(css).toMatch(/\.segmented button\[aria-checked='true'\]\s*\{[^}]*background: var\(--deep\)/);
+  expect(css).toMatch(/\.segmented button\[aria-checked='true'\]\s*\{[^}]*background: var\(--segment\)/);
 });
 
 test("недоступный вариант: disabled с подсказкой, стрелки его перескакивают, щелчок ничего не меняет", async () => {

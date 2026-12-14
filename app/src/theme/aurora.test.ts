@@ -48,10 +48,10 @@ test("значения тем у окна — только ползунки пр
 
 const cssImports = (src: string) => [...src.matchAll(/import "([^"]+\.css)";/g)].map((m) => m[1]!);
 
-test("все три окна подключают основу Aurora раньше своих стилей, ползунки — сразу после неё", () => {
+test("все три окна подключают тему HeroUI v3 раньше своих стилей, ползунки — сразу после неё", () => {
   for (const entry of ["main.tsx", join("live", "main.tsx"), join("tray", "main.tsx")]) {
     const css = cssImports(readFileSync(join(process.cwd(), "src", entry), "utf8"));
-    expect(css[0], entry).toMatch(/theme\/aurora\/index\.css$/);
+    expect(css[0], entry).toMatch(/theme\/heroui\.css$/);
     // Псевдонимов прежних имён (до этапа 7) нет ни в одном окне.
     expect(css.some((c) => c.endsWith("legacy-aliases.css")), entry).toBe(false);
     // Панель трея — без полос прокрутки окна (своих стилей окна она не берёт).

@@ -20,11 +20,15 @@
     a = { theme: hint, aurora: "violet", auroraStyle: "glow", motion: true };
   }
   var root = document.documentElement;
-  // ОС для стилей (theme/aurora-fixes.css: системный шрифт macOS).
+  // ОС и оболочка Tauri для стилей (шрифт macOS, отступ под светофор TitleBarStyle::Overlay).
   try { if (/^Mac/i.test(navigator.platform || "") || /Macintosh/.test(navigator.userAgent || "")) root.setAttribute("data-os", "macos"); } catch (e) {}
+  try { if (window.__TAURI_INTERNALS__) root.setAttribute("data-shell", "tauri"); } catch (e) {}
   var dark = !window.matchMedia || window.matchMedia("(prefers-color-scheme: dark)").matches;
   root.setAttribute("data-theme", a.theme === "system" ? (dark ? "dark" : "light") : a.theme);
   root.setAttribute("data-aurora", a.aurora);
   root.setAttribute("data-aurora-style", a.auroraStyle === "waves" ? "waves" : "glow");
-  if (a.motion === false) root.setAttribute("data-motion", "paused");
+  if (a.motion === false) {
+    root.setAttribute("data-motion", "paused");
+    root.setAttribute("data-reduce-motion", "true");
+  }
 })();

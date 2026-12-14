@@ -10,11 +10,11 @@
 }
 .slider__input::-webkit-slider-runnable-track {
   height: 4px; border-radius: var(--r-full);
-  background: linear-gradient(to right, var(--primary) 0 var(--slider-fill), var(--hairline-strong) var(--slider-fill) 100%);
+  background: linear-gradient(to right, var(--accent) 0 var(--slider-fill), var(--default) var(--slider-fill) 100%);
 }
 .slider__input::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 18px; height: 18px; margin-top: -7px;
-  border: 0; border-radius: 50%; background: var(--primary); box-shadow: 0 0 0 3px var(--canvas);
+  border: 2px solid var(--accent); border-radius: 50%; background: var(--surface); box-shadow: var(--surface-shadow);
   transition: transform var(--d-fast) var(--ease-out);
 }
 .slider__input:active:not(:disabled)::-webkit-slider-thumb { transform: scale(1.1); }

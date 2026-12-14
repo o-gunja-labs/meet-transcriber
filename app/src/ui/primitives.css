@@ -3,11 +3,19 @@
 
 /* --- Подтверждение (ui/ConfirmDialog) ------------------------------------ */
 /* Модальное: слой Aurora (.backdrop--modal) — по центру; окно — лист .sheet. */
-.confirm-layer { display: flex; align-items: center; justify-content: center; padding: var(--s-4); }
-.confirm { display: flex; flex-direction: column; gap: var(--s-2); width: min(440px, 100%); color: var(--ink); }
+.confirm-layer {
+  display: flex; align-items: center; justify-content: center; padding: var(--s-4); background: var(--backdrop);
+  animation: meet-fade-in 150ms ease-out both;
+}
+.confirm { display: flex; flex-direction: column; gap: var(--s-2); width: min(440px, 100%); color: var(--foreground); }
+.sheet.confirm {
+  background: var(--overlay); color: var(--overlay-foreground);
+  border: 1px solid var(--border); border-radius: var(--r-lg); box-shadow: var(--overlay-shadow);
+  animation: meet-pop-in 190ms var(--ease-spring) both;
+}
 .confirm:focus { outline: none; } /* фокус на самом окне — после щелчка по тексту */
 .confirm--inline {
-  width: auto; gap: 6px; padding: 10px 12px; background: var(--surface-2); border: 1px solid var(--hairline);
+  width: auto; gap: 6px; padding: 10px 12px; background: var(--surface-secondary); border: 1px solid var(--border);
   border-radius: var(--r-md);
 }
 .confirm__title { font: 600 var(--text-ui)/1.4 var(--font-body); }
@@ -90,10 +98,15 @@
   color: var(--ink); font: inherit; text-align: left; cursor: pointer;
 }
 .disclosure__head:hover .disclosure__chevron { color: var(--ink); }
-.disclosure__chevron { flex: none; color: var(--ink-2); transition: transform var(--d); }
+.disclosure__chevron { flex: none; color: var(--ink-2); transition: transform 200ms var(--ease-spring); }
 .disclosure--open > .disclosure__head .disclosure__chevron { transform: rotate(90deg); }
 .disclosure__body { padding: 0 0 4px; }
 
-/* --- Уведомление (ui/Toast): контейнер и вид — Aurora .toasts/.toast ----- */
+/* --- Уведомление (ui/Toast) на HeroUI v3 Surface ------------------------- */
+.toasts .toast {
+  background: var(--overlay); color: var(--overlay-foreground);
+  border: 1px solid var(--border); border-radius: var(--r-md); box-shadow: var(--overlay-shadow);
+  animation: meet-toast-in 220ms var(--ease-spring) both;
+}
 .toast__text { min-width: 0; overflow-wrap: anywhere; }
 .toast--error .toast__text { color: var(--danger); }

@@ -33,6 +33,7 @@ body { overflow: hidden; }
      (фокус, открытая запись), не прячется под ним. */
   --date-sec-head-h: 30px; scroll-padding-top: calc(var(--date-sec-head-h) + 2px);
 }
+:root[data-os="macos"][data-shell="tauri"] .pane-list { padding-top: 28px; }
 .pane-detail { flex: 1; min-width: 0; overflow: auto; background: var(--canvas); }
 
 /* Пустое состояние окна: по центру, заголовок и пояснение. Пустое на сиянии

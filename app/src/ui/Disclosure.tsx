@@ -1,11 +1,13 @@
-import { useId, useState, type ReactNode } from "react";
+import { Disclosure as HeroDisclosure } from "@heroui/react";
+import { useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import { Icon } from "./Icon";
 import "./primitives.css";
 
 /**
- * Раскрывающийся блок вместо `<details>`: тот же шеврон, что и в остальном
- * окне (поворачивается при раскрытии), заголовок — кнопка с aria-expanded.
+ * Раскрывающийся блок на HeroUI v3 (`@heroui/react` `Disclosure`): доступная
+ * кнопка с `aria-expanded` / `aria-controls`, поворачивающийся шеврон и
+ * ленивый рендер содержимого.
  */
 export function Disclosure({ title, children, defaultOpen = false, open: controlled, onToggle, className = "" }: {
   title: ReactNode;
@@ -17,15 +19,27 @@ export function Disclosure({ title, children, defaultOpen = false, open: control
 }) {
   const [own, setOwn] = useState(defaultOpen);
   const open = controlled ?? own;
-  const id = useId();
-  const toggle = () => { setOwn(!open); onToggle?.(!open); };
+  const handleChange = (next: boolean) => {
+    setOwn(next);
+    onToggle?.(next);
+  };
   return (
-    <div className={`disclosure${open ? " disclosure--open" : ""} ${className}`.trim()}>
-      <button type="button" className="disclosure__head" aria-expanded={open} aria-controls={id} onClick={toggle}>
-        <Icon as={ChevronRight} size="sm" className="disclosure__chevron" />
-        <span>{title}</span>
-      </button>
-      {open && <div className="disclosure__body" id={id}>{children}</div>}
-    </div>
+    <HeroDisclosure
+      isExpanded={open}
+      onExpandedChange={handleChange}
+      className={`${open ? "disclosure--open" : ""} ${className}`.trim() || undefined}
+    >
+      <HeroDisclosure.Heading>
+        <HeroDisclosure.Trigger className="disclosure__head">
+          <Icon as={ChevronRight} size="sm" className="disclosure__chevron" />
+          <span>{title}</span>
+        </HeroDisclosure.Trigger>
+      </HeroDisclosure.Heading>
+      <HeroDisclosure.Content>
+        <HeroDisclosure.Body className="disclosure__body">
+          {open ? children : null}
+        </HeroDisclosure.Body>
+      </HeroDisclosure.Content>
+    </HeroDisclosure>
   );
 }

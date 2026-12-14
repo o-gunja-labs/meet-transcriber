@@ -1,3 +1,4 @@
+import { Surface } from "@heroui/react";
 import { useEffect, useRef, type ReactNode } from "react";
 import { floatingStyle, useFloating, useTreeInside, type Align } from "./floating";
 import "./popover.css";
@@ -69,7 +70,7 @@ export function Popover({
   useEffect(() => { if (takeFocus) box.current?.focus({ preventScroll: true }); }, [takeFocus]);
 
   return (
-    <div ref={box} id={id} className="popover glass glass--dense" role="dialog" aria-label={label}
+    <Surface ref={box} id={id} variant="default" className="popover" role="dialog" aria-label={label}
       tabIndex={takeFocus ? -1 : undefined}
       // Фокус ушёл из окна в другое место окна приложения — закрыть (уход из приложения — нет).
       onBlur={takeFocus ? (e) => {
@@ -78,6 +79,6 @@ export function Popover({
       } : undefined}
       style={{ ...floatingStyle(pos), width }} onMouseDownCapture={mark}>
       {children}
-    </div>
+    </Surface>
   );
 }

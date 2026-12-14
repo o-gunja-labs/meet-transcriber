@@ -1,7 +1,7 @@
 // Панель записи под значком в строке меню macOS (окно `tray-panel`, создаёт оболочка).
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import "../theme/aurora/index.css";
+import "../theme/heroui.css";
 import "./tray.css";
 import { TrayWindow } from "./TrayWindow";
 

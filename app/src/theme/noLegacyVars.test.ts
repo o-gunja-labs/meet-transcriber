@@ -10,7 +10,7 @@ import { join, relative, sep } from "node:path";
  * имя, которое окно объявляет само как своё (с причиной ниже).
  */
 const SRC = join(process.cwd(), "src");
-const REMOVED = ["--bg", "--surface", "--surface-hover", "--line", "--line-2", "--text", "--text-2", "--text-3",
+const REMOVED = ["--bg", "--line", "--line-2", "--text", "--text-2", "--text-3",
   "--accent-hi", "--accent-glow", "--violet", "--red-glow", "--red", "--ok", "--run", "--err", "--amber", "--t",
   "--nav-w", "--list-w"];
 /** Своё имя окна → где и зачем объявлено. */

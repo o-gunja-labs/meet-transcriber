@@ -1,3 +1,5 @@
+import { Spinner } from "@heroui/react";
+import { buttonVariants, type ButtonVariants } from "@heroui/styles";
 import type { ComponentPropsWithRef, MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
 import { useAutoBusy } from "./Button";
@@ -6,13 +8,9 @@ import { useMergedRef, useTip } from "./Tip";
 import "./button.css";
 
 /**
- * Кнопка-значок на Atlas Aurora: 32 px (`sm`, по умолчанию), 28 px (`xs`,
- * плотный режим) или 40 px (`md` — рядом с полем `field--md`), значок 16 или
- * 14 px. `label` обязателен — это и доступное имя, и всплывающая подсказка
- * (облачко Aurora, ui/Tip — не системный `title`; `tipSide="right"` — справа).
- * `ghost` — без рамки (по умолчанию), `secondary` — с контуром, `danger` —
- * краснеет при наведении. `pressed` —
- * кнопка-переключатель (aria-pressed): включённая — заливка и контур.
+ * Кнопка-значок на HeroUI v3 (`@heroui/styles` `buttonVariants({ isIconOnly: true })`
+ * + `@heroui/react` `Spinner`): 32 px (`sm`, по умолчанию), 28 px (`xs`, плотный режим)
+ * или 40 px (`md`). `label` обязателен — это и доступное имя, и подсказка (ui/Tip).
  */
 type Props = Omit<ComponentPropsWithRef<"button">, "onClick" | "children"> & {
   icon: LucideIcon;
@@ -29,24 +27,40 @@ type Props = Omit<ComponentPropsWithRef<"button">, "onClick" | "children"> & {
   onClick?: (e: MouseEvent<HTMLButtonElement>) => unknown;
 };
 
-const VARIANT = { ghost: "btn--ghost", secondary: "btn--outline", danger: "btn--ghost btn--ghost-danger" } as const;
+const VARIANT_CLASS = { ghost: "btn--ghost", secondary: "btn--outline", danger: "btn--ghost btn--ghost-danger" } as const;
+const HERO_VARIANT: Record<"ghost" | "secondary" | "danger", ButtonVariants["variant"]> = {
+  ghost: "ghost", secondary: "outline", danger: "ghost",
+};
 
 export function IconButton({
-  icon, label, variant = "ghost", size = "sm", pressed, busy = false, tooltip, tipSide, className = "", onClick, ref, ...rest
+  icon, label, variant = "ghost", size = "sm", pressed, busy = false, tooltip, tipSide, className = "", onClick, ref, disabled, type = "button", ...rest
 }: Props) {
   const { shown, click } = useAutoBusy(onClick, busy);
   // Подсказка, повторяющая имя, диктору описанием не нужна — имя уже прочитано.
   const tip = useTip<HTMLButtonElement>(tooltip ?? label, { side: tipSide, describe: tooltip !== undefined && tooltip !== label });
   const merged = useMergedRef(ref, tip.ref);
-  const cls = ["btn", "btn--icon", size === "md" ? "" : "btn--sm", VARIANT[variant], shown ? "btn--busy" : "", className]
+  const heroCls = buttonVariants({ variant: HERO_VARIANT[variant], size: size === "md" ? "md" : "sm", isIconOnly: true });
+  const cls = [heroCls, "btn", "btn--icon", size === "md" ? "" : "btn--sm", VARIANT_CLASS[variant], shown ? "btn--busy" : "", className]
     .filter(Boolean).join(" ");
   return (
     <>
-      <button ref={merged} type="button" className={cls} data-density={size === "xs" ? "compact" : undefined}
-        aria-label={label} {...tip.props} aria-pressed={pressed}
-        aria-busy={shown || undefined} aria-disabled={shown && !rest.disabled ? true : undefined}
-        onClick={click} {...rest}>
-        {shown ? <span className="btn__spinner btn__spinner--static" aria-hidden="true" />
+      <button
+        ref={merged}
+        type={type}
+        data-slot="button"
+        data-disabled={disabled ? "true" : undefined}
+        data-density={size === "xs" ? "compact" : undefined}
+        className={cls}
+        disabled={disabled}
+        aria-label={label}
+        {...tip.props}
+        aria-pressed={pressed}
+        aria-busy={shown || undefined}
+        aria-disabled={shown && !disabled ? true : undefined}
+        onClick={click}
+        {...rest}
+      >
+        {shown ? <Spinner size="sm" color="current" className="btn__spinner btn__spinner--static" aria-hidden="true" />
           : <Icon as={icon} size={size === "xs" ? "sm" : "md"} />}
       </button>
       {tip.node}

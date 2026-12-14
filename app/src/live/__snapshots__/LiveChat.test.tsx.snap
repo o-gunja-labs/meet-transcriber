@@ -66,7 +66,8 @@ exports[`карточка WebFetch: настоящий хост первой с�
     class="chat-card__actions"
   >
     <button
-      class="btn btn--mono btn--sm chat-card__allow"
+      class="button button--sm button--primary btn btn--mono btn--sm chat-card__allow"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -77,7 +78,8 @@ exports[`карточка WebFetch: настоящий хост первой с�
       </span>
     </button>
     <button
-      class="btn btn--outline btn--sm chat-card__deny"
+      class="button button--sm button--outline btn btn--outline btn--sm chat-card__deny"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -161,7 +163,8 @@ exports[`карточка записи: начало и конец с помет
   </pre>
   <button
     aria-expanded="true"
-    class="btn btn--link chat-card__more"
+    class="button button--sm button--ghost btn btn--link chat-card__more"
+    data-slot="button"
     tabindex="0"
     type="button"
   >
@@ -175,7 +178,8 @@ exports[`карточка записи: начало и конец с помет
     class="chat-card__actions"
   >
     <button
-      class="btn btn--mono btn--sm chat-card__allow"
+      class="button button--sm button--primary btn btn--mono btn--sm chat-card__allow"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -187,7 +191,8 @@ exports[`карточка записи: начало и конец с помет
     </button>
     <button
       aria-description="Дальше до конца встречи без вопросов: изменение файлов в C:\\Users\\demo\\Встречи\\2026-10-07_11-00"
-      class="btn btn--ghost btn--sm chat-card__allow-meeting"
+      class="button button--sm button--ghost btn btn--ghost btn--sm chat-card__allow-meeting"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -198,7 +203,8 @@ exports[`карточка записи: начало и конец с помет
       </span>
     </button>
     <button
-      class="btn btn--outline btn--sm chat-card__deny"
+      class="button button--sm button--outline btn btn--outline btn--sm chat-card__deny"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -272,7 +278,8 @@ exports[`карточки по инструменту: запись, правк�
     class="chat-card__actions"
   >
     <button
-      class="btn btn--mono btn--sm chat-card__allow"
+      class="button button--sm button--primary btn btn--mono btn--sm chat-card__allow"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -283,7 +290,8 @@ exports[`карточки по инструменту: запись, правк�
       </span>
     </button>
     <button
-      class="btn btn--outline btn--sm chat-card__deny"
+      class="button button--sm button--outline btn btn--outline btn--sm chat-card__deny"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -358,7 +366,8 @@ exports[`карточки по инструменту: запись, правк�
     class="chat-card__actions"
   >
     <button
-      class="btn btn--mono btn--sm chat-card__allow"
+      class="button button--sm button--primary btn btn--mono btn--sm chat-card__allow"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -369,7 +378,8 @@ exports[`карточки по инструменту: запись, правк�
       </span>
     </button>
     <button
-      class="btn btn--outline btn--sm chat-card__deny"
+      class="button button--sm button--outline btn btn--outline btn--sm chat-card__deny"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -447,7 +457,8 @@ exports[`карточки по инструменту: запись, правк�
   </pre>
   <button
     aria-expanded="false"
-    class="btn btn--link chat-card__more"
+    class="button button--sm button--ghost btn btn--link chat-card__more"
+    data-slot="button"
     tabindex="0"
     type="button"
   >
@@ -461,7 +472,8 @@ exports[`карточки по инструменту: запись, правк�
     class="chat-card__actions"
   >
     <button
-      class="btn btn--mono btn--sm chat-card__allow"
+      class="button button--sm button--primary btn btn--mono btn--sm chat-card__allow"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -473,7 +485,8 @@ exports[`карточки по инструменту: запись, правк�
     </button>
     <button
       aria-description="Дальше до конца встречи без вопросов: изменение файлов в C:\\Users\\demo\\Встречи\\2026-10-07_11-00"
-      class="btn btn--ghost btn--sm chat-card__allow-meeting"
+      class="button button--sm button--ghost btn btn--ghost btn--sm chat-card__allow-meeting"
+      data-slot="button"
       tabindex="0"
       type="button"
     >
@@ -484,7 +497,8 @@ exports[`карточки по инструменту: запись, правк�
       </span>
     </button>
     <button
-      class="btn btn--outline btn--sm chat-card__deny"
+      class="button button--sm button--outline btn btn--outline btn--sm chat-card__deny"
+      data-slot="button"
       tabindex="0"
       type="button"
     >

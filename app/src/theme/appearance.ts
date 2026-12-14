@@ -54,8 +54,13 @@ export function applyAppearance(root: HTMLElement, a: Appearance, systemDark: bo
   root.dataset.theme = resolveTheme(a.theme, systemDark);
   root.dataset.aurora = a.aurora;
   root.dataset.auroraStyle = a.auroraStyle;
-  if (a.motion) delete root.dataset.motion;
-  else root.dataset.motion = "paused";
+  if (a.motion) {
+    delete root.dataset.motion;
+    delete root.dataset.reduceMotion;
+  } else {
+    root.dataset.motion = "paused";
+    root.dataset.reduceMotion = "true";
+  }
 }
 
 /**

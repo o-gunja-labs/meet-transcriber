@@ -1,6 +1,8 @@
 import { readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 
+import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
@@ -14,9 +16,15 @@ import { defineConfig } from "vite";
  * Читается один раз при старте dev-сервера: если резидент поднялся позже,
  * dev-сервер надо перезапустить.
  */
+function defaultDataDir(): string {
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "meet");
+  }
+  return join(process.env.LOCALAPPDATA ?? "", "meet");
+}
+
 function daemonEndpoint(): { port: number; token: string } | null {
-  const dir =
-    process.env.MEET_DATA_DIR || join(process.env.LOCALAPPDATA ?? "", "meet");
+  const dir = process.env.MEET_DATA_DIR || defaultDataDir();
   try {
     const raw = readFileSync(join(dir, "daemon.json"), "utf8");
     const data = JSON.parse(raw);
@@ -29,9 +37,9 @@ function daemonEndpoint(): { port: number; token: string } | null {
 const daemon = daemonEndpoint();
 
 export default defineConfig({
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   build: {
-    target: "chrome110", // WebView2 на Win10/11; лишние полифилы не нужны
+    target: ["chrome110", "safari17"], // WebView2 на Win10/11 и WKWebView на macOS 14+
     // Шрифты не встраиваем в CSS как data:-URI: CSP окна (tauri.conf.json) без
     // font-src берёт default-src 'self' и data: отвергает. Остальное — по умолчанию.
     assetsInlineLimit: (file: string) => (file.endsWith(".woff2") ? false : undefined),

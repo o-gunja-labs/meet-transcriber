@@ -1,20 +1,27 @@
-/* Выпадающий список (ui/Select.tsx) на Atlas Aurora: кнопка `.select-btn` (overlays.css,
-   размеры --sm/--md — aurora-fixes.css) и список `.menu.open` с галочкой `.check`.
-   Здесь — только то, чего у DS нет: ширина по содержимому вместо 100%, обрезка длинной
-   подписи, список в портале body (fixed, место задаёт ui/floating), недоступный пункт и
-   плотные пункты у списка sm. Два класса — сильнее одноклассовых правил overlays.css
-   при любом порядке файлов. */
+/* Выпадающий список (ui/Select.tsx) на токенах HeroUI v3: триггер с нативной
+   подложкой поля (--field-background, --field-shadow) и меню (--overlay,
+   --overlay-shadow) в портале body. */
 .selectbox { min-width: 0; }
-.select-btn.selectbox { width: auto; max-width: 100%; }
+.select-btn.selectbox {
+  width: auto; max-width: 100%;
+  background: var(--field-background); color: var(--field-foreground);
+  border: 1px solid var(--border); box-shadow: var(--field-shadow);
+  border-radius: var(--r-control);
+}
+.select-btn.selectbox:hover:not(:disabled) { background: var(--field-hover); border-color: var(--border-secondary); }
+.select-btn.selectbox:focus-visible { box-shadow: var(--focus-ring), var(--field-shadow); }
 .select-btn.selectbox:disabled { opacity: 0.5; cursor: default; }
-.select-btn.selectbox:disabled:hover { border-color: var(--hairline); }
+.select-btn.selectbox:disabled:hover { border-color: var(--border); }
 .selectbox__text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.selectbox__placeholder { color: var(--ink-3); }
+.selectbox__placeholder { color: var(--field-placeholder); }
 .select-btn.selectbox .ic { flex: none; }
 
 .menu.selectbox__menu {
   position: fixed; right: auto; z-index: var(--z-popover);
   max-width: min(480px, calc(100vw - 16px)); max-height: min(360px, calc(100vh - 16px)); overflow-y: auto;
+  background: var(--overlay); color: var(--overlay-foreground);
+  border: 1px solid var(--border); border-radius: var(--r-md); box-shadow: var(--overlay-shadow);
+  padding: 4px;
 }
 .menu.selectbox__menu li .check { flex: none; }
 /* В списке название пункта — целиком (на кнопке оно сжимается с многоточием), а

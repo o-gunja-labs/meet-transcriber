@@ -14,6 +14,7 @@
  * фокус возвращается туда, откуда пришёл.
  */
 
+import { Surface } from "@heroui/react";
 import { X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "./Button";
@@ -66,7 +67,7 @@ export function Toast({ text, error = false, action, onClose, onHold }: {
 
   return (
     <div className="toasts">
-      <div ref={box} className={`toast${error ? " toast--error" : ""}`} role="group" aria-label={text}
+      <Surface ref={box} variant="default" className={`toast${error ? " toast--error" : ""}`} role="group" aria-label={text}
         onMouseEnter={() => { hover.current = true; hold(); }}
         onMouseLeave={() => { hover.current = false; hold(); }}
         onFocus={(e) => {
@@ -84,7 +85,7 @@ export function Toast({ text, error = false, action, onClose, onHold }: {
         <span className="toast__text" aria-hidden="true">{text}</span>
         {action && <Button variant="ghost" size="xs" className="toast__action" onClick={action.onClick}>{action.label}</Button>}
         <IconButton icon={X} label="Закрыть уведомление" size="xs" className="toast__close" onClick={onClose} />
-      </div>
+      </Surface>
     </div>
   );
 }

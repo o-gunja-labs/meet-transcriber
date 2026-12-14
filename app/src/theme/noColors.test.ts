@@ -14,8 +14,9 @@ const EXCEPTIONS: Record<string, string> = {
     "ползунки прокрутки — серый яркости --ink-3 с прозрачностью: токена с альфой у Aurora нет, а color-mix() " +
     "и относительного цвета нет в WebKit macOS 13.0 (Safari 16.1)",
 };
-/** Не окна: копия дизайн-системы и её запасные значения для WebKit без color-mix(). */
-const isAurora = (rel: string) => rel.startsWith("theme/aurora/") || rel === "theme/aurora-fallbacks.css";
+/** Не окна: дизайн-система HeroUI / Aurora и её запасные значения. */
+const isAurora = (rel: string) =>
+  rel.startsWith("theme/aurora/") || rel === "theme/aurora-fallbacks.css" || rel === "theme/heroui.css";
 const COLOR = /#[0-9a-f]{3,8}\b|\brgba?\(|\bhsla?\(|\boklch\(/i;
 
 function css(dir: string, out: string[] = []): string[] {

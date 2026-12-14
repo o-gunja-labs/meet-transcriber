@@ -12,6 +12,7 @@
  * возвращается в `returnFocus` (кнопка, открывшая меню) или туда, где был.
  */
 
+import { Surface } from "@heroui/react";
 import {
   useCallback, useEffect, useId, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject,
 } from "react";
@@ -138,7 +139,7 @@ export function ConfirmDialog({
   };
 
   const dialog = (
-    <div ref={box} role="alertdialog" aria-modal={inline ? undefined : true} aria-labelledby={titleId}
+    <Surface ref={box} variant={inline ? "secondary" : "default"} role="alertdialog" aria-modal={inline ? undefined : true} aria-labelledby={titleId}
       tabIndex={-1}
       aria-describedby={message ? textId : undefined} onKeyDown={onKey}
       className={`${inline ? "confirm confirm--inline" : "sheet confirm"} ${className}`.trim()}>
@@ -153,7 +154,7 @@ export function ConfirmDialog({
         <Button size={inline ? "xs" : "sm"} variant={danger ? "danger" : "primary"} busy={busy}
           onClick={onConfirm}>{confirmLabel}</Button>
       </div>
-    </div>
+    </Surface>
   );
   if (inline) return dialog;
   return createPortal(

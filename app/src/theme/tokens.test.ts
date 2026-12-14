@@ -28,9 +28,16 @@ const strip = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, (c) => c.replace
 
 function declaredNames(): Set<string> {
   const names = new Set<string>();
-  for (const f of walk(SRC, /\.css$/)) {
-    // (?<![\w-]) — не модификатор класса вроде `.btn--primary:hover`.
-    for (const m of strip(readFileSync(f, "utf8")).matchAll(/(?<![\w-])(--[\w-]+)\s*:/g)) names.add(m[1]!);
+  const cssDirs = [
+    SRC,
+    join(process.cwd(), "node_modules", "@heroui", "styles", "dist", "themes"),
+    join(process.cwd(), "node_modules", "@heroui", "styles", "dist", "base"),
+  ];
+  for (const dir of cssDirs) {
+    for (const f of walk(dir, /\.css$/)) {
+      // (?<![\w-]) — не модификатор класса вроде `.btn--primary:hover`.
+      for (const m of strip(readFileSync(f, "utf8")).matchAll(/(?<![\w-])(--[\w-]+)\s*:/g)) names.add(m[1]!);
+    }
   }
   // Тесты не в счёт: имя в образце теста (`"--x"`) не объявляет переменную окна.
   for (const f of walk(SRC, /\.tsx?$/).filter((p) => !IS_TEST.test(p))) {

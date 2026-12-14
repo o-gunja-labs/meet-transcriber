@@ -1,7 +1,7 @@
 // Плавающая панель ассистента (окно `live`, создаёт оболочка).
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import "../theme/aurora/index.css";
+import "../theme/heroui.css";
 import "../theme/scrollbars.css";
 import "../theme/tokens.css";
 // Стили Markdown модели (ответы ассистента) — общие с вкладками карточки.

@@ -1,3 +1,4 @@
+import { Avatar as HeroAvatar } from "@heroui/react";
 import { useEffect, useState, type CSSProperties } from "react";
 import { avatarUrl, type Endpoint } from "../lib/api";
 import { initials, initialsFontSize, isUnnamed } from "../lib/speakers";
@@ -13,10 +14,9 @@ type Props = {
 };
 
 /**
- * Круглый аватар: картинка человека, иначе инициалы. Цвет человека — кольцом
- * (`--person`, как у чипа спикера в шапке карточки) на поверхности Aurora:
- * инициалы цветом текста темы читаются при любом цвете человека и в обеих
- * темах. Неназванный спикер — серый, с тонким кольцом.
+ * Круглый аватар на HeroUI v3 (`@heroui/react` `Avatar`): картинка человека,
+ * иначе инициалы. Цвет человека — кольцом (`--person`) на поверхности HeroUI;
+ * неназванный спикер — приглушённый, с тонким кольцом.
  */
 export function Avatar({ name, color, hasAvatar, version = 0, size = 24, endpoint }: Props) {
   const [broken, setBroken] = useState(false);
@@ -27,14 +27,15 @@ export function Avatar({ name, color, hasAvatar, version = 0, size = 24, endpoin
     width: size, height: size, fontSize: initialsFontSize(size, initials(name)),
     ...(person ? { "--person": color } : {}),
   } as CSSProperties;
-  const cls = ["avatar", unnamed ? "avatar--unnamed" : "", person ? "avatar--person" : ""].filter(Boolean).join(" ");
+  const cls = [unnamed ? "avatar--unnamed" : "", person ? "avatar--person" : ""].filter(Boolean).join(" ");
+  const showPhoto = hasAvatar && endpoint && !broken && !unnamed;
   return (
-    <span className={cls} style={style} aria-hidden="true">
-      {hasAvatar && endpoint && !broken && !unnamed ? (
-        <img src={avatarUrl(endpoint, name, version)} alt="" onError={() => setBroken(true)} />
+    <HeroAvatar className={cls || undefined} style={style} aria-hidden="true">
+      {showPhoto ? (
+        <img className="avatar__image" src={avatarUrl(endpoint, name, version)} alt="" onError={() => setBroken(true)} />
       ) : (
-        initials(name)
+        <HeroAvatar.Fallback className="avatar__initials">{initials(name)}</HeroAvatar.Fallback>
       )}
-    </span>
+    </HeroAvatar>
   );
 }

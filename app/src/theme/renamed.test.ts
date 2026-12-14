@@ -22,7 +22,11 @@ function files(dir: string, ext: string[], out: string[] = []): string[] {
   return out;
 }
 const strip = (t: string) => t.replace(/\/\*[\s\S]*?\*\//g, "");
-const windowCss = () => files(SRC, [".css"]).filter((f) => !relative(SRC, f).startsWith(AURORA));
+const HEROUI = join("theme", "heroui.css");
+const windowCss = () => files(SRC, [".css"]).filter((f) => {
+  const rel = relative(SRC, f);
+  return !rel.startsWith(AURORA) && rel !== HEROUI;
+});
 
 /** Выражения после `className=` / `className:` — строка, `{…}` с вложенными скобками. */
 function classExpressions(src: string): string[] {

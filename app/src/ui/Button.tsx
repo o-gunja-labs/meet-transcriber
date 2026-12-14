@@ -1,23 +1,20 @@
+import { Spinner } from "@heroui/react";
+import { buttonVariants, type ButtonVariants } from "@heroui/styles";
 import { useEffect, useRef, useState, type ComponentPropsWithRef, type MouseEvent } from "react";
 import type { LucideIcon } from "lucide-react";
 import { Icon } from "./Icon";
 import "./button.css";
 
 /**
- * Кнопка окна на Atlas Aurora. Иерархия: `primary` — главное действие экрана
- * (одно), `aurora` — действие ИИ, `tonal` — второе акцентное рядом с главной,
- * `secondary` (он же `default`) — обычное (контур), `ghost` — без рамки, в
- * панелях, `danger` — разрушающее, `mono`/`deep` — сильное или выбранное без
- * цвета, `link` — действие в строке текста.
+ * Кнопка окна на HeroUI v3 (`@heroui/styles` `buttonVariants` + `@heroui/react` `Spinner`).
+ * Иерархия: `primary` — главное действие экрана, `aurora`/`tonal` — мягкий акцент,
+ * `secondary`/`default` — контурная, `ghost` — без рамки, `danger` — разрушающее,
+ * `mono`/`deep` — сильное или выбранное без цвета, `link` — действие в строке текста.
  * Размеры: `xs` 28 (плотный режим), `sm` 32 (по умолчанию), `md` 40, `lg` 48.
- * `flat` — главная/ИИ без внешнего свечения (тесные места).
  *
- * `busy` — идёт действие: поверх подписи крутится индикатор, ширина кнопки не
- * меняется, повторное нажатие не срабатывает. Если `onClick` вернул промис,
- * кнопка сама занята до его завершения — нажатие видно сразу, а не когда
- * придёт ответ. Фокус при этом остаётся на кнопке: `disabled` его бы сбросил.
- *
- * `ref` в React 19 — обычный проп: доходит до <button> вместе с остальными.
+ * `busy` — идёт действие: поверх подписи крутится HeroUI Spinner, ширина кнопки
+ * не меняется, повторное нажатие не срабатывает. Если `onClick` вернул промис,
+ * кнопка сама занята до его завершения, сохраняя фокус (`aria-disabled`).
  */
 export type ButtonVariant = "default" | "secondary" | "primary" | "ghost" | "danger" | "link"
   | "aurora" | "tonal" | "mono" | "deep";
@@ -32,12 +29,17 @@ type Props = Omit<ComponentPropsWithRef<"button">, "onClick"> & {
   onClick?: (e: MouseEvent<HTMLButtonElement>) => unknown;
 };
 
-const VARIANT: Record<Exclude<ButtonVariant, "default">, string> = {
+const VARIANT_CLASS: Record<Exclude<ButtonVariant, "default">, string> = {
   secondary: "btn--outline", primary: "btn--primary", ghost: "btn--ghost", danger: "btn--danger",
   link: "btn--link", aurora: "btn--aurora", tonal: "btn--tonal", mono: "btn--mono", deep: "btn--deep",
 };
-/** Размер → класс Aurora; `xs` — тот же малый, но в плотном режиме (28). */
+const HERO_VARIANT: Record<Exclude<ButtonVariant, "default">, ButtonVariants["variant"]> = {
+  secondary: "outline", primary: "primary", ghost: "ghost", danger: "danger",
+  link: "ghost", aurora: "secondary", tonal: "secondary", mono: "primary", deep: "tertiary",
+};
+/** Размер → класс совместимости раскладки; `xs` — малый в плотном режиме (28). */
 export const SIZE_CLASS: Record<ButtonSize, string> = { xs: "btn--sm", sm: "btn--sm", md: "", lg: "btn--lg" };
+const HERO_SIZE: Record<ButtonSize, ButtonVariants["size"]> = { xs: "sm", sm: "sm", md: "md", lg: "lg" };
 
 const isThenable = (x: unknown): x is PromiseLike<unknown> =>
   !!x && typeof (x as { then?: unknown }).then === "function";
@@ -61,22 +63,32 @@ export function useAutoBusy(onClick: ((e: MouseEvent<HTMLButtonElement>) => unkn
 }
 
 export function Button({
-  variant = "default", size = "sm", flat = false, busy = false, icon, className = "", children, onClick, ...rest
+  variant = "default", size = "sm", flat = false, busy = false, icon, className = "", children, onClick, disabled, type = "button", ...rest
 }: Props) {
   const { shown, click } = useAutoBusy(onClick, busy);
   const v = variant === "default" ? "secondary" : variant;
+  const heroCls = buttonVariants({ variant: HERO_VARIANT[v], size: HERO_SIZE[size] });
   const cls = [
-    "btn", VARIANT[v], v === "link" ? "" : SIZE_CLASS[size], flat ? "btn--flat" : "", shown ? "btn--busy" : "", className,
+    heroCls, "btn", VARIANT_CLASS[v], v === "link" ? "" : SIZE_CLASS[size], flat ? "btn--flat" : "", shown ? "btn--busy" : "", className,
   ].filter(Boolean).join(" ");
   return (
-    <button type="button" className={cls} data-density={size === "xs" ? "compact" : undefined}
-      aria-busy={shown || undefined} aria-disabled={shown && !rest.disabled ? true : undefined}
-      onClick={click} {...rest}>
+    <button
+      type={type}
+      data-slot="button"
+      data-disabled={disabled ? "true" : undefined}
+      data-density={size === "xs" ? "compact" : undefined}
+      className={cls}
+      disabled={disabled}
+      aria-busy={shown || undefined}
+      aria-disabled={shown && !disabled ? true : undefined}
+      onClick={click}
+      {...rest}
+    >
       <span className="btn__label">
         {icon && <Icon as={icon} size={size === "xs" ? "sm" : "md"} />}
         {children}
       </span>
-      {shown && <span className="btn__spinner" aria-hidden="true" />}
+      {shown && <Spinner size="sm" color="current" className="btn__spinner" aria-hidden="true" />}
     </button>
   );
 }
