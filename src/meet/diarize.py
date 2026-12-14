@@ -213,6 +213,10 @@ STOCK_EMBEDDINGS_SHA256 = {
 # 2,7 ГБ без потери скорости (замер 0.3.3); с проходом на окно это 16 окон,
 # 48 голосов за прогон.
 EMBEDDING_BATCH_SIZE = 16
+# На Apple Silicon (MPS, единая память) более крупная пачка сокращает число
+# синхронизаций CPU↔Metal на этапе извлечения голосов; при нехватке памяти
+# срабатывает обычный откат на SMALL_BATCH.
+MPS_EMBEDDING_BATCH_SIZE = 64
 # «Быстрее разделять на спикеров» (asr.fast_diarization, 0.5.1): шаг окна
 # сегментации — доля его длины (у pyannote 0.1: 1 с из 10 с). 0.2 — вдвое меньше
 # окон и голосов: 66 минут 33 → 17,5 с, расхождение разметки 2,6%, но двое,
@@ -500,6 +504,8 @@ def diarize_wav(
         if reason:
             print(f"диаризация на процессоре: {reason}")
         clock.timed("device", lambda: pipe.to(device))
+        if device.type == "mps" and hasattr(pipe, "embedding_batch_size"):
+            pipe.embedding_batch_size = MPS_EMBEDDING_BATCH_SIZE
         if clustering_threshold is not None:
             params = pipe.parameters(instantiated=True)
             params.setdefault("clustering", {})["threshold"] = float(clustering_threshold)

@@ -95,21 +95,28 @@ pub fn open_main(app: &AppHandle, recording: Option<String>, section: Option<&st
         return;
     }
     let theme = crate::appearance::startup_theme();
-    let built = WebviewWindowBuilder::new(
+    #[allow(unused_mut)]
+    let mut builder = WebviewWindowBuilder::new(
         app,
         "main",
         WebviewUrl::App(main_url(recording.as_deref(), section).into()),
     )
     .title("Meet")
-    // Рамка — в тему окна («Оформление»): у «Системной» — как в Windows.
+    // Рамка — в тему окна («Оформление»): у «Системной» — как в ОС.
     .theme(theme)
     .background_color(crate::appearance::canvas(theme))
     // Решение о теме — странице до её скриптов: кеша оформления может ещё не быть.
     .initialization_script(crate::appearance::theme_hint_script(theme))
     .inner_size(1180.0, 760.0)
     .min_inner_size(820.0, 520.0)
-    .center()
-    .build();
+    .center();
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+    let built = builder.build();
     match built {
         Ok(window) => {
             // «Системная»: холст — по теме ОС, а не тёмный по умолчанию.

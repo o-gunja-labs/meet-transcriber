@@ -283,12 +283,12 @@ fn main() {
             engine::run_upkeep_in_background(app.handle(), upkeep);
             // Обычный запуск — только трей. `--recording <id>` (например, из
             // уведомления) — сразу окно на этой записи; первый запуск без
-            // движка — окно с мастером; автозапуск при входе в Windows —
+            // движка — окно с мастером; автозапуск при входе в систему —
             // только трей, без окон.
             if let Some(recording) = windows::recording_arg(&args) {
                 windows::open_main(app.handle(), Some(recording), None);
             } else if autostart::autostarted(&args) {
-                logs::shell_log!("автозапуск при входе в Windows: только трей");
+                logs::shell_log!("автозапуск при входе в систему: только трей");
             } else {
                 windows::open_wizard_on_first_run(app.handle(), engine_upkeep);
             }

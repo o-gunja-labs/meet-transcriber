@@ -947,9 +947,17 @@ def test_mic_of_exact_zeros_is_reported_once_per_stretch(tmp_path, monkeypatch):
     _pump_seconds(mic, 0.5, sample=lambda i: 300 if i % 2 else -300)  # микрофон ожил
     s.tick()
     assert [e.data["state"] for e in _mic_silent(seen)] == ["silent", "restored"]
-    _pump_seconds(mic, 3.5)  # и снова замолк ровными нулями — новый отрезок
+    # Короткая пауза ровными нулями (шумодав / Voice Isolation на macOS) после
+    # того, как звук уже приходил, не вызывает ложного срабатывания «нет разрешения».
+    _pump_seconds(mic, 5.0)
+    s.tick()
+    assert [e.data["state"] for e in _mic_silent(seen)] == ["silent", "restored"]
+    # Долгая тишина (> MIC_SILENT_AFTER_SOUND_S) всё равно сообщается (микрофон выключен).
+    _pump_seconds(mic, recorder.MIC_SILENT_AFTER_SOUND_S)
     s.tick()
     assert [e.data["state"] for e in _mic_silent(seen)] == ["silent", "restored", "silent"]
+    last_log = [e.data["text"] for e in seen if e.kind == events.LOG][-1]
+    assert "нет разрешения" not in last_log and "выключен" in last_log
 
 
 def test_quiet_but_live_mic_is_not_reported(tmp_path, monkeypatch):

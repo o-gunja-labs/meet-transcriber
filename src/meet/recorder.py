@@ -76,8 +76,12 @@ TAP_STABLE_S = 30.0
 PREFLIGHT_S = 15.0
 # Микрофон отдаёт ровные нули (не тишину, а 0 во всех отсчётах) дольше этого —
 # его не слышно: на macOS так выглядит запрет «Микрофон» (поток открывается и
-# молчит без ошибки). У настоящего микрофона всегда есть шум.
+# молчит без ошибки). У настоящего микрофона всегда есть шум. Если звук уже
+# приходил в этой сессии (разрешение точно есть), на macOS шумоподавление и
+# Voice Isolation могут отдавать ровные нули в паузах речи — для таких пауз
+# порог заметно выше (`MIC_SILENT_AFTER_SOUND_S`).
 MIC_SILENT_S = 3.0
+MIC_SILENT_AFTER_SOUND_S = 30.0
 # macOS: поток микрофона без вызовов дольше этого — умер. PortAudio на CoreAudio
 # оставляет поток пропавшего устройства (AirPods ушли к телефону, выдернули USB)
 # «активным», но без вызовов: без этого порога дорожка до конца записи
@@ -511,9 +515,10 @@ class _Track:
         # Дорожка сейчас пишет с системного вместо выбранного: сообщаем при
         # каждом переходе туда и обратно, а не на каждом переоткрытии.
         self._in_fallback = False
-        # Микрофон: сколько байт подряд пришло ровными нулями (callback) и
-        # сообщено ли об этом отрезке (`check_mic_silent`, такт вотчдога).
+        # Микрофон: сколько байт подряд пришло ровными нулями (callback),
+        # приходил ли в этой сессии ненулевой звук и сообщено ли об этом отрезке.
         self._zero_bytes = 0
+        self._had_nonzero_mic = False
         self._mic_silent = False
         # Последний вызов потока (монотонные часы): на macOS микрофон без
         # вызовов дольше MAC_MIC_DEAD_S считается умершим (`alive`).
@@ -742,18 +747,24 @@ class _Track:
         self._pad_silence()
 
     def check_mic_silent(self) -> None:
-        """Такт вотчдога: микрофон отдаёт ровные нули дольше MIC_SILENT_S —
+        """Такт вотчдога: микрофон отдаёт ровные нули дольше порога —
         строка журнала и `record.mic_silent` (state "silent"), один раз на
-        отрезок; ожил — "restored". Считаются только буферы, пришедшие от
-        потока: долив тишины по часам (поток молчит) сюда не входит. Системный
-        звук не проверяется — его тишина обычна."""
+        отрезок; ожил — "restored". Пока в сессии ещё не было живого звука,
+        порог — MIC_SILENT_S (3 с: быстро ловит запрет «Микрофон» на macOS);
+        если звук уже был, короткие паузы шумодава/Voice Isolation не дёргают
+        предупреждение — порог MIC_SILENT_AFTER_SOUND_S (30 с)."""
         if self.role != 1 or not self.rate:
             return
         silent_s = self._zero_bytes / (2 * self.channels * self.rate)
-        if not self._mic_silent and silent_s > MIC_SILENT_S:
+        limit = MIC_SILENT_AFTER_SOUND_S if self._had_nonzero_mic else MIC_SILENT_S
+        if not self._mic_silent and silent_s > limit:
             self._mic_silent = True
-            self._log(f"микрофон отдаёт ровные нули ~{silent_s:.0f} с — его не слышно "
-                      "(нет разрешения «Микрофон» или микрофон выключен)")
+            reason = (
+                "возможно, микрофон выключен"
+                if self._had_nonzero_mic
+                else "нет разрешения «Микрофон» или микрофон выключен"
+            )
+            self._log(f"микрофон отдаёт ровные нули ~{silent_s:.0f} с — его не слышно ({reason})")
             self.bus.emit(events.RECORD_MIC_SILENT, track=self.fname, state="silent",
                           silent_s=round(silent_s, 1))
         elif self._mic_silent and self._zero_bytes == 0:
@@ -867,6 +878,8 @@ class _Track:
                         self._zero_bytes += len(data)
                     else:
                         self._zero_bytes = 0
+                        if data:
+                            self._had_nonzero_mic = True
                 peak = _peak(data)
                 if peak > self.level:
                     self.level = peak
@@ -1336,6 +1349,13 @@ class _Session:
         now_wall = _wall()
         if self.last_wall is not None and now_wall - self.last_wall > SLEEP_GAP_S:
             self._mark_sleep(self.last_wall, now_wall)
+            # После пробуждения даём CoreAudio/PortAudio окно MAC_MIC_DEAD_S, чтобы
+            # поток микрофона проснулся сам без каскада ложных переоткрытий.
+            now_mono = time.monotonic()
+            for t in self.tracks:
+                if t.stream is not None:
+                    t.last_callback = now_mono
+                    t._dead_noted = False
         try:
             self._tick()
         finally:

@@ -362,7 +362,7 @@ def test_mac_bundle_config_and_permission_strings():
     assert mac["productName"] == "Meet"
     assert mac["bundle"]["targets"] == ["app", "dmg"]
     macos = mac["bundle"]["macOS"]
-    assert macos["minimumSystemVersion"] == "13.0"
+    assert macos["minimumSystemVersion"] == "14.0"
     # ad-hoc без секрета; свой сертификат — через APPLE_SIGNING_IDENTITY
     # (test_signing_*).
     assert macos["signingIdentity"] == "-"
