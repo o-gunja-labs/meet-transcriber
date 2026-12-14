@@ -157,14 +157,25 @@ def test_sdk_images_become_base64_blocks(monkeypatch, tmp_path):
     assert text["text"].startswith("что на картинке?\n(Изображение «b.png» не отправлено")
 
 
+def _flag_value(cmd: list[str], flag: str) -> str | None:
+    prefix = f"{flag}="
+    for i, arg in enumerate(cmd):
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+        if arg == flag and i + 1 < len(cmd):
+            return cmd[i + 1]
+    return None
+
+
 def test_sdk_deny_paths_become_rules_and_callback_refusals(monkeypatch, tmp_path):
     kb = tmp_path / "kb"
     private = kb / "Private"
     private.mkdir(parents=True)
     _, seen = _sdk(monkeypatch, [_init(), _result()], allowed_dirs=(kb,), deny_paths=[private])
-    i = seen["cmd"].index("--disallowedTools")
+    disallowed = _flag_value(seen["cmd"], "--disallowedTools")
+    assert disallowed is not None
     assert any(r.startswith("Read(//") and r.endswith("Private/**)")
-               for r in seen["cmd"][i + 1].split(","))
+               for r in disallowed.split(","))
 
     async def ask(path):
         cb = claude.make_permission_callback((kb,), [private])

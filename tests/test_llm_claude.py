@@ -166,6 +166,18 @@ def test_run_drops_inherited_session_markers_but_keeps_auth(monkeypatch):
     assert not any("PERSIST" in k or "SKIP_PROMPT_HISTORY" in k for k in upper)
 
 
+def _flag_value(cmd: list[str], flag: str) -> str | None:
+    """Значение флага в аргументах CLI: поддерживает и `--flag value`, и `--flag=value`
+    (claude-agent-sdk 0.2.193+ передаёт опции единым аргументом `--flag=value`)."""
+    prefix = f"{flag}="
+    for i, arg in enumerate(cmd):
+        if arg.startswith(prefix):
+            return arg[len(prefix):]
+        if arg == flag and i + 1 < len(cmd):
+            return cmd[i + 1]
+    return None
+
+
 def test_background_calls_do_not_persist_sessions(monkeypatch):
     """Фоновые вызовы (итоги, анализ, названия, профили, тики и вопросы
     живого ассистента — все идут через claude.run) не сохраняют сеанс: в
@@ -189,7 +201,7 @@ def test_background_calls_do_not_persist_sessions(monkeypatch):
     monkeypatch.setattr(claude, "find_cli", lambda: "C:/claude.exe")
     reply = asyncio.run(claude.run("привет", system_prompt="s", model="opus"))
     assert "--no-session-persistence" in seen["cmd"]
-    assert seen["cmd"][seen["cmd"].index("--model") + 1] == "opus"
+    assert _flag_value(seen["cmd"], "--model") == "opus"
     assert reply.text == "ответ" and reply.session_id is None
 
 
@@ -261,9 +273,9 @@ def test_on_text_streams_answer_pieces_and_asks_for_partial_messages(monkeypatch
 
 def test_fast_tier_turns_thinking_off_and_default_keeps_it(monkeypatch):
     cmd, _ = _command_and_reply(monkeypatch, model="haiku", thinking="disabled")
-    assert cmd[cmd.index("--thinking") + 1] == "disabled"
+    assert _flag_value(cmd, "--thinking") == "disabled"
     cmd, _ = _command_and_reply(monkeypatch, model="sonnet")
-    assert "--thinking" not in cmd and "--include-partial-messages" not in cmd
+    assert _flag_value(cmd, "--thinking") is None and "--include-partial-messages" not in cmd
 
 
 def test_new_assistant_message_restarts_streamed_text(monkeypatch):
