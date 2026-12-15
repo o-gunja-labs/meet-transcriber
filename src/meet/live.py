@@ -977,11 +977,13 @@ class LiveEngine:
         """Отрезок кончился паузой: тихих кадров в конце (в мере `find_pause`:
         кадры FRAME_S, тише доли медианной громкости отрезка) не меньше
         PAUSE_S, когда отрезок длиннее `min_s` окна, или не меньше
-        STREAM_LONG_PAUSE_S — у любого."""
+        STREAM_LONG_PAUSE_S — у любого. Если на микрофоне ровный фон (например,
+        Bluetooth HFP), относительный порог энергии паузу не видит — тогда
+        отрезок закрывает отсутствие речи по VAD в последних STREAM_SILENCE_S."""
         import numpy as np
 
         from meet.gigaam_asr import FRAME_S, PAUSE_S, _frame_energy, _quiet_level
-        from meet.live_asr import STREAM_LONG_PAUSE_S
+        from meet.live_asr import STREAM_LONG_PAUSE_S, STREAM_SILENCE_S
 
         audio = _utt_audio(utt)
         energy = _frame_energy(audio, WINDOW_RATE)
@@ -991,7 +993,12 @@ class LiveEngine:
         quiet_s = (len(energy) - (loud[-1] + 1 if len(loud) else 0)) * FRAME_S
         if quiet_s >= STREAM_LONG_PAUSE_S:
             return True
-        return quiet_s >= PAUSE_S and utt["n"] / WINDOW_RATE >= self.policy.min_s
+        if quiet_s >= PAUSE_S and utt["n"] / WINDOW_RATE >= self.policy.min_s:
+            return True
+        tail_n = int(STREAM_SILENCE_S * WINDOW_RATE)
+        if len(audio) >= tail_n and not self._speech(audio[-tail_n:]):
+            return True
+        return False
 
     def _close_utt(self, fname: str, tr: dict, catchup: bool) -> int:
         """Конец отрезка: хвост слов из потока, реплики — прежним путём окна."""

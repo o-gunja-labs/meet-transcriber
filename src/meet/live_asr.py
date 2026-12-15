@@ -284,6 +284,35 @@ STREAM_PARTIAL_S = 0.25
 # GigaAM (строки той же длины, что у окон); пауза не короче этой закрывает и
 # короткий отрезок: «Да.» не ждёт четырёх секунд.
 STREAM_LONG_PAUSE_S = 0.8
+# Хвост без речи по VAD закрывает открытый отрезок, даже если на микрофоне
+# ровный фоновый шум (Bluetooth HFP и т. п.) и относительный порог энергии
+# (`0.15 * median`) паузу не видит: иначе поток копит 5–15 с шума, а `flush()`
+# дописывает на тишине фантомное «Да.».
+STREAM_SILENCE_S = 1.2
+# Ниже этого RMS в окне STREAM_RMS_WINDOW_S (~−48 dBFS) — фон/тишина, а не
+# речь: Silero VAD без порога громкости ложно срабатывает даже на −60 dBFS.
+STREAM_MIN_RMS = 0.004
+STREAM_RMS_WINDOW_S = 0.15
+# Параметры Silero VAD для потока: режем одиночные щелчки/вдохи (<150 мс)
+# вместо дефолтных VadOptions с min_speech_duration_ms=0.
+STREAM_VAD_MIN_SPEECH_MS = 150
+STREAM_VAD_PAD_MS = 200
+STREAM_VAD_MIN_SILENCE_MS = 500
+
+
+def _max_window_rms(audio, sr: int = SAMPLE_RATE, window_s: float = STREAM_RMS_WINDOW_S) -> float:
+    """Максимальный RMS по скользящему окну `window_s` — отличает тихий фон
+    от речи, даже если в длинном отрезке речь занимает только часть времени."""
+    import numpy as np
+
+    if not len(audio):
+        return 0.0
+    w = min(len(audio), max(1, int(window_s * sr)))
+    sq = np.asarray(audio, dtype=np.float64) ** 2
+    if len(sq) <= w:
+        return float(np.sqrt(np.mean(sq)))
+    csum = np.cumsum(np.insert(sq, 0, 0.0))
+    return float(np.sqrt(max(0.0, float(np.max((csum[w:] - csum[:-w]) / w)))))
 
 
 class LiveStream:
@@ -397,15 +426,27 @@ class GigaamStream:
         """Новое состояние потока — на дорожку (живую или догоняемую)."""
         return LiveStream(self, self._factory())
 
-    def has_speech(self, audio) -> bool:
-        import numpy as np
+    def _stream_vad(self, audio, sr: int):
+        from faster_whisper.vad import VadOptions
 
         from meet import gigaam_asr
+
+        options = VadOptions(
+            min_speech_duration_ms=STREAM_VAD_MIN_SPEECH_MS,
+            speech_pad_ms=STREAM_VAD_PAD_MS,
+            min_silence_duration_ms=STREAM_VAD_MIN_SILENCE_MS,
+        )
+        return gigaam_asr.speech_regions(audio, sr, options=options)
+
+    def has_speech(self, audio) -> bool:
+        import numpy as np
 
         audio = np.asarray(audio, dtype=np.float32)
         if not len(audio) or not np.any(audio):
             return False
-        return bool((self._vad or gigaam_asr.speech_regions)(audio, SAMPLE_RATE))
+        if _max_window_rms(audio, SAMPLE_RATE) < STREAM_MIN_RMS:
+            return False
+        return bool((self._vad or self._stream_vad)(audio, SAMPLE_RATE))
 
     def _call(self, fn):
         try:

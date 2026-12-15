@@ -352,3 +352,82 @@ def test_windowed_engine_sends_no_partial_text(tmp_path):
     engine.process_window()
     assert partials == []
     assert [e["text"] for e in entries] == ["привет"]
+
+
+def test_near_silent_hum_does_not_open_stream(tmp_path):
+    """Тихий фон ниже STREAM_MIN_RMS (~−48 dBFS) не доходит даже до VAD:
+    на нём Silero VAD может дать ложное срабатывание, а flush() GigaAM-v4 —
+    выдумать «Да.»."""
+    vad_calls = 0
+
+    def always_yes(audio, sr):
+        nonlocal vad_calls
+        vad_calls += 1
+        return [(0.0, len(audio) / sr)]
+
+    born: list = []
+    asr = _stream_asr(born, vad=always_yes)
+    vad_calls = 0  # без прогрева
+    warm = len(born)
+    quiet = np.full(int(0.5 * SR), 0.001, dtype=np.float32)
+    assert asr.has_speech(quiet) is False
+    assert vad_calls == 0
+
+    engine, clock, partials, entries = _engine(tmp_path, asr)
+    hum = np.full(int(STEP * SR), 30, dtype=np.int16).tobytes()  # ~0.0009 < STREAM_MIN_RMS
+    for _ in range(12):
+        engine._tracks["mic.wav"]["buffer"].push(hum)
+        clock.now += STEP
+        engine.step()
+    assert sum(s.pushes for s in born[warm:]) == 0
+    assert entries == [] and partials == []
+
+
+def test_stream_vad_filters_short_clicks(monkeypatch):
+    """По умолчанию поток передаёт в Silero VAD ненулевую минимальную
+    длительность речи (режет щелчки и одиночные кадры вдоха)."""
+    import sys
+    import types
+
+    from meet import gigaam_asr
+
+    seen = []
+
+    class FakeVadOptions:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    def fake_regions(audio, sr, options=None):
+        seen.append(options)
+        return [(0.0, len(audio) / sr)]
+
+    monkeypatch.setitem(sys.modules, "faster_whisper", types.ModuleType("faster_whisper"))
+    monkeypatch.setitem(sys.modules, "faster_whisper.vad", types.SimpleNamespace(VadOptions=FakeVadOptions))
+    monkeypatch.setattr(gigaam_asr, "speech_regions", fake_regions)
+    asr = live_asr.GigaamStream("v4_rnnt", "cpu", model=object(),
+                                stream_factory=lambda: FakeStream([]), log=lambda _l: None)
+    loud = np.full(int(0.5 * SR), 0.05, dtype=np.float32)
+    assert asr.has_speech(loud) is True
+    assert len(seen) == 1 and seen[0].kw == {
+        "min_speech_duration_ms": live_asr.STREAM_VAD_MIN_SPEECH_MS,
+        "speech_pad_ms": live_asr.STREAM_VAD_PAD_MS,
+        "min_silence_duration_ms": live_asr.STREAM_VAD_MIN_SILENCE_MS,
+    }
+
+
+def test_steady_background_noise_after_speech_closes_by_tail_vad(tmp_path):
+    """На ровном фоне микрофона (Bluetooth HFP и т. п.) относительный порог
+    энергии (`0.15 * median`) паузу не видит: отрезок должен закрываться по
+    отсутствию речи в хвосте STREAM_SILENCE_S, а не висеть до STREAM_MAX_S."""
+    born: list = []
+    engine, clock, _partials, entries = _engine(tmp_path, _stream_asr(born, vad=_speech_vad))
+    # 0.5 с речи, затем 2.0 с ровного фона NOISE (не ноль — относительный порог
+    # на медиане фона его не считает паузой, но _speech_vad видит, что речи нет).
+    _say(engine, clock, "mic.wav", [(0.5, 1)])
+    for _ in range(8):  # 2.0 с фона
+        engine._tracks["mic.wav"]["buffer"].push(_noise(STEP))
+        clock.now += STEP
+        engine.step()
+    assert len(entries) == 1
+    assert entries[0]["text"] == "Добрый"
+    assert engine._tracks["mic.wav"].get("utt") is None
