@@ -1,9 +1,0 @@
-/* Всплывающая панель (ui/Popover) на HeroUI v3 Surface: нативные фон,
-   рамка и тень слоя (--overlay, --border, --overlay-shadow). */
-.popover {
-  position: fixed; z-index: 50; max-height: calc(100vh - 16px); overflow-y: auto; max-width: calc(100vw - 16px);
-  padding: 10px;
-  background: var(--overlay); border: 1px solid var(--border);
-  border-radius: var(--r-lg); box-shadow: var(--overlay-shadow); color: var(--overlay-foreground);
-  animation: meet-pop-in 170ms var(--ease-spring) both;
-}

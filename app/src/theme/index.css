@@ -1,0 +1,63 @@
+@import "tailwindcss";
+@import "@heroui/styles";
+
+@layer theme {
+  :root {
+    --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+    --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
+  }
+
+  :root[data-aurora="blue"] {
+    --accent: oklch(0.62 0.195 254);
+    --accent-foreground: oklch(0.99 0 0);
+  }
+  :root[data-aurora="violet"] {
+    --accent: oklch(0.605 0.215 293);
+    --accent-foreground: oklch(0.99 0 0);
+  }
+  :root[data-aurora="green"] {
+    --accent: oklch(0.625 0.175 153);
+    --accent-foreground: oklch(0.99 0 0);
+  }
+  :root[data-aurora="red"] {
+    --accent: oklch(0.625 0.215 25);
+    --accent-foreground: oklch(0.99 0 0);
+  }
+  :root[data-aurora="amber"] {
+    --accent: oklch(0.72 0.165 70);
+    --accent-foreground: oklch(0.18 0.02 70);
+  }
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    overflow: hidden;
+    font-family: var(--font-sans);
+    background: var(--background);
+    color: var(--foreground);
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--muted) 30%, transparent) transparent;
+  }
+
+  mark {
+    background: color-mix(in oklab, var(--accent) 26%, transparent);
+    color: inherit;
+    border-radius: 4px;
+    padding: 0 2px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

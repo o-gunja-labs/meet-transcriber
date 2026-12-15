@@ -1,0 +1,173 @@
+import { useState } from "react";
+import { Button, Spinner } from "@heroui/react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, Pencil, Trash2, Users } from "lucide-react";
+import { speakerBadgeClass } from "../../lib/format";
+import { api } from "../../lib/ipc";
+
+interface Props {
+  isMac: boolean;
+}
+
+export function VoicesView({ isMac }: Props) {
+  const qc = useQueryClient();
+  const { data: voices = [], isLoading } = useQuery({
+    queryKey: ["voices"],
+    queryFn: api.listVoices,
+  });
+
+  const [editingName, setEditingName] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState("");
+
+  const roleMut = useMutation({
+    mutationFn: ({ name, role }: { name: string; role: string }) =>
+      api.setVoiceRole(name, role.trim() || null),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["voices"] }),
+  });
+
+  const renameMut = useMutation({
+    mutationFn: ({ oldName, newName }: { oldName: string; newName: string }) =>
+      api.renameVoice(oldName, newName),
+    onSuccess: () => {
+      setEditingName(null);
+      qc.invalidateQueries({ queryKey: ["voices"] });
+    },
+  });
+
+  const deleteMut = useMutation({
+    mutationFn: (name: string) => api.deleteVoice(name),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["voices"] }),
+  });
+
+  return (
+    <main className="flex h-full flex-1 flex-col overflow-hidden bg-background">
+      <header
+        data-tauri-drag-region
+        className={`border-b border-separator/70 px-8 pb-4 ${isMac ? "pt-9" : "pt-5"}`}
+      >
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-lg font-semibold tracking-tight">База голосов</h1>
+            <p className="mt-0.5 text-xs text-muted">
+              Совместима с векторами WeSpeaker (256-dim) из 0.6.x. Все правки сохраняются сразу.
+            </p>
+          </div>
+          <span className="rounded-xl bg-surface-secondary px-3 py-1.5 text-xs font-medium text-muted">
+            Профилей: {voices.length}
+          </span>
+        </div>
+      </header>
+
+      <div className="flex-1 overflow-y-auto px-8 py-6">
+        {isLoading ? (
+          <div className="flex h-40 items-center justify-center">
+            <Spinner size="md" />
+          </div>
+        ) : voices.length === 0 ? (
+          <div className="flex flex-col items-center justify-center gap-2 py-20 text-center text-muted">
+            <Users className="h-8 w-8 opacity-50" />
+            <p className="text-sm font-medium text-foreground">База голосов пуста</p>
+            <p className="text-xs">
+              Назначьте спикеров на встрече, и Meet начнёт узнавать их автоматически.
+            </p>
+          </div>
+        ) : (
+          <div className="mx-auto grid max-w-4xl grid-cols-1 gap-3 md:grid-cols-2">
+            {voices.map((v) => (
+              <div
+                key={v.name}
+                className="flex flex-col gap-2.5 rounded-2xl bg-surface-secondary/60 p-4"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  {editingName === v.name ? (
+                    <form
+                      className="flex flex-1 items-center gap-1.5"
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        renameMut.mutate({ oldName: v.name, newName: nameDraft });
+                      }}
+                    >
+                      <input
+                        autoFocus
+                        value={nameDraft}
+                        onChange={(e) => setNameDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Escape") setEditingName(null);
+                        }}
+                        className="w-full rounded-lg bg-surface px-2 py-1 text-sm font-semibold outline-none ring-2 ring-accent/60"
+                      />
+                      <Button isIconOnly size="sm" variant="primary" type="submit">
+                        <Check className="h-3.5 w-3.5" />
+                      </Button>
+                    </form>
+                  ) : (
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-xs font-semibold ${speakerBadgeClass(
+                          v.name,
+                        )}`}
+                      >
+                        {v.name.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span className="truncate text-sm font-semibold">
+                        {v.name}
+                      </span>
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-1">
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Переименовать"
+                      className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                      onPress={() => {
+                        setNameDraft(v.name);
+                        setEditingName(v.name);
+                      }}
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button
+                      isIconOnly
+                      size="sm"
+                      variant="ghost"
+                      aria-label="Удалить голос"
+                      className="h-7 w-7 rounded-lg text-muted hover:text-danger"
+                      onPress={() => {
+                        if (window.confirm(`Удалить голос «${v.name}»?`)) {
+                          deleteMut.mutate(v.name);
+                        }
+                      }}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
+                </div>
+
+                <input
+                  defaultValue={v.role ?? ""}
+                  placeholder="Роль или должность (подсказка для ассистента)"
+                  onBlur={(e) => {
+                    if (e.target.value !== (v.role ?? "")) {
+                      roleMut.mutate({ name: v.name, role: e.target.value });
+                    }
+                  }}
+                  className="w-full rounded-xl bg-surface px-3 py-1.5 text-xs text-foreground outline-none placeholder:text-muted focus:ring-2 focus:ring-accent/50"
+                />
+
+                <div className="flex items-center justify-between text-[11px] text-muted">
+                  <span>Образцов: {v.sample_count}</span>
+                  <span>
+                    {v.embedding_dim > 0 ? `Вектор ${v.embedding_dim}d` : "Без векторов"}
+                  </span>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </main>
+  );
+}

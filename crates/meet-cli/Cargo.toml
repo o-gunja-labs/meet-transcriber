@@ -1,0 +1,15 @@
+[package]
+name = "meet-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "meet"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+meet-core.workspace = true
+meet-store.workspace = true
+serde_json.workspace = true

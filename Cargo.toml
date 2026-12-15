@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/meet-core",
+    "crates/meet-store",
+    "crates/meet-audio",
+    "crates/meet-ml",
+    "crates/meet-llm",
+    "crates/meet-cli",
+    "crates/meet-app",
+]
+
+[workspace.package]
+version = "1.0.0-alpha.1"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1"
+axum = "0.8"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "6"
+rusqlite = { version = "0.33", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+meet-core = { path = "crates/meet-core" }
+meet-store = { path = "crates/meet-store" }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true

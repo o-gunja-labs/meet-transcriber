@@ -1,0 +1,290 @@
+//! Хранилище Meet 1.0: SQLite FTS5 индекс, чтение архива 0.6.x и база голосов.
+
+pub mod db;
+pub mod reader;
+pub mod voices;
+
+use crate::db::IndexDb;
+use meet_core::paths::write_atomic;
+use meet_core::{
+    AppPaths, CategoryRef, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary, Settings,
+    VoiceProfile,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Instant;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("Ошибка SQLite: {0}")]
+    Sql(#[from] rusqlite::Error),
+    #[error("Ошибка ввода-вывода: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("Ошибка JSON: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Запись не найдена: {0}")]
+    NotFound(String),
+}
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+pub struct Store {
+    recordings_dir: PathBuf,
+    voices_dir: PathBuf,
+    db: Mutex<IndexDb>,
+}
+
+impl Store {
+    pub fn open(paths: &AppPaths, settings: &Settings) -> StoreResult<Self> {
+        let recordings_dir = settings.recordings_dir(paths);
+        let voices_dir = settings.voices_dir(paths);
+        let db = IndexDb::open(&paths.index_db_path())?;
+        Ok(Self {
+            recordings_dir,
+            voices_dir,
+            db: Mutex::new(db),
+        })
+    }
+
+    pub fn open_custom(
+        recordings_dir: PathBuf,
+        voices_dir: PathBuf,
+        db_path: Option<&Path>,
+    ) -> StoreResult<Self> {
+        let db = match db_path {
+            Some(p) => IndexDb::open(p)?,
+            None => IndexDb::open_in_memory()?,
+        };
+        Ok(Self {
+            recordings_dir,
+            voices_dir,
+            db: Mutex::new(db),
+        })
+    }
+
+    pub fn recordings_dir(&self) -> &Path {
+        &self.recordings_dir
+    }
+
+    pub fn voices_dir(&self) -> &Path {
+        &self.voices_dir
+    }
+
+    /// Инкрементально синхронизировать SQLite-индекс с папкой записей на диске.
+    pub fn sync(&self) -> StoreResult<LibraryStats> {
+        let t0 = Instant::now();
+        let existing = {
+            let db = self.db.lock().unwrap();
+            db.existing_mtimes()?
+        };
+
+        let mut seen = HashSet::new();
+        let mut to_upsert = Vec::new();
+
+        if self.recordings_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&self.recordings_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if !reader::is_recording_dir(&path) {
+                        continue;
+                    }
+                    let Some(id) = path.file_name().and_then(|n| n.to_str()).map(String::from)
+                    else {
+                        continue;
+                    };
+                    seen.insert(id.clone());
+                    let mtime = reader::folder_mtime_key(&path);
+                    if existing.get(&id).copied() == Some(mtime) {
+                        continue;
+                    }
+                    if let Some(scanned) = reader::scan_recording(&path) {
+                        to_upsert.push(scanned);
+                    }
+                }
+            }
+        }
+
+        let removed: Vec<String> = existing
+            .keys()
+            .filter(|id| !seen.contains(*id))
+            .cloned()
+            .collect();
+
+        let stats = {
+            let mut db = self.db.lock().unwrap();
+            db.apply_diff(&to_upsert, &removed)?;
+            db.summary_stats()?
+        };
+
+        let voices_count = self.list_voices()?.len();
+        Ok(LibraryStats {
+            total_recordings: stats.total,
+            transcribed_count: stats.transcribed,
+            total_duration_s: stats.total_duration_s,
+            voices_count,
+            categories: stats.categories,
+            speakers: stats.speakers,
+            indexed_in_ms: t0.elapsed().as_millis() as u64,
+        })
+    }
+
+    pub fn list_recordings(&self, query: &LibraryQuery) -> StoreResult<Vec<RecordingSummary>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query(query)?)
+    }
+
+    pub fn recording_dir(&self, id: &str) -> StoreResult<PathBuf> {
+        if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        let dir = self.recordings_dir.join(id);
+        if dir.is_dir() {
+            Ok(dir)
+        } else {
+            Err(StoreError::NotFound(id.to_string()))
+        }
+    }
+
+    pub fn get_recording_detail(&self, id: &str) -> StoreResult<RecordingDetail> {
+        let dir = self.recording_dir(id)?;
+        reader::load_detail(&dir).ok_or_else(|| StoreError::NotFound(id.to_string()))
+    }
+
+    pub fn resolve_audio_file(&self, id: &str, track: &str) -> StoreResult<PathBuf> {
+        let dir = self.recording_dir(id)?;
+        reader::resolve_audio_file(&dir, track)
+            .ok_or_else(|| StoreError::NotFound(format!("{id}/{track}")))
+    }
+
+    pub fn rename_recording(&self, id: &str, title: &str) -> StoreResult<RecordingSummary> {
+        let dir = self.recording_dir(id)?;
+        let mut meta = reader::read_meta(&dir);
+        let trimmed = title.trim();
+        if trimmed.is_empty() {
+            meta.title = None;
+            meta.title_source = Some("auto".into());
+        } else {
+            meta.title = Some(trimmed.to_string());
+            meta.title_source = Some("user".into());
+        }
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&dir.join("meta.json"), &bytes)?;
+        self.reindex_one(&dir)
+    }
+
+    pub fn set_category(&self, id: &str, category_id: Option<String>) -> StoreResult<RecordingSummary> {
+        let dir = self.recording_dir(id)?;
+        let mut meta = reader::read_meta(&dir);
+        meta.category = Some(CategoryRef {
+            id: category_id.filter(|s| !s.trim().is_empty()),
+            source: Some("user".into()),
+            confidence: None,
+        });
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&dir.join("meta.json"), &bytes)?;
+        self.reindex_one(&dir)
+    }
+
+    fn reindex_one(&self, dir: &Path) -> StoreResult<RecordingSummary> {
+        let scanned = reader::scan_recording(dir)
+            .ok_or_else(|| StoreError::NotFound(dir.display().to_string()))?;
+        let summary = scanned.summary.clone();
+        let mut db = self.db.lock().unwrap();
+        db.apply_diff(&[scanned], &[])?;
+        Ok(summary)
+    }
+
+    pub fn list_voices(&self) -> StoreResult<Vec<VoiceProfile>> {
+        Ok(voices::list_voices(&self.voices_dir))
+    }
+
+    pub fn set_voice_role(&self, name: &str, role: Option<String>) -> StoreResult<()> {
+        voices::set_voice_role(&self.voices_dir, name, role)?;
+        Ok(())
+    }
+
+    pub fn rename_voice(&self, old_name: &str, new_name: &str) -> StoreResult<()> {
+        voices::rename_voice(&self.voices_dir, old_name, new_name)?;
+        Ok(())
+    }
+
+    pub fn delete_voice(&self, name: &str) -> StoreResult<()> {
+        voices::delete_voice(&self.voices_dir, name)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn indexes_and_searches_06x_recording_folder() {
+        let tmp = tempdir().unwrap();
+        let recs = tmp.path().join("recordings");
+        let voices_dir = tmp.path().join("voices");
+        let rec_dir = recs.join("2026-12-15_10-16");
+        fs::create_dir_all(&rec_dir).unwrap();
+        fs::create_dir_all(&voices_dir).unwrap();
+
+        fs::write(
+            rec_dir.join("meta.json"),
+            r#"{"title":"Синк по архитектуре","title_source":"user","category":{"id":"planning","source":"user"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            rec_dir.join("transcript.json"),
+            r#"{"version":1,"segments":[{"start":1.0,"end":5.5,"speaker":"Илья","text":"Переносим движок на Rust и ONNX"},{"start":6.0,"end":10.2,"speaker":"Вы","text":"Отлично, проверим ребаланс"}]}"#,
+        )
+        .unwrap();
+        fs::write(
+            rec_dir.join("words.json"),
+            r#"{"version":1,"items":[[1.0,5.5,[[1.0,2.0," Переносим"],[2.1,3.2," движок"]]],[6.0,10.2,[[6.0,7.0," Отлично"]]]]}"#,
+        )
+        .unwrap();
+        fs::write(
+            voices_dir.join("Илья.json"),
+            r#"{"role":"Тимлид","samples":[{"embedding":[0.1,0.2,0.3],"date":"2026-12-15"}]}"#,
+        )
+        .unwrap();
+
+        let store = Store::open_custom(recs, voices_dir, None).unwrap();
+        let stats = store.sync().unwrap();
+        assert_eq!(stats.total_recordings, 1);
+        assert_eq!(stats.transcribed_count, 1);
+        assert_eq!(stats.voices_count, 1);
+        assert!((stats.total_duration_s - 10.2).abs() < 0.01);
+
+        // Префиксный поиск FTS5 по кириллице
+        let hits = store
+            .list_recordings(&LibraryQuery {
+                q: Some("ребал".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Синк по архитектуре");
+        assert!(hits[0].snippet.as_deref().unwrap_or("").contains("<mark>"));
+
+        // Полная карточка + слова 0.6.x
+        let detail = store.get_recording_detail("2026-12-15_10-16").unwrap();
+        assert_eq!(detail.transcript.as_ref().unwrap().segments.len(), 2);
+        assert_eq!(detail.words.as_ref().unwrap()[0].len(), 2);
+
+        // Переименование обновляет meta.json и индекс
+        let updated = store.rename_recording("2026-12-15_10-16", "Новое имя").unwrap();
+        assert_eq!(updated.title, "Новое имя");
+        assert_eq!(updated.title_source, "user");
+
+        // База голосов
+        let voices = store.list_voices().unwrap();
+        assert_eq!(voices.len(), 1);
+        assert_eq!(voices[0].name, "Илья");
+        assert_eq!(voices[0].role.as_deref(), Some("Тимлид"));
+        assert_eq!(voices[0].embedding_dim, 3);
+    }
+}

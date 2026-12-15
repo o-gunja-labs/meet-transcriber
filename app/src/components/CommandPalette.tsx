@@ -1,0 +1,237 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Kbd } from "@heroui/react";
+import { useQuery } from "@tanstack/react-query";
+import {
+  FileText,
+  Moon,
+  RefreshCw,
+  Search,
+  Settings as SettingsIcon,
+  Sun,
+  Users,
+} from "lucide-react";
+import { api } from "../lib/ipc";
+import { formatDateTime, formatShortDuration } from "../lib/format";
+import { useUiStore } from "../lib/store";
+
+interface Props {
+  onToggleTheme: () => void;
+  onSync: () => void;
+  isDark: boolean;
+}
+
+export function CommandPalette({ onToggleTheme, onSync, isDark }: Props) {
+  const open = useUiStore((s) => s.commandPaletteOpen);
+  const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
+  const setSection = useUiStore((s) => s.setSection);
+  const selectRecording = useUiStore((s) => s.selectRecording);
+
+  const [query, setQuery] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const { data: hits = [] } = useQuery({
+    queryKey: ["cmd-search", query],
+    queryFn: () =>
+      api.listRecordings({
+        q: query.trim() || null,
+        limit: 8,
+      }),
+    enabled: open,
+    staleTime: 10_000,
+  });
+
+  const actions = useMemo(
+    () => [
+      {
+        id: "act-voices",
+        label: "Открыть базу голосов",
+        icon: Users,
+        run: () => setSection("voices"),
+      },
+      {
+        id: "act-settings",
+        label: "Открыть настройки",
+        icon: SettingsIcon,
+        run: () => setSection("settings"),
+      },
+      {
+        id: "act-theme",
+        label: isDark ? "Переключить на светлую тему" : "Переключить на тёмную тему",
+        icon: isDark ? Sun : Moon,
+        run: onToggleTheme,
+      },
+      {
+        id: "act-sync",
+        label: "Обновить индекс библиотеки",
+        icon: RefreshCw,
+        run: onSync,
+      },
+    ],
+    [isDark, onSync, onToggleTheme, setSection],
+  );
+
+  const filteredActions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return actions;
+    return actions.filter((a) => a.label.toLowerCase().includes(q));
+  }, [actions, query]);
+
+  const totalItems = hits.length + filteredActions.length;
+
+  useEffect(() => {
+    if (open) {
+      setQuery("");
+      setCursor(0);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  }, [open]);
+
+  useEffect(() => {
+    setCursor(0);
+  }, [query]);
+
+  if (!open) return null;
+
+  const executeAt = (idx: number) => {
+    if (idx < hits.length) {
+      const rec = hits[idx];
+      setSection("recordings");
+      selectRecording(rec.id);
+      setOpen(false);
+    } else {
+      const act = filteredActions[idx - hits.length];
+      if (act) {
+        act.run();
+        setOpen(false);
+      }
+    }
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-[14vh] backdrop-blur-xs"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) setOpen(false);
+      }}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Палитра команд"
+        className="w-full max-w-xl overflow-hidden rounded-2xl border border-border/80 bg-surface shadow-2xl"
+      >
+        <div className="flex items-center gap-3 border-b border-separator/80 px-4 py-3">
+          <Search className="h-4 w-4 shrink-0 text-muted" />
+          <input
+            ref={inputRef}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Escape") {
+                e.preventDefault();
+                setOpen(false);
+              } else if (e.key === "ArrowDown") {
+                e.preventDefault();
+                setCursor((c) => (totalItems > 0 ? (c + 1) % totalItems : 0));
+              } else if (e.key === "ArrowUp") {
+                e.preventDefault();
+                setCursor((c) =>
+                  totalItems > 0 ? (c - 1 + totalItems) % totalItems : 0,
+                );
+              } else if (e.key === "Enter" && totalItems > 0) {
+                e.preventDefault();
+                executeAt(cursor);
+              }
+            }}
+            placeholder="Найти встречу, слово из расшифровки или команду…"
+            className="w-full bg-transparent text-sm text-foreground outline-none placeholder:text-muted"
+          />
+          <Kbd className="shrink-0 text-[11px]">Esc</Kbd>
+        </div>
+
+        <div className="max-h-[55vh] overflow-y-auto p-2">
+          {hits.length > 0 && (
+            <div className="mb-2">
+              <div className="px-2.5 py-1 text-[11px] font-medium text-muted">
+                Встречи
+              </div>
+              {hits.map((rec, idx) => {
+                const active = cursor === idx;
+                return (
+                  <button
+                    key={rec.id}
+                    type="button"
+                    onMouseEnter={() => setCursor(idx)}
+                    onClick={() => executeAt(idx)}
+                    className={`flex w-full items-start gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors ${
+                      active ? "bg-surface-secondary text-foreground" : "text-foreground/90"
+                    }`}
+                  >
+                    <FileText className="mt-0.5 h-4 w-4 shrink-0 text-muted" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="truncate text-sm font-medium">
+                          {rec.title}
+                        </span>
+                        <span className="shrink-0 text-xs text-muted">
+                          {formatDateTime(rec.started_at)}
+                        </span>
+                      </div>
+                      {rec.snippet ? (
+                        <p
+                          className="mt-0.5 line-clamp-1 text-xs text-muted"
+                          dangerouslySetInnerHTML={{ __html: rec.snippet }}
+                        />
+                      ) : (
+                        <p className="mt-0.5 text-xs text-muted">
+                          {formatShortDuration(rec.duration_s)}
+                          {rec.speakers.length > 0
+                            ? `, ${rec.speakers.slice(0, 3).join(", ")}`
+                            : ""}
+                        </p>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {filteredActions.length > 0 && (
+            <div>
+              <div className="px-2.5 py-1 text-[11px] font-medium text-muted">
+                Действия
+              </div>
+              {filteredActions.map((act, i) => {
+                const idx = hits.length + i;
+                const Icon = act.icon;
+                const active = cursor === idx;
+                return (
+                  <button
+                    key={act.id}
+                    type="button"
+                    onMouseEnter={() => setCursor(idx)}
+                    onClick={() => executeAt(idx)}
+                    className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
+                      active ? "bg-surface-secondary text-foreground" : "text-foreground/90"
+                    }`}
+                  >
+                    <Icon className="h-4 w-4 text-muted" />
+                    <span>{act.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {totalItems === 0 && (
+            <div className="py-10 text-center text-sm text-muted">
+              Ничего не нашлось по запросу «{query}»
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

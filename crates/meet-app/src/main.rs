@@ -1,0 +1,143 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod commands;
+mod media;
+
+use commands::AppState;
+use meet_core::{AppPaths, Settings};
+use meet_store::Store;
+use std::sync::{Arc, RwLock};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "meet_app=info,meet_store=info".into()),
+        )
+        .init();
+
+    let paths = AppPaths::discover();
+    let _ = paths.ensure_base_dirs();
+    let settings = Settings::load(&paths);
+    let store = Arc::new(
+        Store::open(&paths, &settings).expect("Не удалось открыть SQLite-индекс Meet"),
+    );
+
+    let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
+    let media_srv = rt
+        .block_on(media::start_media_server(store.clone()))
+        .expect("Не удалось запустить локальный медиа-сервер");
+
+    // Храним runtime живым всё время жизни приложения
+    let _rt_guard = Box::leak(Box::new(rt));
+
+    let app_state = AppState {
+        paths,
+        settings: RwLock::new(settings),
+        store,
+        media_port: media_srv.port,
+        media_token: media_srv.token,
+    };
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.show();
+                let _ = w.set_focus();
+            }
+        }))
+        .plugin(tauri_plugin_window_state::Builder::new().build())
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
+        .manage(app_state)
+        .invoke_handler(tauri::generate_handler![
+            commands::get_bootstrap,
+            commands::get_settings,
+            commands::patch_settings,
+            commands::sync_library,
+            commands::list_recordings,
+            commands::get_recording_detail,
+            commands::rename_recording,
+            commands::set_recording_category,
+            commands::list_voices,
+            commands::set_voice_role,
+            commands::rename_voice,
+            commands::delete_voice,
+            commands::open_in_folder,
+            commands::open_in_terminal,
+            commands::open_config_file,
+        ])
+        .setup(|app| {
+            create_main_window(app.handle())?;
+            setup_tray(app.handle())?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("Ошибка запуска Meet");
+}
+
+fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("Meet")
+        .inner_size(1220.0, 780.0)
+        .min_inner_size(680.0, 520.0)
+        .resizable(true)
+        .center();
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+    }
+
+    builder.build()?;
+    Ok(())
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let open = MenuItem::with_id(app, "open", "Открыть Meet", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&open, &quit])?;
+
+    let mut tray = TrayIconBuilder::with_id("main-tray")
+        .menu(&menu)
+        .tooltip("Meet")
+        .on_menu_event(|app, event| match event.id.as_ref() {
+            "open" => {
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+            "quit" => {
+                app.exit(0);
+            }
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if let Some(w) = tray.app_handle().get_webview_window("main") {
+                    let _ = w.unminimize();
+                    let _ = w.show();
+                    let _ = w.set_focus();
+                }
+            }
+        });
+
+    if let Some(icon) = app.default_window_icon().cloned() {
+        tray = tray.icon(icon);
+    }
+    tray.build(app)?;
+    Ok(())
+}

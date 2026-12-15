@@ -1,7 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 24 24">
-<title>Meet</title>
-<defs>
-<radialGradient id="glow" cx="0.32" cy="0.26" r="0.78"><stop offset="0" stop-color="#f2e0fb"/><stop offset="0.35" stop-color="#e2abe5"/><stop offset="0.7" stop-color="#ba9cef"/><stop offset="1" stop-color="#3b296b"/></radialGradient>
-</defs>
-<path fill="url(#glow)" fill-rule="evenodd" d="M1 12a11 11 0 1 0 22 0a11 11 0 1 0 -22 0zM9.4 12a2.6 2.6 0 1 1 5.2 0a2.6 2.6 0 1 1 -5.2 0z"/>
-</svg>

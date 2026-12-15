@@ -1,0 +1,512 @@
+//! Настройки Meet 1.0 (схема v3) с прозрачным чтением `config.json` из 0.6.x (v0–v2),
+//! сохранением неизвестных ключей и мгновенным атомарным автосохранением.
+
+use crate::paths::{expand_tilde, write_atomic, AppPaths};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::fs;
+use std::io;
+use std::path::PathBuf;
+
+pub const SCHEMA_VERSION: u32 = 3;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub version: u32,
+    pub ui: UiSettings,
+    pub recording: RecordingSettings,
+    pub auto_record: AutoRecordSettings,
+    pub asr: AsrSettings,
+    pub llm: LlmSettings,
+    pub assist: AssistSettings,
+    pub export: ExportSettings,
+    pub developer: DeveloperSettings,
+    /// Сохраняем все старые/неизвестные секции (hooks, integrations, agent и др.)
+    /// без потерь при чтении и записи.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            version: SCHEMA_VERSION,
+            ui: UiSettings::default(),
+            recording: RecordingSettings::default(),
+            auto_record: AutoRecordSettings::default(),
+            asr: AsrSettings::default(),
+            llm: LlmSettings::default(),
+            assist: AssistSettings::default(),
+            export: ExportSettings::default(),
+            developer: DeveloperSettings::default(),
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiSettings {
+    /// "system" | "dark" | "light"
+    pub theme: String,
+    /// "blue" | "violet" | "green" | "red" | "amber"
+    pub aurora: String,
+    pub motion: bool,
+    pub autostart: bool,
+    pub terms_accepted: Option<String>,
+    pub wizard_completed: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            theme: "system".to_string(),
+            aurora: "blue".to_string(),
+            motion: true,
+            autostart: false,
+            terms_accepted: None,
+            wizard_completed: false,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RecordingSettings {
+    pub out_dir: Option<String>,
+    pub voices: Option<String>,
+    pub models_dir: Option<String>,
+    pub mic_device: Option<String>,
+    pub sys_device: Option<String>,
+    /// macOS: "process_tap" | "screencapturekit"
+    pub mac_capture: String,
+    pub skip_bluetooth_mic: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for RecordingSettings {
+    fn default() -> Self {
+        Self {
+            out_dir: None,
+            voices: None,
+            models_dir: None,
+            mic_device: None,
+            sys_device: None,
+            mac_capture: "process_tap".to_string(),
+            skip_bluetooth_mic: true,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AutoRecordSettings {
+    pub enabled: bool,
+    pub grace_minutes: f64,
+    pub min_call_seconds: f64,
+    pub processes: Vec<String>,
+    pub browser_require_site: bool,
+    pub call_sites: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for AutoRecordSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            grace_minutes: 10.0,
+            min_call_seconds: 120.0,
+            processes: default_call_processes(),
+            browser_require_site: true,
+            call_sites: vec![
+                "Google Meet".into(),
+                "Meet –".into(),
+                "Телемост".into(),
+                "Zoom".into(),
+                "Dion".into(),
+                "Jitsi".into(),
+            ],
+            extra: Map::new(),
+        }
+    }
+}
+
+fn default_call_processes() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec![
+            "zoom.us".into(),
+            "MSTeams".into(),
+            "Microsoft Teams".into(),
+            "Yandex Telemost".into(),
+            "Telemost".into(),
+            "Dion".into(),
+        ]
+    } else {
+        vec![
+            "Zoom.exe".into(),
+            "ms-teams.exe".into(),
+            "Teams.exe".into(),
+            "YandexTelemost.exe".into(),
+            "Telemost.exe".into(),
+            "Dion.exe".into(),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AsrSettings {
+    pub auto_transcribe: bool,
+    /// "gigaam-v4" | "whisper-turbo" | "whisper-large-v3"
+    pub preset: String,
+    /// "ru" | "auto" | "en" | ...
+    pub language: String,
+    /// "auto" | "gpu" | "cpu"
+    pub accelerator: String,
+    pub voice_threshold: f32,
+    pub mic_dedupe: bool,
+    pub owner_name: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for AsrSettings {
+    fn default() -> Self {
+        Self {
+            auto_transcribe: true,
+            preset: "gigaam-v4".to_string(),
+            language: "ru".to_string(),
+            accelerator: "auto".to_string(),
+            voice_threshold: 0.75,
+            mic_dedupe: true,
+            owner_name: "Вы".to_string(),
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LlmSettings {
+    /// "auto" | "claude" | "codex" | "agy" | "openai"
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub openai_base_url: Option<String>,
+    pub auto_summary: bool,
+    pub auto_analysis: bool,
+    pub auto_title: bool,
+    pub auto_improve: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for LlmSettings {
+    fn default() -> Self {
+        Self {
+            provider: "auto".to_string(),
+            model: None,
+            effort: None,
+            openai_base_url: None,
+            auto_summary: false,
+            auto_analysis: false,
+            auto_title: false,
+            auto_improve: false,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AssistSettings {
+    /// "work" | "personal"
+    pub profile: String,
+    /// "readonly" | "confirm" | "auto"
+    pub autonomy: String,
+    /// "less" | "normal" | "more"
+    pub frequency: String,
+    pub kb_map: bool,
+    pub kb_exclude: Vec<String>,
+    pub voice_buttons: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for AssistSettings {
+    fn default() -> Self {
+        Self {
+            profile: "work".to_string(),
+            autonomy: "auto".to_string(),
+            frequency: "more".to_string(),
+            kb_map: true,
+            kb_exclude: Vec::new(),
+            voice_buttons: true,
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExportSettings {
+    pub meetings_dir: Option<String>,
+    pub folder_template: String,
+    pub transcript_name: String,
+    pub summary_name: String,
+    pub auto_export: bool,
+    pub include_srt: bool,
+    pub include_audio: bool,
+    pub jira_base_url: Option<String>,
+    pub jira_projects: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self {
+            meetings_dir: None,
+            folder_template: "{date} - {title}".to_string(),
+            transcript_name: "Транскрипт".to_string(),
+            summary_name: "Итоги".to_string(),
+            auto_export: false,
+            include_srt: false,
+            include_audio: false,
+            jira_base_url: None,
+            jira_projects: Vec::new(),
+            extra: Map::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DeveloperSettings {
+    pub enabled: bool,
+    pub http_api_enabled: bool,
+    pub http_api_port: u16,
+    pub worker_idle_seconds: u64,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for DeveloperSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            http_api_enabled: true,
+            http_api_port: 8766,
+            worker_idle_seconds: 600,
+            extra: Map::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// Загрузить настройки с диска; при отсутствии или ошибке вернуть безопасные дефолты.
+    /// Никогда не перезаписывает файл при чтении.
+    pub fn load(paths: &AppPaths) -> Self {
+        let path = paths.config_path();
+        let Ok(raw) = fs::read_to_string(&path) else {
+            return Self::default();
+        };
+        Self::from_json_str(&raw)
+    }
+
+    pub fn from_json_str(raw: &str) -> Self {
+        let Ok(mut val) = serde_json::from_str::<Value>(raw) else {
+            return Self::default();
+        };
+        migrate_in_memory(&mut val);
+        serde_json::from_value::<Settings>(val).unwrap_or_default()
+    }
+
+    /// Атомарно сохранить настройки в `config.json`.
+    pub fn save(&self, paths: &AppPaths) -> io::Result<()> {
+        let mut to_save = self.clone();
+        to_save.version = SCHEMA_VERSION;
+        let bytes = serde_json::to_vec_pretty(&to_save)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        write_atomic(&paths.config_path(), &bytes)
+    }
+
+    /// Применить частичный JSON-патч (глубокое слияние объектов) для мгновенного автосохранения.
+    pub fn apply_patch(&mut self, patch: Value) -> Result<(), serde_json::Error> {
+        let mut cur = serde_json::to_value(&*self)?;
+        deep_merge(&mut cur, patch);
+        *self = serde_json::from_value(cur)?;
+        self.version = SCHEMA_VERSION;
+        Ok(())
+    }
+
+    /// Фактическая папка записей (с учётом настройки `recording.out_dir`).
+    pub fn recordings_dir(&self, paths: &AppPaths) -> PathBuf {
+        self.recording
+            .out_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(expand_tilde)
+            .unwrap_or_else(|| paths.default_recordings_dir())
+    }
+
+    /// Фактическая папка базы голосов.
+    /// В 0.6.x часто лежит рядом с `recordings/` (например `MeetSync/voices`), если `recording.voices` не задан.
+    pub fn voices_dir(&self, paths: &AppPaths) -> PathBuf {
+        if let Some(v) = self
+            .recording
+            .voices
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return expand_tilde(v);
+        }
+        let default_dir = paths.default_voices_dir();
+        if default_dir.is_dir() {
+            return default_dir;
+        }
+        // Если у пользователя кастомная `out_dir` (например `~/MeetSync/recordings`),
+        // проверяем соседнюю `voices/` рядом с ней.
+        if let Some(parent) = self.recordings_dir(paths).parent() {
+            let sibling = parent.join("voices");
+            if sibling.is_dir() {
+                return sibling;
+            }
+        }
+        default_dir
+    }
+
+    pub fn models_dir(&self, paths: &AppPaths) -> PathBuf {
+        self.recording
+            .models_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(expand_tilde)
+            .unwrap_or_else(|| paths.default_models_dir())
+    }
+}
+
+/// Мягкая миграция конфигов 0.6.x (v0–v2) в структуру 1.0 в памяти.
+fn migrate_in_memory(val: &mut Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    // Если из 0.6.x уже приняты условия — мастер 1.0 не блокирует работу с архивом
+    if let Some(ui) = obj.get_mut("ui").and_then(Value::as_object_mut) {
+        if ui.get("terms_accepted").and_then(Value::as_str).is_some()
+            && !ui.contains_key("wizard_completed")
+        {
+            ui.insert("wizard_completed".into(), Value::Bool(true));
+        }
+    }
+    // Переносим `assist.agent_mode` -> `assist.autonomy`
+    if let Some(assist) = obj.get_mut("assist").and_then(Value::as_object_mut) {
+        if !assist.contains_key("autonomy") {
+            if let Some(mode) = assist.get("agent_mode").and_then(Value::as_str) {
+                let mapped = match mode {
+                    "confirm" => "confirm",
+                    "readonly" => "readonly",
+                    _ => "auto",
+                };
+                assist.insert("autonomy".into(), Value::String(mapped.into()));
+            }
+        }
+    }
+    // Подтягиваем авто-флаги из 0.6.x секций `analysis` и `assistant` в `llm`
+    let auto_analysis = obj
+        .get("analysis")
+        .and_then(|v| v.get("auto"))
+        .and_then(Value::as_bool);
+    let auto_title = obj
+        .get("assistant")
+        .and_then(|v| v.get("auto_title"))
+        .and_then(Value::as_bool);
+    let auto_summary = obj
+        .get("assistant")
+        .and_then(|v| v.get("auto_summary"))
+        .and_then(Value::as_bool);
+
+    let llm = obj
+        .entry("llm")
+        .or_insert_with(|| Value::Object(Map::new()));
+    if let Some(llm_obj) = llm.as_object_mut() {
+        if let Some(b) = auto_analysis {
+            llm_obj.entry("auto_analysis").or_insert(Value::Bool(b));
+        }
+        if let Some(b) = auto_title {
+            llm_obj.entry("auto_title").or_insert(Value::Bool(b));
+        }
+        if let Some(b) = auto_summary {
+            llm_obj.entry("auto_summary").or_insert(Value::Bool(b));
+        }
+    }
+}
+
+fn deep_merge(dst: &mut Value, src: Value) {
+    match (dst, src) {
+        (Value::Object(dst_map), Value::Object(src_map)) => {
+            for (k, v) in src_map {
+                deep_merge(dst_map.entry(k).or_insert(Value::Null), v);
+            }
+        }
+        (dst_slot, src_val) => {
+            *dst_slot = src_val;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    #[test]
+    fn reads_06x_config_and_preserves_unknown_keys() {
+        let raw = r#"{
+            "version": 2,
+            "recording": { "out_dir": "/tmp/my-recs", "legacy_flag": 42 },
+            "ui": { "theme": "dark", "aurora": "violet", "terms_accepted": "2026-10" },
+            "assist": { "agent_mode": "confirm" },
+            "analysis": { "auto": true },
+            "hooks": { "post_record": true }
+        }"#;
+        let cfg = Settings::from_json_str(raw);
+        assert_eq!(cfg.ui.theme, "dark");
+        assert_eq!(cfg.ui.aurora, "violet");
+        assert!(cfg.ui.wizard_completed);
+        assert_eq!(cfg.assist.autonomy, "confirm");
+        assert!(cfg.llm.auto_analysis);
+        assert_eq!(cfg.recording.out_dir.as_deref(), Some("/tmp/my-recs"));
+        assert_eq!(cfg.recording.extra.get("legacy_flag"), Some(&json!(42)));
+        assert!(cfg.extra.contains_key("hooks"));
+    }
+
+    #[test]
+    fn patch_updates_nested_field_and_persists_atomically() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(dir.path());
+        let mut cfg = Settings::default();
+        cfg.apply_patch(json!({
+            "ui": { "theme": "light", "aurora": "green" },
+            "asr": { "language": "auto" }
+        }))
+        .unwrap();
+        cfg.save(&paths).unwrap();
+
+        let reloaded = Settings::load(&paths);
+        assert_eq!(reloaded.version, SCHEMA_VERSION);
+        assert_eq!(reloaded.ui.theme, "light");
+        assert_eq!(reloaded.ui.aurora, "green");
+        assert_eq!(reloaded.asr.language, "auto");
+        // Остальные поля не затёрлись
+        assert_eq!(reloaded.asr.preset, "gigaam-v4");
+    }
+}

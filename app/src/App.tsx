@@ -1,0 +1,192 @@
+import { useCallback, useEffect, useState } from "react";
+import { Spinner } from "@heroui/react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { FileText } from "lucide-react";
+import { AppRail } from "./components/AppRail";
+import { CommandPalette } from "./components/CommandPalette";
+import { ErrorBoundary } from "./components/ErrorBoundary";
+import { RecordingCard } from "./features/card/RecordingCard";
+import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
+import { SettingsView } from "./features/settings/SettingsView";
+import { VoicesView } from "./features/voices/VoicesView";
+import { api } from "./lib/ipc";
+import { useUiStore } from "./lib/store";
+
+export function App() {
+  const qc = useQueryClient();
+  const section = useUiStore((s) => s.section);
+  const setSection = useUiStore((s) => s.setSection);
+  const selectedId = useUiStore((s) => s.selectedId);
+  const selectRecording = useUiStore((s) => s.selectRecording);
+  const searchQuery = useUiStore((s) => s.searchQuery);
+  const categoryFilter = useUiStore((s) => s.categoryFilter);
+  const speakerFilter = useUiStore((s) => s.speakerFilter);
+  const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
+
+  const [systemDark, setSystemDark] = useState(
+    () => window.matchMedia("(prefers-color-scheme: dark)").matches,
+  );
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemDark(e.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const { data: bootstrap, isLoading: bootLoading } = useQuery({
+    queryKey: ["bootstrap"],
+    queryFn: api.getBootstrap,
+    staleTime: 60_000,
+  });
+
+  const { data: recordings = [], isLoading: listLoading } = useQuery({
+    queryKey: ["recordings", searchQuery, categoryFilter, speakerFilter],
+    queryFn: () =>
+      api.listRecordings({
+        q: searchQuery.trim() || null,
+        category_id: categoryFilter,
+        speaker: speakerFilter,
+        limit: 500,
+      }),
+    enabled: Boolean(bootstrap),
+    staleTime: 15_000,
+  });
+
+  // Автовыбор первой встречи при открытии
+  useEffect(() => {
+    if (!selectedId && recordings.length > 0) {
+      selectRecording(recordings[0].id);
+    }
+  }, [recordings, selectRecording, selectedId]);
+
+  const patchSettingsMut = useMutation({
+    mutationFn: (patch: Record<string, unknown>) => api.patchSettings(patch),
+    onSuccess: (updated) => {
+      qc.setQueryData(["bootstrap"], (cur: typeof bootstrap) =>
+        cur ? { ...cur, settings: updated } : cur,
+      );
+    },
+  });
+
+  const syncMut = useMutation({
+    mutationFn: api.syncLibrary,
+    onSuccess: (stats) => {
+      qc.setQueryData(["bootstrap"], (cur: typeof bootstrap) =>
+        cur ? { ...cur, stats } : cur,
+      );
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["voices"] });
+    },
+  });
+
+  const settings = bootstrap?.settings;
+  const theme = settings?.ui.theme ?? "system";
+  const isDark = theme === "dark" || (theme === "system" && systemDark);
+  const aurora = settings?.ui.aurora ?? "blue";
+  const isMac = bootstrap?.platform === "macos";
+
+  // Применяем тему и акцент на <html> (нативный HeroUI v3)
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.theme = isDark ? "dark" : "light";
+    root.classList.toggle("dark", isDark);
+    root.dataset.aurora = aurora;
+  }, [aurora, isDark]);
+
+  // Глобальные горячие клавиши ⌘K, ⌘1, ⌘2, ⌘,
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+      if (e.code === "KeyK") {
+        e.preventDefault();
+        setCommandPaletteOpen(true);
+      } else if (e.code === "Digit1") {
+        e.preventDefault();
+        setSection("recordings");
+      } else if (e.code === "Digit2") {
+        e.preventDefault();
+        setSection("voices");
+      } else if (e.code === "Comma") {
+        e.preventDefault();
+        setSection("settings");
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [setCommandPaletteOpen, setSection]);
+
+  const handleToggleTheme = useCallback(() => {
+    patchSettingsMut.mutate({ ui: { theme: isDark ? "light" : "dark" } });
+  }, [isDark, patchSettingsMut]);
+
+  if (bootLoading || !bootstrap) {
+    return (
+      <div className="flex h-full w-full items-center justify-center bg-background">
+        <Spinner size="md" />
+      </div>
+    );
+  }
+
+  return (
+    <ErrorBoundary scope="root">
+      <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
+        <AppRail
+          isMac={isMac}
+          syncing={syncMut.isPending}
+          onSync={() => syncMut.mutate()}
+        />
+
+        {section === "recordings" && (
+          <div className="flex h-full min-w-0 flex-1 overflow-hidden">
+            <RecordingsSidebar
+              recordings={recordings}
+              loading={listLoading}
+              stats={bootstrap.stats}
+              isMac={isMac}
+            />
+            <ErrorBoundary scope="card">
+              {selectedId ? (
+                <RecordingCard
+                  recordingId={selectedId}
+                  mediaPort={bootstrap.media_port}
+                  mediaToken={bootstrap.media_token}
+                />
+              ) : (
+                <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 text-muted">
+                  <FileText className="h-8 w-8 opacity-40" />
+                  <p className="text-sm">Выберите встречу в списке слева</p>
+                </div>
+              )}
+            </ErrorBoundary>
+          </div>
+        )}
+
+        {section === "voices" && (
+          <ErrorBoundary scope="voices">
+            <VoicesView isMac={isMac} />
+          </ErrorBoundary>
+        )}
+
+        {section === "settings" && (
+          <ErrorBoundary scope="settings">
+            <SettingsView
+              bootstrap={bootstrap}
+              settings={bootstrap.settings}
+              onPatch={(patch) => patchSettingsMut.mutate(patch)}
+              saving={patchSettingsMut.isPending}
+              isMac={isMac}
+            />
+          </ErrorBoundary>
+        )}
+
+        <CommandPalette
+          isDark={isDark}
+          onToggleTheme={handleToggleTheme}
+          onSync={() => syncMut.mutate()}
+        />
+      </div>
+    </ErrorBoundary>
+  );
+}
