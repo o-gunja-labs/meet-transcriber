@@ -99,6 +99,13 @@ fn main() {
             commands::check_audio_permissions,
             commands::request_audio_permission,
             commands::get_watcher_status,
+            commands::list_llm_providers,
+            commands::generate_summary,
+            commands::generate_analysis,
+            commands::generate_title,
+            commands::improve_transcript,
+            commands::ask_assistant,
+            commands::clear_assistant_chat,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();

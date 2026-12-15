@@ -43,6 +43,7 @@ uuid = { version = "1", features = ["v4"] }
 
 meet-audio = { path = "crates/meet-audio" }
 meet-core = { path = "crates/meet-core" }
+meet-llm = { path = "crates/meet-llm" }
 meet-ml = { path = "crates/meet-ml" }
 meet-store = { path = "crates/meet-store" }
 

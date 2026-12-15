@@ -2687,6 +2687,7 @@ dependencies = [
  "axum",
  "meet-audio",
  "meet-core",
+ "meet-llm",
  "meet-ml",
  "meet-store",
  "serde",
@@ -2728,6 +2729,7 @@ dependencies = [
  "anyhow",
  "meet-audio",
  "meet-core",
+ "meet-llm",
  "meet-ml",
  "meet-store",
  "serde",
@@ -2748,6 +2750,17 @@ dependencies = [
 [[package]]
 name = "meet-llm"
 version = "1.0.0-alpha.1"
+dependencies = [
+ "dirs 6.0.0",
+ "meet-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tracing",
+ "ureq 3.6.0",
+ "uuid",
+]
 
 [[package]]
 name = "meet-ml"

@@ -1,13 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  Analysis,
   AudioDevices,
   AudioPermissions,
   BootstrapPayload,
+  ChatEntry,
   FinishedRecording,
   JobInfo,
   LibraryQuery,
   LibraryStats,
   ModelStatus,
+  ProviderInfo,
   RecordingDetail,
   RecordingSnapshot,
   RecordingSummary,
@@ -67,6 +70,19 @@ export const api = {
   requestAudioPermission: (kind: "microphone" | "screen") =>
     invoke<AudioPermissions>("request_audio_permission", { kind }),
   getWatcherStatus: () => invoke<WatcherSnapshot>("get_watcher_status"),
+  listLlmProviders: () => invoke<ProviderInfo[]>("list_llm_providers"),
+  generateSummary: (id: string) => invoke<string>("generate_summary", { id }),
+  generateAnalysis: (id: string) => invoke<Analysis>("generate_analysis", { id }),
+  generateTitle: (id: string) => invoke<string>("generate_title", { id }),
+  improveTranscript: (id: string) => invoke<number>("improve_transcript", { id }),
+  askAssistant: (id: string, message: string, quote?: string | null) =>
+    invoke<ChatEntry>("ask_assistant", {
+      id,
+      message,
+      quote: quote ?? null,
+    }),
+  clearAssistantChat: (id: string) =>
+    invoke<void>("clear_assistant_chat", { id }),
 };
 
 export function audioUrl(

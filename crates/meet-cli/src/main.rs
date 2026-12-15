@@ -4,6 +4,10 @@
 use anyhow::Result;
 use meet_audio::{check_permissions, list_devices, RecordingConfig, RecordingSession};
 use meet_core::{AppPaths, LibraryQuery, Settings};
+use meet_llm::{
+    ask_assistant, detect_providers, generate_analysis, generate_summary, generate_title,
+    improve_transcript, LlmConfig,
+};
 use meet_ml::models::{MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34};
 use meet_ml::{MlEngine, TranscribeOptions};
 use meet_store::Store;
@@ -130,12 +134,73 @@ fn main() -> Result<()> {
             let finished = session.stop(false)?;
             println!("{}", serde_json::to_string_pretty(&finished)?);
         }
+        Some("providers") => {
+            let cfg = LlmConfig::from(&settings.llm);
+            println!("{}", serde_json::to_string_pretty(&detect_providers(&cfg))?);
+        }
+        Some("summary") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let cfg = LlmConfig::from(&settings.llm);
+            let md = generate_summary(&folder, &cfg)?;
+            println!("{md}");
+        }
+        Some("analyze") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let cfg = LlmConfig::from(&settings.llm);
+            let analysis = generate_analysis(&folder, &cfg)?;
+            println!("{}", serde_json::to_string_pretty(&analysis)?);
+        }
+        Some("title") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let cfg = LlmConfig::from(&settings.llm);
+            let title = generate_title(&folder, &cfg)?;
+            println!("{title}");
+        }
+        Some("improve") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let cfg = LlmConfig::from(&settings.llm);
+            let edited = improve_transcript(&folder, &cfg, None)?;
+            println!("{}", serde_json::json!({ "edited_segments": edited }));
+        }
+        Some("ask") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let question = args.get(3..).map(|s| s.join(" ")).unwrap_or_default();
+            if question.trim().is_empty() {
+                anyhow::bail!("Укажите вопрос после пути к папке записи");
+            }
+            let cfg = LlmConfig::from(&settings.llm);
+            let (_u, reply) = ask_assistant(
+                &folder,
+                &cfg,
+                &settings.assist.profile,
+                &settings.assist.autonomy,
+                &settings.assist.kb_exclude,
+                &question,
+                None,
+            )?;
+            println!("{}", reply.text.unwrap_or_default());
+        }
         Some("ml-worker") => {
             run_ml_worker(&models_dir)?;
         }
         Some(cmd) => {
             eprintln!(
-                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, devices, record, ml-worker"
+                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, devices, record, providers, summary, analyze, title, improve, ask, ml-worker"
             );
             std::process::exit(2);
         }

@@ -3,15 +3,16 @@ import { Button, Spinner } from "@heroui/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  Bot,
   Check,
   FileText,
   FolderOpen,
+  Layers,
   MessageSquare,
   Pencil,
   RefreshCw,
   Sparkles,
   Terminal,
+  Wand2,
 } from "lucide-react";
 import {
   CATEGORY_LABELS,
@@ -26,6 +27,7 @@ import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/store";
 import type { Chapter, Segment } from "../../lib/types";
+import { AssistantTab } from "./AssistantTab";
 import { AudioPlayer } from "./AudioPlayer";
 
 interface Props {
@@ -46,6 +48,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [assistantQuote, setAssistantQuote] = useState<string | null>(null);
+  const [aiMessage, setAiMessage] = useState<string | null>(null);
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
@@ -54,6 +58,57 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     mutationFn: () => api.transcribeRecording(recordingId),
     onSuccess: (job) => useJobsStore.getState().upsertJob(job),
   });
+
+  const refreshCard = () => {
+    qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recordings"] });
+  };
+
+  const summaryMut = useMutation({
+    mutationFn: () => api.generateSummary(recordingId),
+    onSuccess: () => {
+      setAiMessage(null);
+      refreshCard();
+    },
+    onError: (e) => setAiMessage(String(e)),
+  });
+
+  const analysisMut = useMutation({
+    mutationFn: () => api.generateAnalysis(recordingId),
+    onSuccess: () => {
+      setAiMessage(null);
+      refreshCard();
+    },
+    onError: (e) => setAiMessage(String(e)),
+  });
+
+  const titleMut = useMutation({
+    mutationFn: () => api.generateTitle(recordingId),
+    onSuccess: () => {
+      setAiMessage(null);
+      refreshCard();
+    },
+    onError: (e) => setAiMessage(String(e)),
+  });
+
+  const improveMut = useMutation({
+    mutationFn: () => api.improveTranscript(recordingId),
+    onSuccess: (n) => {
+      setAiMessage(
+        n > 0
+          ? `Улучшено реплик: ${n}`
+          : "Термины и текст уже аккуратные, правок не потребовалось",
+      );
+      refreshCard();
+    },
+    onError: (e) => setAiMessage(String(e)),
+  });
+
+  const aiBusy =
+    summaryMut.isPending ||
+    analysisMut.isPending ||
+    titleMut.isPending ||
+    improveMut.isPending;
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: ["recording-detail", recordingId],
@@ -402,7 +457,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
           {visibleSegments.length === 0 ? (
             <div className="py-16 text-center text-sm text-muted">
               {segments.length === 0
-                ? "Расшифровки ещё нет (нативный ML-движок подключится на Этапе 2)"
+                ? "Расшифровки ещё нет — нажмите «Расшифровать» вверху справа"
                 : "Нет реплик под выбранные фильтры"}
             </div>
           ) : (
@@ -472,6 +527,20 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                         {importance >= 0.7 && (
                           <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title="Важная реплика" />
                         )}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setAssistantQuote(
+                              `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
+                            );
+                            setCardTab("assistant");
+                          }}
+                          className="ml-auto flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted opacity-0 transition-opacity hover:bg-surface hover:text-accent group-hover:opacity-100"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          Спросить
+                        </button>
                       </div>
                       <p className="text-[13.5px] leading-relaxed text-foreground/95">
                         {seg.text}
@@ -487,71 +556,100 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
       {cardTab === "summary" && (
         <div className="flex-1 overflow-y-auto px-6 py-5">
-          {detail.summary_md ? (
-            <article className="mx-auto max-w-3xl space-y-4">
-              {analysis && analysis.insights.length > 0 && (
-                <div className="rounded-2xl bg-surface-secondary/60 p-4">
-                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">
-                    Ключевые наблюдения
-                  </h3>
-                  <ul className="space-y-1.5 text-sm">
-                    {analysis.insights.map((ins, i) => (
-                      <li key={ins.id ?? i} className="leading-relaxed">
-                        {ins.text}
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-              <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground/95">
-                {detail.summary_md}
-              </pre>
-            </article>
-          ) : (
-            <div className="py-16 text-center text-sm text-muted">
-              Итогов для этой встречи пока нет (генерация через ИИ подключится на Этапе 4)
-            </div>
-          )}
+          <div className="mx-auto max-w-3xl space-y-4">
+            {summary.has_transcript && (
+              <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-surface-secondary/50 p-2.5">
+                <Button
+                  size="sm"
+                  variant={detail.summary_md ? "secondary" : "primary"}
+                  isDisabled={aiBusy}
+                  onPress={() => summaryMut.mutate()}
+                  className="h-7 gap-1.5 rounded-xl px-3 text-xs"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  {summaryMut.isPending
+                    ? "Составляю итоги…"
+                    : detail.summary_md
+                      ? "Обновить итоги"
+                      : "Сформировать итоги"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={aiBusy}
+                  onPress={() => analysisMut.mutate()}
+                  className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
+                >
+                  <Layers className="h-3.5 w-3.5" />
+                  {analysisMut.isPending ? "Анализирую…" : "Главы и важность"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={aiBusy}
+                  onPress={() => improveMut.mutate()}
+                  className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
+                >
+                  <Wand2 className="h-3.5 w-3.5" />
+                  {improveMut.isPending ? "Правлю термины…" : "Улучшить термины"}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={aiBusy}
+                  onPress={() => titleMut.mutate()}
+                  className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  {titleMut.isPending ? "Подбираю…" : "Название"}
+                </Button>
+              </div>
+            )}
+
+            {aiMessage && (
+              <div className="rounded-xl bg-surface-secondary px-3.5 py-2 text-xs text-foreground/90">
+                {aiMessage}
+              </div>
+            )}
+
+            {detail.summary_md ? (
+              <article className="space-y-4">
+                {analysis && analysis.insights.length > 0 && (
+                  <div className="rounded-2xl bg-surface-secondary/60 p-4">
+                    <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-muted">
+                      Ключевые наблюдения
+                    </h3>
+                    <ul className="space-y-1.5 text-sm">
+                      {analysis.insights.map((ins, i) => (
+                        <li key={ins.id ?? i} className="leading-relaxed">
+                          {ins.text}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+                <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground/95">
+                  {detail.summary_md}
+                </pre>
+              </article>
+            ) : (
+              <div className="py-12 text-center text-sm text-muted">
+                {summary.has_transcript
+                  ? "Нажмите «Сформировать итоги», чтобы получить решения, задачи и открытые вопросы"
+                  : "Сначала расшифруйте запись, затем здесь появятся итоги"}
+              </div>
+            )}
+          </div>
         </div>
       )}
 
       {cardTab === "assistant" && (
-        <div className="flex-1 overflow-y-auto px-6 py-5">
-          {detail.chat.length > 0 ? (
-            <div className="mx-auto flex max-w-3xl flex-col gap-3">
-              {detail.chat
-                .filter((m) => m.text && m.text.trim().length > 0)
-                .map((m) => {
-                  const isUser = m.kind === "user";
-                  return (
-                    <div
-                      key={m.id}
-                      className={`flex gap-2.5 ${isUser ? "justify-end" : "justify-start"}`}
-                    >
-                      {!isUser && (
-                        <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                          <Bot className="h-4 w-4" />
-                        </div>
-                      )}
-                      <div
-                        className={`max-w-[80%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                          isUser
-                            ? "bg-accent text-accent-foreground"
-                            : "bg-surface-secondary text-foreground"
-                        }`}
-                      >
-                        <p className="whitespace-pre-wrap">{m.text}</p>
-                      </div>
-                    </div>
-                  );
-                })}
-            </div>
-          ) : (
-            <div className="py-16 text-center text-sm text-muted">
-              Сообщений ассистента по этой встрече нет. Продолжение диалога заработает на Этапе 4.
-            </div>
-          )}
-        </div>
+        <AssistantTab
+          recordingId={recordingId}
+          chat={detail.chat}
+          quote={assistantQuote}
+          onClearQuote={() => setAssistantQuote(null)}
+        />
       )}
     </main>
   );

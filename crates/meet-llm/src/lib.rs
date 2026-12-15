@@ -1,5 +1,12 @@
-//! Провайдеры ИИ и живой ассистент-участник (Этап 4).
+//! ИИ-провайдеры (Antigravity, Claude Code, Codex, OpenAI-compat),
+//! пост-обработка встреч (итоги, анализ, название, улучшение терминов) и единый чат «Ассистент».
 
-pub fn status() -> &'static str {
-    "meet-llm: ready for Stage 4"
-}
+pub mod assistant;
+pub mod consent;
+pub mod provider;
+pub mod tasks;
+
+pub use assistant::{append_chat_entry, ask_assistant, clear_chat, load_chat};
+pub use consent::{ActionKind, AutonomyMode, ConsentDecision, ConsentGate};
+pub use provider::{complete, detect_providers, LlmConfig, LlmError, LlmRequest, LlmResponse, ProviderInfo};
+pub use tasks::{generate_analysis, generate_summary, generate_title, improve_transcript};

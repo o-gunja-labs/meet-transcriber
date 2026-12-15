@@ -13,6 +13,7 @@ import {
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type { BootstrapPayload, Settings } from "../../lib/types";
+import { AiSettings } from "./AiSettings";
 import { AudioSettings } from "./AudioSettings";
 import { ModelsCatalog } from "./ModelsCatalog";
 
@@ -316,62 +317,9 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="ИИ и ассистент"
-                subtitle="Подключение нейросети для итогов, анализа и живого участника встречи."
+                subtitle="Подключение нейросети (Antigravity CLI, Claude Code, Codex, Ollama/OpenAI) для итогов, анализа и чата по встрече."
               />
-              <SettingCard title="Нейросеть">
-                <SettingRow label="Провайдер">
-                  <select
-                    value={settings.llm.provider}
-                    onChange={(e) =>
-                      onPatch({ llm: { provider: e.target.value } })
-                    }
-                    className="rounded-xl bg-surface px-3 py-1.5 text-xs outline-none"
-                  >
-                    <option value="auto">Автовыбор</option>
-                    <option value="claude">Claude Code</option>
-                    <option value="codex">Codex</option>
-                    <option value="agy">Antigravity CLI (agy)</option>
-                    <option value="openai">Локальная / OpenAI API</option>
-                  </select>
-                </SettingRow>
-                <SettingRow
-                  label="Режим автономии ассистента"
-                  hint="Управляет правом ассистента на правку файлов и команды"
-                >
-                  <select
-                    value={settings.assist.autonomy}
-                    onChange={(e) =>
-                      onPatch({ assist: { autonomy: e.target.value } })
-                    }
-                    className="rounded-xl bg-surface px-3 py-1.5 text-xs outline-none"
-                  >
-                    <option value="readonly">Только чтение</option>
-                    <option value="confirm">С подтверждением действий</option>
-                    <option value="auto">Автономный (опасное под защитой)</option>
-                  </select>
-                </SettingRow>
-              </SettingCard>
-
-              <SettingCard title="Автоматически после встречи">
-                <SettingRow label="Составлять итоги (summary.md)">
-                  <Switch
-                    isSelected={settings.llm.auto_summary}
-                    onChange={(v) => onPatch({ llm: { auto_summary: v } })}
-                  />
-                </SettingRow>
-                <SettingRow label="Анализ встречи (главы, важность, типы реплик)">
-                  <Switch
-                    isSelected={settings.llm.auto_analysis}
-                    onChange={(v) => onPatch({ llm: { auto_analysis: v } })}
-                  />
-                </SettingRow>
-                <SettingRow label="Придумывать название встречи">
-                  <Switch
-                    isSelected={settings.llm.auto_title}
-                    onChange={(v) => onPatch({ llm: { auto_title: v } })}
-                  />
-                </SettingRow>
-              </SettingCard>
+              <AiSettings settings={settings} onPatch={onPatch} />
             </>
           )}
 

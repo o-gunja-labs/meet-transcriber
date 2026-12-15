@@ -301,3 +301,11 @@ export interface WatcherSnapshot {
   grace_remaining_s: number | null;
   supported: boolean;
 }
+
+export interface ProviderInfo {
+  id: string;
+  name: string;
+  available: boolean;
+  binary_path: string | null;
+  hint: string;
+}

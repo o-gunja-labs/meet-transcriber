@@ -7,7 +7,14 @@ use meet_audio::{
     FinishedRecording, RecordingSnapshot, WatcherSnapshot,
 };
 use meet_core::{
-    AppPaths, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary, Settings, VoiceProfile,
+    Analysis, AppPaths, ChatEntry, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary,
+    Settings, VoiceProfile,
+};
+use meet_llm::{
+    ask_assistant as llm_ask_assistant, clear_chat as llm_clear_chat, detect_providers,
+    generate_analysis as llm_generate_analysis, generate_summary as llm_generate_summary,
+    generate_title as llm_generate_title, improve_transcript as llm_improve_transcript, LlmConfig,
+    ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
 use meet_store::Store;
@@ -307,6 +314,149 @@ pub fn request_audio_permission(kind: String) -> AudioPermissions {
 #[tauri::command]
 pub fn get_watcher_status(state: State<'_, AppState>) -> WatcherSnapshot {
     state.recorder.watcher_snapshot()
+}
+
+#[tauri::command]
+pub fn list_llm_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    detect_providers(&cfg)
+}
+
+#[tauri::command]
+pub async fn generate_summary(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let md = tokio::task::spawn_blocking(move || {
+        let out = llm_generate_summary(&folder, &cfg).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<String, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(md)
+}
+
+#[tauri::command]
+pub async fn generate_analysis(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Analysis, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let analysis = tokio::task::spawn_blocking(move || {
+        let out = llm_generate_analysis(&folder, &cfg).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<Analysis, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(analysis)
+}
+
+#[tauri::command]
+pub async fn generate_title(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<String, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let title = tokio::task::spawn_blocking(move || {
+        let out = llm_generate_title(&folder, &cfg).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<String, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(title)
+}
+
+#[tauri::command]
+pub async fn improve_transcript(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<usize, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let edited = tokio::task::spawn_blocking(move || {
+        let out = llm_improve_transcript(&folder, &cfg, None).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<usize, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(edited)
+}
+
+#[tauri::command]
+pub async fn ask_assistant(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    message: String,
+    quote: Option<String>,
+) -> Result<ChatEntry, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let (cfg, profile, autonomy, kb_exclude) = {
+        let s = state.settings.read().unwrap();
+        (
+            LlmConfig::from(&s.llm),
+            s.assist.profile.clone(),
+            s.assist.autonomy.clone(),
+            s.assist.kb_exclude.clone(),
+        )
+    };
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        let (_user, assistant) = llm_ask_assistant(
+            &folder,
+            &cfg,
+            &profile,
+            &autonomy,
+            &kb_exclude,
+            &message,
+            quote.as_deref(),
+        )
+        .map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<ChatEntry, String>(assistant)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(reply)
+}
+
+#[tauri::command]
+pub fn clear_assistant_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    llm_clear_chat(&folder).map_err(|e| e.to_string())?;
+    let _ = state.store.reindex_id(&id);
+    let _ = app.emit("library:updated", &id);
+    Ok(())
 }
 
 #[tauri::command]

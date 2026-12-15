@@ -129,6 +129,31 @@ impl JobManager {
                                 );
                             });
                             emit_event(&app_bg, "library:updated", &task.recording_id);
+
+                            // Пост-обработка через ИИ в фоновом потоке (не держит очередь ML)
+                            let llm_settings = settings.read().unwrap().llm.clone();
+                            if llm_settings.auto_summary
+                                || llm_settings.auto_analysis
+                                || llm_settings.auto_title
+                            {
+                                let folder = task.recording_dir.clone();
+                                let rec_id = task.recording_id.clone();
+                                let store_ai = store.clone();
+                                let app_ai = app_bg.clone();
+                                thread::spawn(move || {
+                                    let cfg = meet_llm::LlmConfig::from(&llm_settings);
+                                    if llm_settings.auto_analysis {
+                                        let _ = meet_llm::generate_analysis(&folder, &cfg);
+                                    } else if llm_settings.auto_title {
+                                        let _ = meet_llm::generate_title(&folder, &cfg);
+                                    }
+                                    if llm_settings.auto_summary {
+                                        let _ = meet_llm::generate_summary(&folder, &cfg);
+                                    }
+                                    let _ = store_ai.reindex_id(&rec_id);
+                                    emit_event(&app_ai, "library:updated", &rec_id);
+                                });
+                            }
                         }
                         Err(e) => {
                             let msg = e.to_string();
