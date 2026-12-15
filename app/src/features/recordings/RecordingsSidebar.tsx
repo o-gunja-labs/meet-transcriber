@@ -1,13 +1,18 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../components/ui/button";
+import { Checkbox } from "../../components/ui/checkbox";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Kbd } from "../../components/ui/kbd";
+import { SelectField } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckCircle2,
   CheckSquare,
+  ChevronDown,
+  ChevronRight,
   Combine,
   Filter,
   Plus,
@@ -52,6 +57,49 @@ const PERIOD_OPTIONS: { id: PeriodFilter; label: string }[] = [
   { id: "30d", label: "30 дней" },
 ];
 
+type SidebarRow =
+  | { type: "header"; key: string; label: string; count: number }
+  | { type: "item"; rec: RecordingSummary };
+
+const MONTH_NAMES = [
+  "Январь",
+  "Февраль",
+  "Март",
+  "Апрель",
+  "Май",
+  "Июнь",
+  "Июль",
+  "Август",
+  "Сентябрь",
+  "Октябрь",
+  "Ноябрь",
+  "Декабрь",
+];
+
+function dateSectionFor(iso: string, now: Date): { key: string; label: string } {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) {
+    return { key: "other", label: "Без даты" };
+  }
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const startItem = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const diffDays = Math.round(
+    (startToday.getTime() - startItem.getTime()) / 86_400_000,
+  );
+  if (diffDays <= 0) return { key: "today", label: "Сегодня" };
+  if (diffDays === 1) return { key: "yesterday", label: "Вчера" };
+  if (diffDays <= 6) return { key: "week", label: "На этой неделе" };
+  if (d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth()) {
+    return { key: "month", label: "В этом месяце" };
+  }
+  const ym = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  const label =
+    d.getFullYear() === now.getFullYear()
+      ? MONTH_NAMES[d.getMonth()]
+      : `${MONTH_NAMES[d.getMonth()]} ${d.getFullYear()}`;
+  return { key: ym, label };
+}
+
 export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) {
   const qc = useQueryClient();
   const selectedId = useUiStore((s) => s.selectedId);
@@ -73,6 +121,8 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   const [resizing, setResizing] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const listRef = useRef<HTMLDivElement>(null);
 
   const { data: groups = [] } = useQuery({
@@ -176,10 +226,43 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     };
   }, [selectRecording]);
 
+  const rows = useMemo<SidebarRow[]>(() => {
+    const now = new Date();
+    const groupsMap: { key: string; label: string; items: RecordingSummary[] }[] = [];
+    const byKey = new Map<string, { key: string; label: string; items: RecordingSummary[] }>();
+
+    for (const rec of recordings) {
+      const sec = dateSectionFor(rec.started_at, now);
+      let bucket = byKey.get(sec.key);
+      if (!bucket) {
+        bucket = { key: sec.key, label: sec.label, items: [] };
+        byKey.set(sec.key, bucket);
+        groupsMap.push(bucket);
+      }
+      bucket.items.push(rec);
+    }
+
+    const flat: SidebarRow[] = [];
+    for (const grp of groupsMap) {
+      flat.push({
+        type: "header",
+        key: grp.key,
+        label: grp.label,
+        count: grp.items.length,
+      });
+      if (!collapsedSections[grp.key]) {
+        for (const rec of grp.items) {
+          flat.push({ type: "item", rec });
+        }
+      }
+    }
+    return flat;
+  }, [collapsedSections, recordings]);
+
   const rowVirtualizer = useVirtualizer({
-    count: recordings.length,
+    count: rows.length,
     getScrollElement: () => listRef.current,
-    estimateSize: () => 86,
+    estimateSize: (i) => (rows[i]?.type === "header" ? 30 : 86),
     overscan: 10,
   });
 
@@ -202,19 +285,23 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         e.preventDefault();
         const cur = recordings.findIndex((r) => r.id === selectedId);
         const next = cur < recordings.length - 1 ? cur + 1 : 0;
-        selectRecording(recordings[next].id);
-        rowVirtualizer.scrollToIndex(next, { align: "auto" });
+        const nextId = recordings[next].id;
+        selectRecording(nextId);
+        const rowIdx = rows.findIndex((r) => r.type === "item" && r.rec.id === nextId);
+        if (rowIdx >= 0) rowVirtualizer.scrollToIndex(rowIdx, { align: "auto" });
       } else if (e.key === "ArrowUp" || e.key === "k") {
         e.preventDefault();
         const cur = recordings.findIndex((r) => r.id === selectedId);
         const prev = cur > 0 ? cur - 1 : recordings.length - 1;
-        selectRecording(recordings[prev].id);
-        rowVirtualizer.scrollToIndex(prev, { align: "auto" });
+        const prevId = recordings[prev].id;
+        selectRecording(prevId);
+        const rowIdx = rows.findIndex((r) => r.type === "item" && r.rec.id === prevId);
+        if (rowIdx >= 0) rowVirtualizer.scrollToIndex(rowIdx, { align: "auto" });
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [recordings, rowVirtualizer, selectRecording, selectedId]);
+  }, [recordings, rows, rowVirtualizer, selectRecording, selectedId]);
 
   const activeFiltersCount =
     (categoryFilter ? 1 : 0) +
@@ -441,18 +528,17 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                 <div className="mb-1 text-[11px] font-medium text-muted">
                   Участник
                 </div>
-                <select
+                <SelectField
+                  compact
+                  aria-label="Фильтр по участнику"
                   value={speakerFilter ?? ""}
-                  onChange={(e) => setSpeakerFilter(e.target.value || null)}
-                  className="w-full rounded-lg bg-surface-secondary px-2 py-1.5 text-xs text-foreground outline-none"
-                >
-                  <option value="">Любой участник</option>
-                  {stats.speakers.map((s) => (
-                    <option key={s} value={s}>
-                      {s}
-                    </option>
-                  ))}
-                </select>
+                  onValueChange={(v) => setSpeakerFilter(v || null)}
+                  options={[
+                    { value: "", label: "Любой участник" },
+                    ...stats.speakers.map((s) => ({ value: s, label: s })),
+                  ]}
+                  className="w-full"
+                />
               </div>
             )}
 
@@ -495,7 +581,52 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             }}
           >
             {rowVirtualizer.getVirtualItems().map((vRow) => {
-              const rec = recordings[vRow.index];
+              const row = rows[vRow.index];
+              if (!row) return null;
+
+              if (row.type === "header") {
+                const isCollapsed = Boolean(collapsedSections[row.key]);
+                return (
+                  <div
+                    key={`h-${row.key}`}
+                    data-index={vRow.index}
+                    ref={rowVirtualizer.measureElement}
+                    style={{
+                      position: "absolute",
+                      top: 0,
+                      left: 0,
+                      width: "100%",
+                      transform: `translateY(${vRow.start}px)`,
+                    }}
+                    className="pb-1 pt-2 first:pt-0.5"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedSections((prev) => ({
+                          ...prev,
+                          [row.key]: !prev[row.key],
+                        }))
+                      }
+                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] font-semibold tracking-tight text-muted transition-colors hover:bg-surface/60 hover:text-foreground"
+                    >
+                      <span className="flex items-center gap-1">
+                        {isCollapsed ? (
+                          <ChevronRight className="h-3 w-3" />
+                        ) : (
+                          <ChevronDown className="h-3 w-3" />
+                        )}
+                        {row.label}
+                      </span>
+                      <span className="font-mono text-[10px] font-normal tabular-nums text-muted/80">
+                        {row.count}
+                      </span>
+                    </button>
+                  </div>
+                );
+              }
+
+              const rec = row.rec;
               const active = rec.id === selectedId;
               const isChecked = checkedIds.includes(rec.id);
               const cat = catLabel(rec.category_id);
@@ -523,23 +654,32 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         selectRecording(rec.id);
                       }
                     }}
-                    className={`group flex w-full flex-col gap-1 rounded-xl px-3 py-2.5 text-left transition-colors ${
+                    className={`group relative flex w-full flex-col gap-1 rounded-xl px-3 py-2.5 text-left transition-all ${
                       selectMode && isChecked
-                        ? "bg-accent/15 text-foreground ring-1 ring-accent/50"
+                        ? "bg-accent/12 text-foreground ring-1 ring-accent/45"
                         : active
-                          ? "bg-surface text-foreground shadow-xs"
-                          : "text-foreground/90 hover:bg-surface/60"
+                          ? "bg-surface text-foreground shadow-xs ring-1 ring-border/70"
+                          : "text-foreground/90 hover:bg-surface/65"
                     }`}
                   >
+                    {active && !selectMode && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute bottom-2.5 left-1 top-2.5 w-[2.5px] rounded-full bg-accent"
+                      />
+                    )}
                     <div className="flex items-start justify-between gap-2">
                       <div className="flex min-w-0 items-center gap-2">
                         {selectMode && (
-                          <input
-                            type="checkbox"
-                            checked={isChecked}
-                            readOnly
-                            className="h-3.5 w-3.5 shrink-0 accent-accent"
-                          />
+                          <span
+                            onClick={(e) => e.stopPropagation()}
+                            className="flex shrink-0 items-center"
+                          >
+                            <Checkbox
+                              checked={isChecked}
+                              onCheckedChange={() => toggleChecked(rec.id)}
+                            />
+                          </span>
                         )}
                         <span
                           className={`line-clamp-1 text-[13px] leading-snug ${
@@ -619,21 +759,24 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               aria-label="Удалить выбранные"
               disabled={checkedIds.length === 0 || batchDeleteMut.isPending}
               className="h-7 w-7 rounded-lg text-muted hover:text-danger"
-              onClick={() => {
-                if (
-                  window.confirm(
-                    `Удалить выбранные встречи (${checkedIds.length}) с диска?`,
-                  )
-                ) {
-                  batchDeleteMut.mutate(checkedIds);
-                }
-              }}
+              onClick={() => setBatchDeleteOpen(true)}
             >
               <Trash2 className="h-3.5 w-3.5" />
             </Button>
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={batchDeleteOpen}
+        onOpenChange={setBatchDeleteOpen}
+        title={`Удалить выбранные встречи (${checkedIds.length})?`}
+        description="Все выбранные встречи, их аудиодорожки и расшифровки будут удалены с диска без возможности восстановления."
+        confirmLabel={`Удалить (${checkedIds.length})`}
+        destructive
+        pending={batchDeleteMut.isPending}
+        onConfirm={() => batchDeleteMut.mutate(checkedIds)}
+      />
 
       {/* Аккуратный overlay при перетаскивании файла вместо постоянной пунктирной коробки */}
       {dragging && (

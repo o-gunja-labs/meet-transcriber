@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
+import { Checkbox } from "../../components/ui/checkbox";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, RefreshCw, Scissors, Undo2, UserCheck, Users, X } from "lucide-react";
 import { formatShortDuration, speakerBadgeClass } from "../../lib/format";
@@ -33,6 +34,13 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
     queryFn: api.listVoices,
     enabled: open,
   });
+
+  const voiceMatches = useMemo(() => {
+    const q = draftName.trim().toLowerCase();
+    return voices
+      .filter((v) => !q || v.name.toLowerCase().includes(q))
+      .slice(0, 6);
+  }, [draftName, voices]);
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["recording-speakers", recordingId] });
@@ -84,7 +92,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   const speakers = data?.speakers ?? [];
 
   return (
-    <aside className="flex h-full w-84 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/40">
+    <aside className="flex h-full w-84 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/35">
       <div className="flex items-center justify-between border-b border-separator/70 px-4 py-3">
         <div className="flex items-center gap-2">
           <Users className="h-4 w-4 text-accent" />
@@ -138,12 +146,6 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
         </div>
       )}
 
-      <datalist id="meet-voices-datalist">
-        {voices.map((v) => (
-          <option key={v.name} value={v.name} />
-        ))}
-      </datalist>
-
       <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
         {speakers.length === 0 ? (
           <p className="py-10 text-center text-xs text-muted">
@@ -156,7 +158,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
             return (
               <div
                 key={spk.name}
-                className="rounded-xl border border-border/60 bg-surface p-3"
+                className="rounded-xl border border-border/60 bg-surface p-3 shadow-2xs"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
@@ -174,7 +176,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                 {/* Полоса доли речи */}
                 <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
                   <div
-                    className="h-full rounded-full bg-accent/70"
+                    className="h-full rounded-full bg-accent/75"
                     style={{ width: `${Math.max(4, spk.share_pct)}%` }}
                   />
                 </div>
@@ -239,18 +241,40 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                   >
                     <input
                       autoFocus
-                      list="meet-voices-datalist"
                       value={draftName}
                       onChange={(e) => setDraftName(e.target.value)}
-                      placeholder="Новое имя или выбрать из базы…"
-                      className="w-full rounded-lg bg-surface-secondary px-2.5 py-1.5 text-xs outline-none ring-1 ring-accent/50"
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setEditing(null);
+                      }}
+                      placeholder="Новое имя или выберите ниже…"
+                      className="h-8 w-full rounded-lg border border-accent/60 bg-surface-secondary/70 px-2.5 text-xs outline-none ring-2 ring-accent/20"
                     />
+
+                    {/* Кастомный список коллег из базы голосов вместо системного datalist */}
+                    {voiceMatches.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {voiceMatches.map((v) => (
+                          <button
+                            key={v.name}
+                            type="button"
+                            onClick={() => setDraftName(v.name)}
+                            className={`rounded-md px-2 py-0.5 text-[11px] transition-colors ${
+                              draftName.trim() === v.name
+                                ? "bg-accent text-accent-foreground"
+                                : "bg-surface-secondary text-muted hover:text-foreground"
+                            }`}
+                          >
+                            {v.name}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
                     {spk.has_embedding && (
-                      <label className="flex items-center gap-1.5 text-[11px] text-muted">
-                        <input
-                          type="checkbox"
+                      <label className="flex cursor-pointer items-center gap-2 text-[11px] text-muted hover:text-foreground">
+                        <Checkbox
                           checked={saveVoice}
-                          onChange={(e) => setSaveVoice(e.target.checked)}
+                          onCheckedChange={(v) => setSaveVoice(Boolean(v))}
                         />
                         Запомнить голос в базе
                       </label>
@@ -269,6 +293,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                       <Button
                         size="sm"
                         variant="ghost"
+                        type="button"
                         onClick={() => setEditing(null)}
                         className="h-7 rounded-lg text-xs"
                       >
@@ -277,7 +302,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                     </div>
                   </form>
                 ) : (
-                  <div className="mt-2 flex items-center justify-between gap-2">
+                  <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-separator/50 pt-2">
                     <button
                       type="button"
                       onClick={() => {

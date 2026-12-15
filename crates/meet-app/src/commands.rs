@@ -568,6 +568,31 @@ pub fn set_hud_mode(app: AppHandle, mode: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn set_hud_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
+    windows::set_hud_pinned(&app, pinned)
+}
+
+#[tauri::command]
+pub fn get_hud_pinned() -> bool {
+    windows::is_hud_pinned()
+}
+
+#[tauri::command]
+pub fn toggle_hud_maximize(app: AppHandle) -> Result<bool, String> {
+    windows::toggle_hud_maximize(&app)
+}
+
+#[tauri::command]
+pub fn pick_chat_attachment(app: AppHandle) -> Option<String> {
+    app.dialog()
+        .file()
+        .set_title("Приложить файл к вопросу")
+        .blocking_pick_file()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub fn show_main_window(app: AppHandle) {
     windows::hide_tray_panel(&app);
     windows::show_main_window(&app);

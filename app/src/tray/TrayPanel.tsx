@@ -9,6 +9,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { Switch } from "../components/ui/switch";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
@@ -19,6 +20,7 @@ export function TrayPanel() {
   const [rec, setRec] = useState<RecordingSnapshot | null>(null);
   const [watcher, setWatcher] = useState<WatcherSnapshot | null>(null);
   const [busy, setBusy] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
 
   useEffect(() => {
     const applyTheme = (s: Settings) => {
@@ -77,7 +79,8 @@ export function TrayPanel() {
   };
 
   return (
-    <div className="flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl border border-border/80 bg-surface p-3.5 text-foreground select-none">
+    <div className="h-full w-full p-1.5 select-none">
+      <div className="flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl border border-border/80 bg-surface/98 p-3.5 text-foreground shadow-[0_12px_32px_rgba(0,0,0,0.25)]">
       {/* Статус */}
       <div className="space-y-3">
         <div className="flex items-center justify-between">
@@ -176,7 +179,7 @@ export function TrayPanel() {
                 variant="secondary"
                 aria-label="Удалить без сохранения"
                 disabled={busy}
-                onClick={() => run(() => api.stopRecording(true))}
+                onClick={() => setDiscardOpen(true)}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </Button>
@@ -217,6 +220,18 @@ export function TrayPanel() {
           <ExternalLink className="h-3.5 w-3.5" />
         </Button>
       </div>
+      </div>
+
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title="Удалить запись без сохранения?"
+        description="Текущая запись будет остановлена и удалена без сохранения на диск."
+        confirmLabel="Удалить"
+        destructive
+        pending={busy}
+        onConfirm={() => run(() => api.stopRecording(true))}
+      />
     </div>
   );
 }

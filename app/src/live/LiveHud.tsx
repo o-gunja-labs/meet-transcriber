@@ -1,11 +1,22 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  Bell,
+  BellOff,
   Bot,
+  Check,
+  Clock,
+  Copy,
+  ExternalLink,
+  FileText,
   Maximize2,
   Mic,
   Minimize2,
+  MoreHorizontal,
   PanelRight,
+  Paperclip,
+  Pin,
+  PinOff,
   Send,
   SlidersHorizontal,
   Sparkles,
@@ -15,24 +26,72 @@ import {
 } from "lucide-react";
 import { MarkdownView } from "../components/MarkdownView";
 import { Button } from "../components/ui/button";
+import { ConfirmDialog } from "../components/ui/confirm-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../components/ui/dropdown-menu";
 import { Spinner } from "../components/ui/spinner";
 import { formatDuration, speakerBadgeClass } from "../lib/format";
 import { api } from "../lib/ipc";
 import type { ChatEntry, LiveSegment, RecordingSnapshot, Settings } from "../lib/types";
 
-const SLASH_PRESETS: Record<string, string> = {
-  "/summary": "Кратко подведи промежуточные итоги того, что уже обсудили.",
-  "/tasks": "Выпиши все задачи и договорённости, которые прозвучали на этом созвоне.",
-  "/decisions": "Какие решения уже приняты на этом звонке?",
-  "/risks": "Какие риски или открытые вопросы сейчас звучат?",
-};
+interface SlashCmd {
+  name: string;
+  desc: string;
+  prompt?: string;
+  action?: "clear";
+}
+
+const SLASH_COMMANDS: SlashCmd[] = [
+  {
+    name: "/summary",
+    desc: "Краткие промежуточные итоги обсуждения",
+    prompt: "Кратко подведи промежуточные итоги того, что уже обсудили.",
+  },
+  {
+    name: "/tasks",
+    desc: "Список задач и договорённостей со звонка",
+    prompt: "Выпиши все задачи и договорённости, которые прозвучали на этом созвоне.",
+  },
+  {
+    name: "/decisions",
+    desc: "Какие решения уже приняты",
+    prompt: "Какие решения уже приняты на этом звонке?",
+  },
+  {
+    name: "/risks",
+    desc: "Риски и открытые вопросы прямо сейчас",
+    prompt: "Какие риски или открытые вопросы сейчас звучат?",
+  },
+  {
+    name: "/brief",
+    desc: "Что я пропустил за последние 5 минут",
+    prompt: "Кратко перескажи, что обсуждали за последние 5 минут и что от меня ждут.",
+  },
+  {
+    name: "/clear",
+    desc: "Очистить переписку этой сессии",
+    action: "clear",
+  },
+];
 
 const QUICK_CHIPS = [
-  { label: "Суть сейчас", prompt: SLASH_PRESETS["/summary"] },
-  { label: "Задачи", prompt: SLASH_PRESETS["/tasks"] },
-  { label: "Решения", prompt: SLASH_PRESETS["/decisions"] },
+  { label: "Суть сейчас", prompt: SLASH_COMMANDS[0].prompt! },
+  { label: "Задачи", prompt: SLASH_COMMANDS[1].prompt! },
+  { label: "Решения", prompt: SLASH_COMMANDS[2].prompt! },
   { label: "Что уточнить?", prompt: "Какой важный вопрос стоит задать прямо сейчас?" },
 ];
+
+type HudTab = "chat" | "transcript" | "summary";
+
+function fileBasename(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
 
 export function LiveHud() {
   const [settings, setSettings] = useState<Settings | null>(null);
@@ -40,9 +99,18 @@ export function LiveHud() {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [chat, setChat] = useState<ChatEntry[]>([]);
   const [mode, setMode] = useState<"pill" | "chat" | "wide">("chat");
+  const [tab, setTab] = useState<HudTab>("chat");
+  const [pinned, setPinned] = useState(true);
+  const [dnd, setDnd] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<string[]>([]);
+  const [slashIdx, setSlashIdx] = useState(0);
   const [thinking, setThinking] = useState(false);
+  const [liveSummary, setLiveSummary] = useState<string | null>(null);
+  const [summaryBusy, setSummaryBusy] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [discardOpen, setDiscardOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
   const chatEndRef = useRef<HTMLDivElement>(null);
@@ -61,6 +129,7 @@ export function LiveHud() {
       setSettings(s);
       applyTheme(s);
     }).catch(() => {});
+    api.getHudPinned().then(setPinned).catch(() => {});
     api.getRecordingStatus().then(setRec).catch(() => {});
     api.getLiveSegments().then(setSegments).catch(() => {});
     api.getLiveChat().then(setChat).catch(() => {});
@@ -77,6 +146,7 @@ export function LiveHud() {
         const u4 = await listen("live:reset", () => {
           setSegments([]);
           setChat([]);
+          setLiveSummary(null);
         });
         const u5 = await listen("live:chat_updated", () => {
           api.getLiveChat().then(setChat).catch(() => {});
@@ -109,9 +179,28 @@ export function LiveHud() {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [segments.length]);
 
+  const slashSuggestions = useMemo(() => {
+    const t = input.trimStart();
+    if (!t.startsWith("/") || t.includes(" ")) return [];
+    const q = t.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.name.startsWith(q));
+  }, [input]);
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [slashSuggestions.length, input]);
+
   const switchMode = async (next: "pill" | "chat" | "wide") => {
     setMode(next);
+    if (next === "wide" && tab === "transcript") {
+      setTab("chat");
+    }
     await api.setHudMode(next).catch(() => {});
+  };
+
+  const togglePin = async () => {
+    const next = await api.setHudPinned(!pinned).catch(() => pinned);
+    setPinned(next);
   };
 
   const patchSettings = async (patch: Record<string, unknown>) => {
@@ -119,17 +208,53 @@ export function LiveHud() {
     if (updated) setSettings(updated);
   };
 
+  const attachFile = async () => {
+    const picked = await api.pickChatAttachment().catch(() => null);
+    if (picked && !attachments.includes(picked)) {
+      setAttachments((prev) => [...prev, picked]);
+    }
+  };
+
+  const refreshLiveSummary = async () => {
+    if (summaryBusy) return;
+    setSummaryBusy(true);
+    setErr(null);
+    try {
+      const entry = await api.askLiveAssistant(
+        "Сделай структурированную промежуточную сводку встречи: 1) Главная тема и суть; 2) Принятые решения; 3) Задачи и открытые вопросы. Кратко, списком.",
+      );
+      if (entry.text) setLiveSummary(entry.text);
+      const latest = await api.getLiveChat();
+      setChat(latest);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setSummaryBusy(false);
+    }
+  };
+
   const send = async (override?: string) => {
     const raw = (override ?? input).trim();
-    if (!raw || thinking) return;
-    if (raw === "/clear") {
+    if ((!raw && attachments.length === 0) || thinking) return;
+
+    const matchCmd = SLASH_COMMANDS.find((c) => c.name === raw.toLowerCase());
+    if (matchCmd?.action === "clear") {
       setInput("");
       await api.clearLiveChat().catch(() => {});
       setChat([]);
       return;
     }
-    const prompt = SLASH_PRESETS[raw.toLowerCase()] ?? raw;
+
+    let prompt = matchCmd?.prompt ?? raw;
+    if (attachments.length > 0) {
+      const attBlock = attachments
+        .map((p) => `[Приложенный файл: ${p}]`)
+        .join("\n");
+      prompt = prompt ? `${prompt}\n\n${attBlock}` : attBlock;
+    }
+
     setInput("");
+    setAttachments([]);
     setErr(null);
     setThinking(true);
     try {
@@ -145,338 +270,476 @@ export function LiveHud() {
 
   const isRecording = Boolean(rec?.active);
   const lastSeg = segments[segments.length - 1];
+  const lastAssistantMsg = useMemo(() => {
+    for (let i = chat.length - 1; i >= 0; i--) {
+      if (chat[i].kind !== "user" && chat[i].text?.trim()) {
+        return chat[i];
+      }
+    }
+    return null;
+  }, [chat]);
 
-  // Компактный режим пилюли (1 строка поверх звонка)
+  // Компактный режим пилюли (чистая капсула без внешнего квадрата)
   if (mode === "pill") {
     return (
-      <div
-        data-tauri-drag-region
-        className="flex h-full w-full items-center justify-between gap-2 rounded-2xl border border-border/80 bg-surface/95 px-3 select-none"
-      >
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <span
-            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              isRecording ? "animate-pulse bg-rose-500" : "bg-muted/40"
-            }`}
-          />
-          <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">
-            {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Meet HUD"}
-          </span>
-          <span className="truncate text-xs text-muted">
-            {thinking
-              ? "Думает…"
-              : lastSeg
-                ? lastSeg.text
-                : isRecording
-                  ? "Слушает звонок…"
-                  : "Готов к встрече"}
-          </span>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Развернуть ассистента"
-            onClick={() => switchMode("chat")}
-          >
-            <Maximize2 className="h-3.5 w-3.5" />
-          </Button>
-          {isRecording && (
+      <div className="h-full w-full p-1 select-none">
+        <div
+          data-tauri-drag-region
+          className="flex h-full w-full items-center justify-between gap-2 rounded-full border border-border/80 bg-surface/96 px-3.5 shadow-lg backdrop-blur-md"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isRecording
+                  ? dnd
+                    ? "bg-rose-500"
+                    : "animate-pulse bg-rose-500"
+                  : "bg-emerald-500"
+              }`}
+            />
+            <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">
+              {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Meet HUD"}
+            </span>
+            <button
+              type="button"
+              onClick={() => switchMode("chat")}
+              className="min-w-0 truncate text-left text-xs text-muted hover:text-foreground"
+            >
+              {thinking
+                ? "Ассистент думает…"
+                : !dnd && lastAssistantMsg?.text
+                  ? lastAssistantMsg.text.split("\n")[0]
+                  : lastSeg
+                    ? lastSeg.text
+                    : isRecording
+                      ? "Слушает звонок…"
+                      : "Готов к встрече"}
+            </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-1">
             <Button
               size="icon-sm"
-              variant="destructive"
-              aria-label="Остановить запись"
-              onClick={() => api.stopRecording(false).catch(() => {})}
+              variant="ghost"
+              aria-label="Развернуть ассистента"
+              className="h-7 w-7 rounded-full"
+              onClick={() => switchMode("chat")}
             >
-              <Square className="h-3 w-3 fill-current" />
+              <Maximize2 className="h-3.5 w-3.5" />
             </Button>
-          )}
+            {isRecording && (
+              <Button
+                size="icon-sm"
+                variant="destructive"
+                aria-label="Остановить запись"
+                className="h-7 w-7 rounded-full"
+                onClick={() => api.stopRecording(false).catch(() => {})}
+              >
+                <Square className="h-3 w-3 fill-current" />
+              </Button>
+            )}
+          </div>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/80 bg-background text-foreground">
-      {/* Шапка HUD */}
-      <header
-        data-tauri-drag-region
-        className="flex shrink-0 items-center justify-between gap-2 border-b border-separator/70 bg-surface-secondary/60 px-3.5 py-2.5 select-none"
-      >
-        <div className="flex min-w-0 items-center gap-2">
-          <span
-            className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-              isRecording ? "animate-pulse bg-rose-500" : "bg-emerald-500"
-            }`}
-          />
-          <span className="text-xs font-semibold">
-            {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Живой ассистент"}
-          </span>
-          <span className="rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted">
-            {thinking
-              ? "Думает…"
-              : isRecording
-                ? rec?.temporary
-                  ? "Без сохранения"
-                  : "Слушает"
-                : "Ожидание"}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-1">
-          {!isRecording ? (
-            <Button
-              size="sm"
-              variant="default"
-              className="h-7 px-2.5 text-[11px]"
-              onClick={() => api.startRecording(null, false).catch((e) => setErr(String(e)))}
-            >
-              <Mic className="h-3 w-3" />
-              Записать
-            </Button>
-          ) : (
-            <Button
-              size="sm"
-              variant="destructive"
-              className="h-7 px-2.5 text-[11px]"
-              onClick={() => api.stopRecording(false).catch((e) => setErr(String(e)))}
-            >
-              <Square className="h-2.5 w-2.5 fill-current" />
-              Стоп
-            </Button>
-          )}
-
-          <Button
-            size="icon-sm"
-            variant={mode === "wide" ? "secondary" : "ghost"}
-            aria-label="Показать или скрыть живую расшифровку"
-            title="Колонка живой расшифровки"
-            onClick={() => switchMode(mode === "wide" ? "chat" : "wide")}
-          >
-            <PanelRight className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant={prefsOpen ? "secondary" : "ghost"}
-            aria-label="Параметры сессии"
-            title="Профиль и автономия"
-            onClick={() => setPrefsOpen((v) => !v)}
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Свернуть в пилюлю"
-            title="Свернуть в пилюлю"
-            onClick={() => switchMode("pill")}
-          >
-            <Minimize2 className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Закрыть HUD"
-            onClick={() => api.closeLiveHud()}
-          >
-            <X className="h-3.5 w-3.5" />
-          </Button>
-        </div>
-      </header>
-
-      {/* Компактный поповер настроек сессии (вместо тяжёлого SessionBar) */}
-      {prefsOpen && settings && (
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator/70 bg-surface px-3.5 py-2 text-xs">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] text-muted">Профиль:</span>
-            {(
-              [
-                ["work", "Рабочая"],
-                ["personal", "Личная"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => patchSettings({ assist: { profile: id } })}
-                className={`rounded-md px-2 py-0.5 text-[11px] ${
-                  settings.assist.profile === id
-                    ? "bg-accent text-accent-foreground font-medium"
-                    : "bg-surface-secondary text-muted hover:text-foreground"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-          <div className="flex items-center gap-1.5">
-            <span className="text-[11px] text-muted">Права:</span>
-            {(
-              [
-                ["readonly", "Чтение"],
-                ["confirm", "Запрос"],
-                ["auto", "Авто"],
-              ] as const
-            ).map(([id, label]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => patchSettings({ assist: { autonomy: id } })}
-                className={`rounded-md px-2 py-0.5 text-[11px] ${
-                  settings.assist.autonomy === id
-                    ? "bg-accent text-accent-foreground font-medium"
-                    : "bg-surface-secondary text-muted hover:text-foreground"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* Основная область: чат + опциональная колонка живой расшифровки */}
-      <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Живой чат */}
-        <div className="flex min-w-0 flex-1 flex-col">
-          <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
-            {chat.length === 0 && !thinking && (
-              <div className="py-8 text-center">
-                <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                  <Sparkles className="h-4 w-4" />
-                </div>
-                <p className="text-xs font-medium">
-                  Спросите ассистента прямо по ходу звонка
-                </p>
-                <p className="mt-1 text-[11px] text-muted">
-                  Команды: /summary, /tasks, /decisions, /risks, /clear
-                </p>
-                <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                  {QUICK_CHIPS.map((c) => (
-                    <button
-                      key={c.label}
-                      type="button"
-                      onClick={() => send(c.prompt)}
-                      className="rounded-lg border border-border/70 bg-surface-secondary/60 px-2.5 py-1 text-[11px] text-foreground/90 hover:bg-surface-secondary"
-                    >
-                      {c.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {chat
-              .filter((m) => m.text && m.text.trim())
-              .map((m) => {
-                const isUser = m.kind === "user";
-                return (
-                  <div
-                    key={m.id}
-                    className={`flex gap-2 ${isUser ? "justify-end" : "justify-start"}`}
-                  >
-                    {!isUser && (
-                      <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
-                        <Bot className="h-3.5 w-3.5" />
-                      </div>
-                    )}
-                    <div
-                      className={`max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
-                        isUser
-                          ? "bg-accent text-accent-foreground"
-                          : "bg-surface-secondary text-foreground"
-                      }`}
-                    >
-                      {isUser ? (
-                        <p className="whitespace-pre-wrap">{m.text}</p>
-                      ) : (
-                        <MarkdownView content={m.text ?? ""} />
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
-
-            {thinking && (
-              <div className="flex items-center gap-2 text-xs text-muted">
-                <Spinner size="sm" />
-                Готовлю ответ по ходу встречи…
-              </div>
-            )}
-
-            {err && (
-              <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-                {err}
-              </div>
-            )}
-            <div ref={chatEndRef} />
-          </div>
-
-          <div className="flex items-end gap-1.5 border-t border-separator/70 bg-surface/60 px-3 py-2.5">
-            <textarea
-              rows={1}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.shiftKey) {
-                  e.preventDefault();
-                  send();
-                }
-              }}
-              placeholder="Спросить или /summary…"
-              className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl bg-surface-secondary px-3 py-2 text-xs outline-none ring-1 ring-border/50 placeholder:text-muted focus:ring-2 focus:ring-accent/60"
+    <div className="h-full w-full p-1.5">
+      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/80 bg-background/98 text-foreground shadow-[0_14px_38px_rgba(0,0,0,0.28)]">
+        {/* Шапка HUD (перетаскивание + двойной клик для разворота на весь экран) */}
+        <header
+          data-tauri-drag-region
+          onDoubleClick={() => api.toggleHudMaximize().catch(() => {})}
+          className="flex shrink-0 items-center justify-between gap-2 border-b border-separator/70 bg-surface-secondary/55 px-3.5 py-2.5 select-none"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                isRecording
+                  ? dnd
+                    ? "bg-rose-500"
+                    : "animate-pulse bg-rose-500"
+                  : "bg-emerald-500"
+              }`}
             />
-            {chat.length > 0 && (
-              <Button
-                size="icon"
-                variant="ghost"
-                aria-label="Очистить чат"
-                onClick={() => api.clearLiveChat().then(() => setChat([]))}
-                className="text-muted hover:text-danger"
+            <span className="font-mono text-xs font-semibold tabular-nums">
+              {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Ассистент"}
+            </span>
+
+            {isRecording && (
+              <div
+                className="flex items-center gap-1"
+                title="Уровни микрофона и собеседников"
               >
-                <Trash2 className="h-3.5 w-3.5" />
+                <div className="h-1.5 w-6 overflow-hidden rounded-full bg-surface-tertiary">
+                  <div
+                    className="h-full rounded-full bg-emerald-500 transition-[width] duration-75"
+                    style={{
+                      width: `${Math.min(100, Math.round((rec?.mic_level ?? 0) * 100))}%`,
+                    }}
+                  />
+                </div>
+                <div className="h-1.5 w-6 overflow-hidden rounded-full bg-surface-tertiary">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-75"
+                    style={{
+                      width: `${Math.min(100, Math.round((rec?.sys_level ?? 0) * 100))}%`,
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            <span className="truncate rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted">
+              {thinking
+                ? "Думает…"
+                : isRecording
+                  ? rec?.temporary
+                    ? "Временная"
+                    : "Слушает"
+                  : "Готов"}
+            </span>
+          </div>
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            {!isRecording ? (
+              <Button
+                size="sm"
+                variant="default"
+                className="mr-1 h-7 rounded-lg px-2.5 text-[11px]"
+                onClick={() =>
+                  api.startRecording(null, false).catch((e) => setErr(String(e)))
+                }
+              >
+                <Mic className="h-3 w-3" />
+                Записать
+              </Button>
+            ) : (
+              <Button
+                size="sm"
+                variant="destructive"
+                className="mr-1 h-7 rounded-lg px-2.5 text-[11px]"
+                onClick={() =>
+                  api.stopRecording(false).catch((e) => setErr(String(e)))
+                }
+              >
+                <Square className="h-2.5 w-2.5 fill-current" />
+                Стоп
               </Button>
             )}
+
             <Button
-              size="icon"
-              variant="default"
-              aria-label="Отправить"
-              disabled={!input.trim() || thinking}
-              onClick={() => send()}
+              size="icon-sm"
+              variant={pinned ? "secondary" : "ghost"}
+              aria-label={pinned ? "Открепить поверх окон" : "Закрепить поверх окон"}
+              title={pinned ? "Закреплено поверх всех окон" : "Закрепить поверх всех окон"}
+              onClick={togglePin}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
             >
-              <Send className="h-3.5 w-3.5" />
+              {pinned ? (
+                <Pin className="h-3.5 w-3.5 text-accent" />
+              ) : (
+                <PinOff className="h-3.5 w-3.5" />
+              )}
+            </Button>
+
+            <Button
+              size="icon-sm"
+              variant={dnd ? "secondary" : "ghost"}
+              aria-label={dnd ? "Выключить режим «Не отвлекать»" : "Не отвлекать"}
+              title={dnd ? "Режим «Не отвлекать» включён" : "Не отвлекать"}
+              onClick={() => setDnd((v) => !v)}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            >
+              {dnd ? (
+                <BellOff className="h-3.5 w-3.5 text-amber-500" />
+              ) : (
+                <Bell className="h-3.5 w-3.5" />
+              )}
+            </Button>
+
+            <Button
+              size="icon-sm"
+              variant={mode === "wide" ? "secondary" : "ghost"}
+              aria-label="Две колонки (чат + расшифровка)"
+              title="Две колонки (чат + расшифровка)"
+              onClick={() => switchMode(mode === "wide" ? "chat" : "wide")}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+            </Button>
+
+            <Button
+              size="icon-sm"
+              variant={prefsOpen ? "secondary" : "ghost"}
+              aria-label="Параметры сессии"
+              title="Профиль, права и частота"
+              onClick={() => setPrefsOpen((v) => !v)}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            >
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+            </Button>
+
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Ещё действия HUD"
+                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end" className="w-56">
+                {!isRecording && (
+                  <DropdownMenuItem
+                    onSelect={() =>
+                      api
+                        .startRecording("Временная встреча", true)
+                        .catch((e) => setErr(String(e)))
+                    }
+                  >
+                    <Clock className="h-3.5 w-3.5 text-muted" />
+                    Временная запись (без сохранения)
+                  </DropdownMenuItem>
+                )}
+                <DropdownMenuItem onSelect={() => switchMode("pill")}>
+                  <Minimize2 className="h-3.5 w-3.5 text-muted" />
+                  Свернуть в пилюлю
+                </DropdownMenuItem>
+                <DropdownMenuItem
+                  onSelect={() => api.toggleHudMaximize().catch(() => {})}
+                >
+                  <Maximize2 className="h-3.5 w-3.5 text-muted" />
+                  На весь экран / вернуть размер
+                </DropdownMenuItem>
+                <DropdownMenuItem onSelect={() => api.showMainWindow()}>
+                  <ExternalLink className="h-3.5 w-3.5 text-muted" />
+                  Открыть основное окно Meet
+                </DropdownMenuItem>
+                {isRecording && (
+                  <>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      destructive
+                      onSelect={() => setDiscardOpen(true)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Остановить без сохранения…
+                    </DropdownMenuItem>
+                  </>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Скрыть окно HUD"
+              title="Скрыть окно (запись продолжится)"
+              onClick={() => api.closeLiveHud()}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
             </Button>
           </div>
-        </div>
+        </header>
 
-        {/* Опциональная правая колонка живой расшифровки */}
-        {mode === "wide" && (
-          <aside className="flex w-80 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/35">
-            <div className="flex items-center justify-between border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
-              <span>Живая расшифровка</span>
-              <span>{segments.length}</span>
+        {/* Компактные вкладки (в одноколоночном режиме) */}
+        {mode !== "wide" && (
+          <div className="flex shrink-0 items-center justify-between border-b border-separator/60 bg-surface/50 px-3 py-1.5">
+            <div className="inline-flex items-center gap-0.5 rounded-lg bg-surface-secondary/70 p-0.5 text-[11px]">
+              {(
+                [
+                  ["chat", "Чат", chat.length],
+                  ["transcript", "Расшифровка", segments.length],
+                  ["summary", "Сводка", 0],
+                ] as const
+              ).map(([id, label, count]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  className={`flex items-center gap-1 rounded-md px-2.5 py-1 font-medium transition-colors ${
+                    tab === id
+                      ? "bg-surface text-foreground shadow-2xs"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                  {count > 0 && (
+                    <span className="text-[10px] tabular-nums text-muted">
+                      {count}
+                    </span>
+                  )}
+                </button>
+              ))}
             </div>
-            <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+            {tab === "summary" && (
+              <Button
+                size="sm"
+                variant="secondary"
+                disabled={summaryBusy}
+                onClick={refreshLiveSummary}
+                className="h-6 gap-1 rounded-md px-2 text-[11px]"
+              >
+                <Sparkles className="h-3 w-3 text-accent" />
+                {summaryBusy ? "Обновляю…" : "Обновить"}
+              </Button>
+            )}
+          </div>
+        )}
+
+        {/* Выдвижная панель параметров сессии */}
+        {prefsOpen && settings && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator/70 bg-surface px-3.5 py-2 text-xs">
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-muted">Профиль:</span>
+              {(
+                [
+                  ["work", "Рабочая"],
+                  ["personal", "Личная"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => patchSettings({ assist: { profile: id } })}
+                  className={`rounded-md px-2 py-0.5 text-[11px] ${
+                    settings.assist.profile === id
+                      ? "bg-accent font-medium text-accent-foreground"
+                      : "bg-surface-secondary text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-muted">Права:</span>
+              {(
+                [
+                  ["readonly", "Чтение"],
+                  ["confirm", "Запрос"],
+                  ["auto", "Авто"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => patchSettings({ assist: { autonomy: id } })}
+                  className={`rounded-md px-2 py-0.5 text-[11px] ${
+                    settings.assist.autonomy === id
+                      ? "bg-accent font-medium text-accent-foreground"
+                      : "bg-surface-secondary text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              <span className="text-[11px] text-muted">Частота:</span>
+              {(
+                [
+                  ["less", "Реже"],
+                  ["normal", "Обычно"],
+                  ["more", "Чаще"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => patchSettings({ assist: { frequency: id } })}
+                  className={`rounded-md px-2 py-0.5 text-[11px] ${
+                    settings.assist.frequency === id
+                      ? "bg-accent font-medium text-accent-foreground"
+                      : "bg-surface-secondary text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Основная область */}
+        <div className="flex min-h-0 flex-1 overflow-hidden">
+          {/* Вкладка «Сводка» (в одноколоночном режиме) */}
+          {mode !== "wide" && tab === "summary" && (
+            <div className="flex-1 overflow-y-auto px-4 py-4">
+              {summaryBusy && !liveSummary ? (
+                <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
+                  <Spinner size="sm" />
+                  Собираю промежуточную сводку…
+                </div>
+              ) : liveSummary ? (
+                <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+                  <MarkdownView content={liveSummary} />
+                </div>
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+                  <Sparkles className="h-6 w-6 text-accent/70" />
+                  <p className="text-xs font-medium">
+                    Промежуточная сводка по ходу встречи
+                  </p>
+                  <p className="max-w-xs text-[11px] text-muted">
+                    Нажмите «Обновить», чтобы получить суть обсуждения, принятые решения и открытые вопросы.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={summaryBusy}
+                    onClick={refreshLiveSummary}
+                    className="mt-2 h-7 rounded-lg px-3 text-xs"
+                  >
+                    Собрать сводку сейчас
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Вкладка «Расшифровка» (в одноколоночном режиме) */}
+          {mode !== "wide" && tab === "transcript" && (
+            <div className="flex-1 space-y-2 overflow-y-auto px-3.5 py-3">
               {segments.length === 0 ? (
-                <p className="py-10 text-center text-[11px] text-muted">
+                <p className="py-12 text-center text-xs text-muted">
                   {isRecording
                     ? "Реплики появятся через несколько секунд после начала речи…"
-                    : "Начните запись, чтобы видеть речь в реальном времени"}
+                    : "Начните запись, чтобы видеть живую расшифровку в реальном времени"}
                 </p>
               ) : (
                 segments.map((s) => (
-                  <div key={s.id} className="rounded-xl bg-surface px-2.5 py-2 text-xs">
-                    <div className="mb-0.5 flex items-center gap-1.5">
-                      <span
-                        className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
-                          s.speaker,
-                        )}`}
+                  <div
+                    key={s.id}
+                    className="group rounded-xl border border-border/50 bg-surface px-3 py-2 text-xs"
+                  >
+                    <div className="mb-1 flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                            s.speaker,
+                          )}`}
+                        >
+                          {s.speaker}
+                        </span>
+                        <span className="font-mono text-[10px] tabular-nums text-muted">
+                          {formatDuration(s.start)}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setInput(`По реплике «${s.text}»: `);
+                          setTab("chat");
+                        }}
+                        className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
                       >
-                        {s.speaker}
-                      </span>
-                      <span className="font-mono text-[10px] text-muted">
-                        {formatDuration(s.start)}
-                      </span>
+                        Спросить
+                      </button>
                     </div>
                     <p className="leading-relaxed text-foreground/95">{s.text}</p>
                   </div>
@@ -484,9 +747,315 @@ export function LiveHud() {
               )}
               <div ref={feedEndRef} />
             </div>
-          </aside>
-        )}
+          )}
+
+          {/* Живой чат (всегда в wide и на вкладке chat) */}
+          {(mode === "wide" || tab === "chat") && (
+            <div className="flex min-w-0 flex-1 flex-col">
+              <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
+                {chat.length === 0 && !thinking && (
+                  <div className="py-8 text-center">
+                    <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-accent/15 text-accent">
+                      <Sparkles className="h-4 w-4" />
+                    </div>
+                    <p className="text-xs font-medium">
+                      Спросите ассистента прямо по ходу звонка
+                    </p>
+                    <p className="mt-1 text-[11px] text-muted">
+                      Наберите «/» для быстрых команд или выберите подсказку
+                    </p>
+                    <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+                      {QUICK_CHIPS.map((c) => (
+                        <button
+                          key={c.label}
+                          type="button"
+                          onClick={() => send(c.prompt)}
+                          className="rounded-lg border border-border/70 bg-surface px-2.5 py-1 text-[11px] text-foreground/90 transition-colors hover:bg-surface-secondary"
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {chat
+                  .filter((m) => m.text && m.text.trim())
+                  .map((m) => {
+                    const isUser = m.kind === "user";
+                    return (
+                      <div
+                        key={m.id}
+                        className={`group flex gap-2 ${isUser ? "justify-end" : "justify-start"}`}
+                      >
+                        {!isUser && (
+                          <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
+                            <Bot className="h-3.5 w-3.5" />
+                          </div>
+                        )}
+                        <div
+                          className={`relative max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                            isUser
+                              ? "bg-accent text-accent-foreground"
+                              : "border border-border/50 bg-surface text-foreground shadow-2xs"
+                          }`}
+                        >
+                          {isUser ? (
+                            <p className="whitespace-pre-wrap">{m.text}</p>
+                          ) : (
+                            <>
+                              <MarkdownView content={m.text ?? ""} />
+                              <div className="mt-1.5 flex justify-end opacity-0 transition-opacity group-hover:opacity-100">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    navigator.clipboard
+                                      ?.writeText(m.text ?? "")
+                                      .catch(() => {});
+                                    setCopiedId(m.id);
+                                    setTimeout(
+                                      () =>
+                                        setCopiedId((cur) =>
+                                          cur === m.id ? null : cur,
+                                        ),
+                                      1200,
+                                    );
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
+                                >
+                                  {copiedId === m.id ? (
+                                    <>
+                                      <Check className="h-3 w-3 text-emerald-500" />
+                                      Скопировано
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      Копировать
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+
+                {thinking && (
+                  <div className="flex items-center gap-2 text-xs text-muted">
+                    <Spinner size="sm" />
+                    Готовлю ответ по ходу встречи…
+                  </div>
+                )}
+
+                {err && (
+                  <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+                    {err}
+                  </div>
+                )}
+                <div ref={chatEndRef} />
+              </div>
+
+              {/* Композер с вложениями и интерактивным слэш-меню */}
+              <div className="relative border-t border-separator/70 bg-surface/75 px-3 py-2.5">
+                {slashSuggestions.length > 0 && (
+                  <div className="meet-popover absolute bottom-full left-3 right-3 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 p-1 shadow-xl backdrop-blur-md">
+                    {slashSuggestions.map((cmd, i) => (
+                      <button
+                        key={cmd.name}
+                        type="button"
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          send(cmd.name);
+                        }}
+                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                          i === slashIdx
+                            ? "bg-surface-secondary text-foreground"
+                            : "text-foreground/85 hover:bg-surface-secondary/70"
+                        }`}
+                      >
+                        <span className="font-mono font-medium text-accent">
+                          {cmd.name}
+                        </span>
+                        <span className="truncate text-[11px] text-muted">
+                          {cmd.desc}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {attachments.length > 0 && (
+                  <div className="mb-2 flex flex-wrap gap-1">
+                    {attachments.map((p) => (
+                      <span
+                        key={p}
+                        className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-surface-secondary px-2 py-0.5 text-[11px]"
+                      >
+                        <FileText className="h-3 w-3 text-muted" />
+                        <span className="max-w-[160px] truncate">
+                          {fileBasename(p)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAttachments((prev) => prev.filter((x) => x !== p))
+                          }
+                          className="text-muted hover:text-danger"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                )}
+
+                <div className="flex items-end gap-1.5">
+                  <Button
+                    size="icon"
+                    variant="ghost"
+                    aria-label="Приложить файл"
+                    title="Приложить файл к вопросу"
+                    onClick={attachFile}
+                    className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-foreground"
+                  >
+                    <Paperclip className="h-3.5 w-3.5" />
+                  </Button>
+                  <textarea
+                    rows={1}
+                    value={input}
+                    onChange={(e) => setInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (slashSuggestions.length > 0) {
+                        if (e.key === "ArrowDown") {
+                          e.preventDefault();
+                          setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+                          return;
+                        }
+                        if (e.key === "ArrowUp") {
+                          e.preventDefault();
+                          setSlashIdx(
+                            (i) =>
+                              (i - 1 + slashSuggestions.length) %
+                              slashSuggestions.length,
+                          );
+                          return;
+                        }
+                        if (e.key === "Tab") {
+                          e.preventDefault();
+                          setInput(slashSuggestions[slashIdx].name);
+                          return;
+                        }
+                        if (e.key === "Escape") {
+                          e.preventDefault();
+                          setInput("");
+                          return;
+                        }
+                        if (e.key === "Enter" && !e.shiftKey) {
+                          e.preventDefault();
+                          send(slashSuggestions[slashIdx].name);
+                          return;
+                        }
+                      }
+                      if (e.key === "Enter" && !e.shiftKey) {
+                        e.preventDefault();
+                        send();
+                      }
+                    }}
+                    placeholder="Спросить или / для команд…"
+                    className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs outline-none placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
+                  />
+                  {chat.length > 0 && (
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      aria-label="Очистить чат"
+                      onClick={() => api.clearLiveChat().then(() => setChat([]))}
+                      className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-danger"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                  <Button
+                    size="icon"
+                    variant="default"
+                    aria-label="Отправить"
+                    disabled={(!input.trim() && attachments.length === 0) || thinking}
+                    onClick={() => send()}
+                    className="h-8 w-8 shrink-0 rounded-xl"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* Правая колонка живой расшифровки в широком режиме */}
+          {mode === "wide" && (
+            <aside className="flex w-80 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/30">
+              <div className="flex items-center justify-between border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
+                <span>Живая расшифровка</span>
+                <span className="tabular-nums">{segments.length}</span>
+              </div>
+              <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+                {segments.length === 0 ? (
+                  <p className="py-10 text-center text-[11px] text-muted">
+                    {isRecording
+                      ? "Реплики появятся через несколько секунд после начала речи…"
+                      : "Начните запись, чтобы видеть речь в реальном времени"}
+                  </p>
+                ) : (
+                  segments.map((s) => (
+                    <div
+                      key={s.id}
+                      className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
+                    >
+                      <div className="mb-0.5 flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                              s.speaker,
+                            )}`}
+                          >
+                            {s.speaker}
+                          </span>
+                          <span className="font-mono text-[10px] tabular-nums text-muted">
+                            {formatDuration(s.start)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInput(`По реплике «${s.text}»: `)}
+                          className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                        >
+                          Спросить
+                        </button>
+                      </div>
+                      <p className="leading-relaxed text-foreground/95">{s.text}</p>
+                    </div>
+                  ))
+                )}
+                <div ref={feedEndRef} />
+              </div>
+            </aside>
+          )}
+        </div>
       </div>
+
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title="Остановить запись без сохранения?"
+        description="Аудиодорожки и живой чат этой встречи будут удалены без сохранения на диск."
+        confirmLabel="Удалить запись"
+        destructive
+        onConfirm={() => {
+          api.stopRecording(true).catch((e) => setErr(String(e)));
+        }}
+      />
     </div>
   );
 }

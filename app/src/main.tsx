@@ -16,6 +16,8 @@ const queryClient = new QueryClient({
 });
 
 const windowKind = new URLSearchParams(window.location.search).get("window");
+document.documentElement.dataset.window =
+  windowKind === "hud" || windowKind === "tray" ? windowKind : "main";
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

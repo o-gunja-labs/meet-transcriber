@@ -1,13 +1,63 @@
 //! Управление окнами приложения Meet 1.0:
 //! - `main` — основное окно библиотеки и карточки встречи;
-//! - `live-hud` — плавающее always-on-top окно живого ассистента (пилюля / чат / широкий режим);
-//! - `tray-panel` — компактная всплывающая панель у иконки трея / Menu Bar.
+//! - `live-hud` — плавающее прозрачное окно живого ассистента (пилюля / чат / широкий режим),
+//!   без внешнего квадрата системной тени, с запоминанием позиции и закреплением поверх окон;
+//! - `tray-panel` — компактная прозрачная всплывающая панель у иконки трея / Menu Bar.
 
-use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use meet_core::paths::write_atomic;
+use meet_core::AppPaths;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+use tauri::{
+    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
+    WebviewWindowBuilder, WindowEvent,
+};
 
 pub const MAIN_LABEL: &str = "main";
 pub const HUD_LABEL: &str = "live-hud";
 pub const TRAY_LABEL: &str = "tray-panel";
+
+const LIVE_STATE_FILE: &str = "live_window.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct LiveWindowState {
+    x: Option<i32>,
+    y: Option<i32>,
+    width: f64,
+    height: f64,
+    pinned: bool,
+}
+
+impl Default for LiveWindowState {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: 440.0,
+            height: 560.0,
+            pinned: true,
+        }
+    }
+}
+
+fn live_state_path() -> PathBuf {
+    AppPaths::discover().data_dir.join(LIVE_STATE_FILE)
+}
+
+fn load_live_state() -> LiveWindowState {
+    fs::read_to_string(live_state_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<LiveWindowState>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_live_state(st: &LiveWindowState) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(st) {
+        let _ = write_atomic(&live_state_path(), &bytes);
+    }
+}
 
 pub fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window(MAIN_LABEL) {
@@ -26,18 +76,26 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
         return Ok(());
     }
 
+    let saved = load_live_state();
+    let w_init = saved.width.clamp(320.0, 1200.0);
+    let h_init = saved.height.clamp(56.0, 960.0);
+
     let mut builder = WebviewWindowBuilder::new(
         app,
         HUD_LABEL,
         WebviewUrl::App("index.html?window=hud".into()),
     )
     .title("Meet — Живой ассистент")
-    .inner_size(440.0, 560.0)
-    .min_inner_size(300.0, 48.0)
-    .always_on_top(true)
+    .inner_size(w_init, h_init)
+    .min_inner_size(300.0, 52.0)
+    .always_on_top(saved.pinned)
     .decorations(false)
+    .transparent(true)
     .resizable(true)
-    .shadow(true);
+    .maximizable(true)
+    // Выключаем системную тень окна: у frameless transparent-окна она рисует
+    // полупрозрачный прямоугольный квадрат вокруг скруглённой карточки.
+    .shadow(false);
 
     #[cfg(target_os = "macos")]
     {
@@ -45,31 +103,90 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     }
 
     let win = builder.build().map_err(|e| e.to_string())?;
-    // Размещаем справа внизу/по центру, чтобы не перекрывать центр созвона
-    if let Ok(Some(mon)) = win.current_monitor() {
+
+    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+        let _ = win.set_position(PhysicalPosition::new(x, y));
+    } else if let Ok(Some(mon)) = win.current_monitor() {
         let scale = mon.scale_factor();
         let sw = mon.size().width as f64 / scale;
         let sh = mon.size().height as f64 / scale;
-        let x = (sw - 464.0).max(24.0);
-        let y = (sh - 600.0).max(48.0);
+        let x = (sw - w_init - 20.0).max(20.0);
+        let y = (sh - h_init - 36.0).max(40.0);
         let _ = win.set_position(LogicalPosition::new(x, y));
     }
+
+    // Запоминаем перемещение и размер окна HUD
+    let win_track = win.clone();
+    win.on_window_event(move |ev| match ev {
+        WindowEvent::Moved(pos) => {
+            let mut st = load_live_state();
+            st.x = Some(pos.x);
+            st.y = Some(pos.y);
+            save_live_state(&st);
+        }
+        WindowEvent::Resized(size) => {
+            if let Ok(scale) = win_track.scale_factor() {
+                let lw = size.width as f64 / scale;
+                let lh = size.height as f64 / scale;
+                // Не перезаписываем развёрнутую высоту мини-пилюлей
+                if lh >= 240.0 {
+                    let mut st = load_live_state();
+                    st.width = lw;
+                    st.height = lh;
+                    save_live_state(&st);
+                }
+            }
+        }
+        _ => {}
+    });
+
     Ok(())
 }
 
-/// Переключить геометрию HUD: "pill" (1 строка), "chat" (440×560), "wide" (780×560 с живой расшифровкой).
+/// Переключить геометрию HUD: "pill" (1 строка), "chat" (440×560), "wide" (800×560 с живой расшифровкой).
 pub fn set_hud_mode(app: &AppHandle, mode: &str) -> Result<(), String> {
     let Some(w) = app.get_webview_window(HUD_LABEL) else {
         return Ok(());
     };
+    if w.is_maximized().unwrap_or(false) {
+        let _ = w.unmaximize();
+    }
     let (width, height) = match mode {
-        "pill" => (340.0, 52.0),
-        "wide" => (780.0, 560.0),
+        "pill" => (360.0, 56.0),
+        "wide" => (800.0, 560.0),
         _ => (440.0, 560.0),
     };
     w.set_size(LogicalSize::new(width, height))
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn set_hud_pinned(app: &AppHandle, pinned: bool) -> Result<bool, String> {
+    if let Some(w) = app.get_webview_window(HUD_LABEL) {
+        w.set_always_on_top(pinned).map_err(|e| e.to_string())?;
+    }
+    let mut st = load_live_state();
+    st.pinned = pinned;
+    save_live_state(&st);
+    Ok(pinned)
+}
+
+pub fn is_hud_pinned() -> bool {
+    load_live_state().pinned
+}
+
+pub fn toggle_hud_maximize(app: &AppHandle) -> Result<bool, String> {
+    let Some(w) = app.get_webview_window(HUD_LABEL) else {
+        return Ok(false);
+    };
+    let is_max = w.is_maximized().unwrap_or(false);
+    if is_max {
+        w.unmaximize().map_err(|e| e.to_string())?;
+        Ok(false)
+    } else {
+        w.maximize().map_err(|e| e.to_string())?;
+        Ok(true)
+    }
 }
 
 pub fn close_live_hud(app: &AppHandle) {
@@ -97,12 +214,13 @@ pub fn toggle_tray_panel(app: &AppHandle, click_x: f64, click_y: f64) {
         WebviewUrl::App("index.html?window=tray".into()),
     )
     .title("Meet")
-    .inner_size(308.0, 336.0)
+    .inner_size(316.0, 344.0)
     .resizable(false)
     .decorations(false)
+    .transparent(true)
     .always_on_top(true)
     .skip_taskbar(true)
-    .shadow(true)
+    .shadow(false)
     .build()
     else {
         show_main_window(app);
@@ -130,8 +248,8 @@ fn position_tray_panel(w: &tauri::WebviewWindow, click_x: f64, click_y: f64) {
     let scale = w.scale_factor().unwrap_or(1.0);
     let lx = click_x / scale;
     let ly = click_y / scale;
-    let panel_w = 308.0;
-    let panel_h = 336.0;
+    let panel_w = 316.0;
+    let panel_h = 344.0;
 
     let (x, y) = if cfg!(target_os = "macos") {
         // На macOS Menu Bar сверху — открываем панель чуть ниже иконки

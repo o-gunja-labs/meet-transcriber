@@ -80,7 +80,11 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .plugin(tauri_plugin_window_state::Builder::new().build())
+        .plugin(
+            tauri_plugin_window_state::Builder::new()
+                .with_denylist(&[windows::HUD_LABEL, windows::TRAY_LABEL])
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .manage(app_state)
@@ -131,6 +135,10 @@ fn main() {
             commands::open_live_hud,
             commands::close_live_hud,
             commands::set_hud_mode,
+            commands::set_hud_pinned,
+            commands::get_hud_pinned,
+            commands::toggle_hud_maximize,
+            commands::pick_chat_attachment,
             commands::show_main_window,
             commands::hide_tray_panel,
             commands::get_live_segments,

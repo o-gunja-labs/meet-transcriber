@@ -3,18 +3,18 @@
 @custom-variant dark (&:where(.dark, .dark *));
 
 :root {
-  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "SF Pro Display", "Segoe UI Variable", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "SF Mono", ui-monospace, Menlo, Consolas, monospace;
 
-  /* Светлая тема shadcn/ui (New York / Zinc) */
+  /* Светлая тема shadcn/ui (New York / Zinc с чистой слоёной иерархией) */
   --background: oklch(0.992 0.002 260);
-  --foreground: oklch(0.16 0.006 260);
+  --foreground: oklch(0.155 0.007 260);
   --surface: oklch(1 0 0);
-  --surface-secondary: oklch(0.962 0.003 260);
-  --surface-tertiary: oklch(0.922 0.005 260);
-  --muted: oklch(0.50 0.01 260);
-  --border: oklch(0.895 0.006 260);
-  --separator: oklch(0.91 0.005 260);
+  --surface-secondary: oklch(0.962 0.004 260);
+  --surface-tertiary: oklch(0.922 0.006 260);
+  --muted: oklch(0.49 0.011 260);
+  --border: oklch(0.89 0.007 260);
+  --separator: oklch(0.912 0.005 260);
   --danger: oklch(0.577 0.215 27);
   --danger-foreground: oklch(0.99 0 0);
 
@@ -25,14 +25,14 @@
 
 .dark {
   /* Тёмная тема shadcn/ui (глубокий графит уровня Linear/Raycast) */
-  --background: oklch(0.145 0.006 260);
+  --background: oklch(0.138 0.006 260);
   --foreground: oklch(0.955 0.004 260);
-  --surface: oklch(0.185 0.007 260);
-  --surface-secondary: oklch(0.225 0.008 260);
-  --surface-tertiary: oklch(0.28 0.009 260);
-  --muted: oklch(0.67 0.01 260);
-  --border: oklch(0.285 0.009 260);
-  --separator: oklch(0.255 0.008 260);
+  --surface: oklch(0.178 0.007 260);
+  --surface-secondary: oklch(0.218 0.008 260);
+  --surface-tertiary: oklch(0.275 0.009 260);
+  --muted: oklch(0.665 0.01 260);
+  --border: oklch(0.28 0.009 260);
+  --separator: oklch(0.248 0.008 260);
   --danger: oklch(0.64 0.21 25);
   --danger-foreground: oklch(0.99 0 0);
 
@@ -108,7 +108,25 @@
   * {
     border-color: var(--border);
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in oklab, var(--muted) 30%, transparent) transparent;
+    scrollbar-color: color-mix(in oklab, var(--muted) 28%, transparent) transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: color-mix(in oklab, var(--muted) 26%, transparent);
+    border-radius: 9999px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--muted) 48%, transparent);
   }
 
   html,
@@ -121,11 +139,33 @@
     color: var(--foreground);
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  }
+
+  /* Прозрачная подложка для плавающего HUD и панели трея — убирает внешний прямоугольник */
+  html[data-window="hud"],
+  html[data-window="hud"] body,
+  html[data-window="hud"] #root,
+  html[data-window="tray"],
+  html[data-window="tray"] body,
+  html[data-window="tray"] #root {
+    background: transparent !important;
   }
 
   button:not(:disabled),
   [role="button"]:not([aria-disabled="true"]) {
     cursor: pointer;
+  }
+
+  /* Убираем уродливые системные стрелки у number inputs */
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
   }
 
   mark {
@@ -134,6 +174,34 @@
     border-radius: 4px;
     padding: 0 2px;
   }
+}
+
+@keyframes meet-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes meet-fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.meet-popover {
+  animation: meet-popover-in 120ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.meet-fade-in {
+  animation: meet-fade-in 140ms ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {

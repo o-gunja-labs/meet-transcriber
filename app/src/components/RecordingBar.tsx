@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
+import { ConfirmDialog } from "./ui/confirm-dialog";
 import { AlertTriangle, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
@@ -13,6 +14,7 @@ export function RecordingBar({ onStopped }: Props) {
   const rec = useRecordingStore((s) => s.recording);
   const [title, setTitle] = useState(rec.title ?? "");
   const [busy, setBusy] = useState(false);
+  const [discardOpen, setDiscardOpen] = useState(false);
 
   useEffect(() => {
     setTitle(rec.title ?? "");
@@ -115,13 +117,25 @@ export function RecordingBar({ onStopped }: Props) {
             variant="ghost"
             disabled={busy}
             aria-label="Удалить без сохранения"
-            onClick={() => handleStop(true)}
+            title="Остановить и удалить запись без сохранения"
+            onClick={() => setDiscardOpen(true)}
             className="h-7 w-7 rounded-lg text-muted hover:text-rose-500"
           >
             <Trash2 className="h-3.5 w-3.5" />
           </Button>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={discardOpen}
+        onOpenChange={setDiscardOpen}
+        title="Остановить запись без сохранения?"
+        description="Текущая запись будет остановлена и удалена с диска без возможности восстановления."
+        confirmLabel="Удалить запись"
+        destructive
+        pending={busy}
+        onConfirm={() => handleStop(true)}
+      />
     </div>
   );
 }

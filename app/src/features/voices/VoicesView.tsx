@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Mic, Pencil, Search, Trash2, Users } from "lucide-react";
@@ -43,6 +44,7 @@ export function VoicesView({ isMac }: Props) {
   const [editingName, setEditingName] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
   const [filter, setFilter] = useState("");
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
 
   const visibleVoices = useMemo(() => {
     const q = filter.trim().toLowerCase();
@@ -175,7 +177,7 @@ export function VoicesView({ isMac }: Props) {
             {visibleVoices.map((v) => (
               <div
                 key={v.name}
-                className="flex flex-col gap-2.5 rounded-2xl bg-surface-secondary/60 p-4"
+                className="flex flex-col gap-2.5 rounded-2xl border border-border/60 bg-surface-secondary/45 p-4 shadow-2xs"
               >
                 <div className="flex items-center justify-between gap-2">
                   {editingName === v.name ? (
@@ -232,11 +234,7 @@ export function VoicesView({ isMac }: Props) {
                       variant="ghost"
                       aria-label="Удалить голос"
                       className="h-7 w-7 rounded-lg text-muted hover:text-danger"
-                      onClick={() => {
-                        if (window.confirm(`Удалить голос «${v.name}»?`)) {
-                          deleteMut.mutate(v.name);
-                        }
-                      }}
+                      onClick={() => setDeleteTarget(v.name)}
                     >
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
@@ -265,6 +263,21 @@ export function VoicesView({ isMac }: Props) {
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Удалить голосовой профиль?"
+        description={`Профиль «${deleteTarget ?? ""}» и его образцы будут удалены из базы голосов.`}
+        confirmLabel="Удалить голос"
+        destructive
+        pending={deleteMut.isPending}
+        onConfirm={() => {
+          if (deleteTarget) deleteMut.mutate(deleteTarget);
+        }}
+      />
     </main>
   );
 }

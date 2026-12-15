@@ -8,6 +8,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { SelectField } from "../../components/ui/select";
+import { Slider } from "../../components/ui/slider";
 import { Switch } from "../../components/ui/switch";
 import { api } from "../../lib/ipc";
 import type { ReplacementRule, Settings } from "../../lib/types";
@@ -109,14 +111,16 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
                 GigaAM-v4 оптимален для русского, Whisper — для мультиязычных встреч
               </div>
             </div>
-            <select
+            <SelectField
+              aria-label="Модель по умолчанию"
               value={settings.asr.preset}
-              onChange={(e) => onPatch({ asr: { preset: e.target.value } })}
-              className="rounded-xl bg-surface px-2.5 py-1.5 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
-            >
-              <option value="gigaam-v4">Русский (GigaAM-v4 ONNX)</option>
-              <option value="whisper-turbo">Мультиязычный (Whisper Turbo)</option>
-            </select>
+              onValueChange={(v) => onPatch({ asr: { preset: v } })}
+              options={[
+                { value: "gigaam-v4", label: "Русский (GigaAM-v4 ONNX)" },
+                { value: "whisper-turbo", label: "Мультиязычный (Whisper Turbo)" },
+              ]}
+              className="w-60"
+            />
           </div>
 
           <div className="flex items-center justify-between gap-4 py-3">
@@ -157,17 +161,20 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
                 Выше — строже (меньше ложных совпадений), ниже — смелее узнаёт голоса
               </div>
             </div>
-            <input
-              type="range"
-              min={0.55}
-              max={0.88}
-              step={0.01}
-              value={settings.asr.voice_threshold}
-              onChange={(e) =>
-                onPatch({ asr: { voice_threshold: Number(e.target.value) } })
-              }
-              className="w-36 accent-[var(--accent)]"
-            />
+            <div className="w-40">
+              <Slider
+                aria-label="Порог узнавания голосов"
+                min={0.55}
+                max={0.88}
+                step={0.01}
+                value={[settings.asr.voice_threshold]}
+                onValueChange={([val]) => {
+                  if (typeof val === "number") {
+                    onPatch({ asr: { voice_threshold: val } });
+                  }
+                }}
+              />
+            </div>
           </div>
         </div>
       </section>

@@ -119,6 +119,11 @@ export const api = {
   closeLiveHud: () => invoke<void>("close_live_hud"),
   setHudMode: (mode: "pill" | "chat" | "wide") =>
     invoke<void>("set_hud_mode", { mode }),
+  setHudPinned: (pinned: boolean) =>
+    invoke<boolean>("set_hud_pinned", { pinned }),
+  getHudPinned: () => invoke<boolean>("get_hud_pinned"),
+  toggleHudMaximize: () => invoke<boolean>("toggle_hud_maximize"),
+  pickChatAttachment: () => invoke<string | null>("pick_chat_attachment"),
   showMainWindow: () => invoke<void>("show_main_window"),
   hideTrayPanel: () => invoke<void>("hide_tray_panel"),
   getLiveSegments: () => invoke<LiveSegment[]>("get_live_segments"),

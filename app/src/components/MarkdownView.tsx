@@ -69,10 +69,10 @@ export function MarkdownView({ content, className = "", onSeekTimecode }: Props)
       const text = headingMatch[2].trim();
       const cls =
         level === 1
-          ? "mt-4 text-base font-semibold tracking-tight text-foreground first:mt-0"
+          ? "mt-6 border-b border-separator/60 pb-2 text-[17px] font-semibold tracking-tight text-foreground first:mt-0"
           : level === 2
-            ? "mt-4 text-[14.5px] font-semibold tracking-tight text-foreground first:mt-0"
-            : "mt-3 text-[13.5px] font-semibold text-foreground/95 first:mt-0";
+            ? "mt-5 text-[15px] font-semibold tracking-tight text-foreground first:mt-0"
+            : "mt-3.5 text-[13.5px] font-semibold text-foreground/95 first:mt-0";
       blocks.push(
         <div key={`h-${i}`} className={cls}>
           {renderInline(text, seek)}
@@ -160,20 +160,54 @@ export function MarkdownView({ content, className = "", onSeekTimecode }: Props)
       continue;
     }
 
-    // Маркированный список
+    // Маркированный список (включая чеклисты - [ ] / - [x])
     if (/^\s*[-*•]\s+/.test(line)) {
       const items: string[] = [];
       while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
         items.push(lines[i].replace(/^\s*[-*•]\s+/, ""));
         i++;
       }
+      const hasCheckboxes = items.some((it) => /^\[[ xX]\]\s+/.test(it));
       blocks.push(
-        <ul key={`ul-${i}`} className="list-disc space-y-1 pl-5 text-sm leading-relaxed">
-          {items.map((item, idx) => (
-            <li key={idx} className="text-foreground/95">
-              {renderInline(item, seek)}
-            </li>
-          ))}
+        <ul
+          key={`ul-${i}`}
+          className={
+            hasCheckboxes
+              ? "space-y-1.5 text-[13.5px] leading-relaxed"
+              : "list-disc space-y-1.5 pl-5 text-[13.5px] leading-relaxed marker:text-muted/70"
+          }
+        >
+          {items.map((item, idx) => {
+            const chk = item.match(/^\[([ xX])\]\s+(.+)$/);
+            if (chk) {
+              const done = chk[1].toLowerCase() === "x";
+              return (
+                <li
+                  key={idx}
+                  className="flex items-start gap-2 text-foreground/95"
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`mt-1 flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-[4px] border text-[10px] ${
+                      done
+                        ? "border-accent bg-accent text-accent-foreground"
+                        : "border-border bg-surface"
+                    }`}
+                  >
+                    {done ? "✓" : ""}
+                  </span>
+                  <span className={done ? "text-muted line-through" : ""}>
+                    {renderInline(chk[2], seek)}
+                  </span>
+                </li>
+              );
+            }
+            return (
+              <li key={idx} className="text-foreground/95">
+                {renderInline(item, seek)}
+              </li>
+            );
+          })}
         </ul>,
       );
       continue;

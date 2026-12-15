@@ -2,6 +2,7 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, CircleDashed, Plus, RefreshCw, X } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { SelectField } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
 import { api } from "../../lib/ipc";
 import type { Settings } from "../../lib/types";
@@ -104,17 +105,19 @@ export function AiSettings({ settings, onPatch }: Props) {
                 В режиме «Авто» выбирается первый доступный CLI или API
               </div>
             </div>
-            <select
+            <SelectField
+              aria-label="Провайдер ИИ"
               value={settings.llm.provider}
-              onChange={(e) => onPatch({ llm: { provider: e.target.value } })}
-              className="rounded-xl bg-surface px-2.5 py-1.5 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
-            >
-              <option value="auto">Автоматически</option>
-              <option value="agy">Antigravity CLI (agy)</option>
-              <option value="claude">Claude Code</option>
-              <option value="codex">OpenAI Codex</option>
-              <option value="openai">OpenAI-совместимый API / Ollama</option>
-            </select>
+              onValueChange={(v) => onPatch({ llm: { provider: v } })}
+              options={[
+                { value: "auto", label: "Автоматически" },
+                { value: "agy", label: "Antigravity CLI (agy)" },
+                { value: "claude", label: "Claude Code" },
+                { value: "codex", label: "OpenAI Codex" },
+                { value: "openai", label: "OpenAI-совместимый API / Ollama" },
+              ]}
+              className="w-60"
+            />
           </div>
 
           <div className="flex items-center justify-between gap-4 py-3">
@@ -127,20 +130,18 @@ export function AiSettings({ settings, onPatch }: Props) {
               </div>
             </div>
             {models.length > 0 ? (
-              <select
+              <SelectField
+                aria-label="Модель ИИ"
                 value={settings.llm.model ?? ""}
-                onChange={(e) =>
-                  onPatch({ llm: { model: e.target.value || null } })
+                onValueChange={(v) =>
+                  onPatch({ llm: { model: v || null } })
                 }
-                className="max-w-[240px] rounded-xl bg-surface px-2.5 py-1.5 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
-              >
-                <option value="">По умолчанию</option>
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>
-                    {m.label}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "", label: "По умолчанию" },
+                  ...models.map((m) => ({ value: m.id, label: m.label })),
+                ]}
+                className="w-60"
+              />
             ) : (
               <input
                 defaultValue={settings.llm.model ?? ""}

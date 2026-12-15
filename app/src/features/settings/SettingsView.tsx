@@ -793,7 +793,7 @@ function SettingCard({
   return (
     <section className="space-y-2">
       <h3 className="px-1 text-xs font-semibold text-muted">{title}</h3>
-      <div className="divide-y divide-separator/60 rounded-2xl bg-surface-secondary/55 px-4">
+      <div className="divide-y divide-separator/60 rounded-2xl border border-border/65 bg-surface-secondary/40 px-4 shadow-2xs">
         {children}
       </div>
     </section>

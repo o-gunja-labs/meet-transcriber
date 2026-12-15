@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { SelectField } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
 import { api } from "../../lib/ipc";
 import { useRecordingStore } from "../../lib/recordingStore";
@@ -219,24 +220,25 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                 По умолчанию выбирается системный микрофон
               </div>
             </div>
-            <select
+            <SelectField
+              aria-label="Микрофон"
               value={settings.recording.mic_device ?? ""}
-              onChange={(e) =>
+              onValueChange={(v) =>
                 onPatch({
-                  recording: { mic_device: e.target.value || null },
+                  recording: { mic_device: v || null },
                 })
               }
-              className="max-w-[240px] rounded-xl bg-surface px-2.5 py-1.5 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
-            >
-              <option value="">По умолчанию в системе</option>
-              {(devices?.inputs ?? []).map((d) => (
-                <option key={d.name} value={d.name}>
-                  {d.name}
-                  {d.is_bluetooth ? " (Bluetooth)" : ""}
-                  {d.is_default ? " — системный" : ""}
-                </option>
-              ))}
-            </select>
+              options={[
+                { value: "", label: "По умолчанию в системе" },
+                ...(devices?.inputs ?? []).map((d) => ({
+                  value: d.name,
+                  label: `${d.name}${d.is_bluetooth ? " (Bluetooth)" : ""}${
+                    d.is_default ? " — системный" : ""
+                  }`,
+                })),
+              ]}
+              className="w-60"
+            />
           </div>
 
           {isMac ? (
@@ -277,23 +279,23 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                   Устройство воспроизведения, с которого пишется дорожка собеседников
                 </div>
               </div>
-              <select
+              <SelectField
+                aria-label="Системный звук"
                 value={settings.recording.sys_device ?? ""}
-                onChange={(e) =>
+                onValueChange={(v) =>
                   onPatch({
-                    recording: { sys_device: e.target.value || null },
+                    recording: { sys_device: v || null },
                   })
                 }
-                className="max-w-[240px] rounded-xl bg-surface px-2.5 py-1.5 text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
-              >
-                <option value="">Выход по умолчанию</option>
-                {(devices?.outputs ?? []).map((d) => (
-                  <option key={d.name} value={d.name}>
-                    {d.name}
-                    {d.is_default ? " — системный" : ""}
-                  </option>
-                ))}
-              </select>
+                options={[
+                  { value: "", label: "Выход по умолчанию" },
+                  ...(devices?.outputs ?? []).map((d) => ({
+                    value: d.name,
+                    label: `${d.name}${d.is_default ? " — системный" : ""}`,
+                  })),
+                ]}
+                className="w-60"
+              />
             </div>
           )}
 
