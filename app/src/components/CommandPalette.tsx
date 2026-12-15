@@ -8,6 +8,7 @@ import {
   RefreshCw,
   Search,
   Settings as SettingsIcon,
+  Sparkles,
   Square,
   Sun,
   Users,
@@ -58,6 +59,14 @@ export function CommandPalette({
         label: isRecording ? "Остановить текущую запись" : "Начать новую запись",
         icon: isRecording ? Square : Mic,
         run: onToggleRecord,
+      },
+      {
+        id: "act-hud",
+        label: "Открыть плавающий ассистент (HUD)",
+        icon: Sparkles,
+        run: () => {
+          api.openLiveHud().catch(() => {});
+        },
       },
       {
         id: "act-voices",

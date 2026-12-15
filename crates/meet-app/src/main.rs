@@ -5,6 +5,7 @@ mod commands;
 mod jobs;
 mod media;
 mod recorder;
+mod windows;
 
 use commands::AppState;
 use jobs::JobManager;
@@ -126,6 +127,15 @@ fn main() {
             commands::edit_segment_text,
             commands::export_to_kb,
             commands::delete_recording,
+            commands::open_live_hud,
+            commands::close_live_hud,
+            commands::set_hud_mode,
+            commands::show_main_window,
+            commands::hide_tray_panel,
+            commands::get_live_segments,
+            commands::get_live_chat,
+            commands::clear_live_chat,
+            commands::ask_live_assistant,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();
@@ -160,10 +170,18 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Открыть Meet", true, None::<&str>)?;
+    let open_hud = MenuItem::with_id(app, "open_hud", "Живой ассистент (HUD)", true, None::<&str>)?;
     let toggle_rec = MenuItem::with_id(
         app,
         "toggle_record",
         "Начать / остановить запись",
+        true,
+        None::<&str>,
+    )?;
+    let temp_rec = MenuItem::with_id(
+        app,
+        "temp_record",
+        "Временная встреча (без сохранения)",
         true,
         None::<&str>,
     )?;
@@ -176,18 +194,19 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     )?;
     let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &toggle_rec, &toggle_auto, &sep, &quit])?;
+    let menu = Menu::with_items(
+        app,
+        &[&open, &open_hud, &toggle_rec, &temp_rec, &toggle_auto, &sep, &quit],
+    )?;
 
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
+        .show_menu_on_left_click(false)
         .tooltip("Meet")
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "open" => {
-                if let Some(w) = app.get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+            "open" => windows::show_main_window(app),
+            "open_hud" => {
+                let _ = windows::open_live_hud(app);
             }
             "toggle_record" => {
                 let st = app.state::<AppState>();
@@ -195,6 +214,13 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = st.recorder.stop_recording(false);
                 } else {
                     let _ = st.recorder.start_recording(None, false);
+                }
+            }
+            "temp_record" => {
+                let st = app.state::<AppState>();
+                if !st.recorder.is_recording() {
+                    let _ = st.recorder.start_recording(Some("Временная встреча".into()), true);
+                    let _ = windows::open_live_hud(app);
                 }
             }
             "toggle_auto_record" => {
@@ -221,14 +247,11 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
+                position,
                 ..
             } = event
             {
-                if let Some(w) = tray.app_handle().get_webview_window("main") {
-                    let _ = w.unminimize();
-                    let _ = w.show();
-                    let _ = w.set_focus();
-                }
+                windows::toggle_tray_panel(tray.app_handle(), position.x, position.y);
             }
         });
 

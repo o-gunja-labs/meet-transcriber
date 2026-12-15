@@ -1,7 +1,8 @@
 //! Типизированные команды Tauri IPC для фронтенда Meet 1.0.
 
 use crate::jobs::{JobInfo, JobManager};
-use crate::recorder::RecorderManager;
+use crate::recorder::{LiveSegment, RecorderManager};
+use crate::windows;
 use meet_audio::{
     check_permissions, list_devices, request_permission, AudioDevices, AudioPermissions,
     FinishedRecording, RecordingSnapshot, WatcherSnapshot,
@@ -546,6 +547,58 @@ pub fn delete_recording(
     state.store.delete_recording(&id).map_err(|e| e.to_string())?;
     let _ = app.emit("library:updated", "");
     Ok(())
+}
+
+#[tauri::command]
+pub fn open_live_hud(app: AppHandle) -> Result<(), String> {
+    windows::open_live_hud(&app)
+}
+
+#[tauri::command]
+pub fn close_live_hud(app: AppHandle) {
+    windows::close_live_hud(&app);
+}
+
+#[tauri::command]
+pub fn set_hud_mode(app: AppHandle, mode: String) -> Result<(), String> {
+    windows::set_hud_mode(&app, &mode)
+}
+
+#[tauri::command]
+pub fn show_main_window(app: AppHandle) {
+    windows::hide_tray_panel(&app);
+    windows::show_main_window(&app);
+}
+
+#[tauri::command]
+pub fn hide_tray_panel(app: AppHandle) {
+    windows::hide_tray_panel(&app);
+}
+
+#[tauri::command]
+pub fn get_live_segments(state: State<'_, AppState>) -> Vec<LiveSegment> {
+    state.recorder.live_segments()
+}
+
+#[tauri::command]
+pub fn get_live_chat(state: State<'_, AppState>) -> Vec<ChatEntry> {
+    state.recorder.live_chat()
+}
+
+#[tauri::command]
+pub fn clear_live_chat(state: State<'_, AppState>) -> Result<(), String> {
+    state.recorder.clear_live_chat()
+}
+
+#[tauri::command]
+pub async fn ask_live_assistant(
+    state: State<'_, AppState>,
+    message: String,
+) -> Result<ChatEntry, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]

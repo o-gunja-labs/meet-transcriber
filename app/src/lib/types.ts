@@ -331,3 +331,12 @@ export interface ExportResult {
   skipped_modified: string[];
   renamed_from: string | null;
 }
+
+export interface LiveSegment {
+  id: string;
+  start: number;
+  end: number;
+  speaker: string;
+  text: string;
+  track: string;
+}

@@ -233,6 +233,29 @@ impl AsrEngine {
         }
         out
     }
+
+    /// Быстрое распознавание короткого живого окна (3–6 с, 16 кГц моно) из кольцевого буфера записи.
+    pub fn transcribe_live_chunk(
+        &mut self,
+        pcm_16k: &[f32],
+        offset_s: f64,
+        track: &str,
+        hotwords: Option<&str>,
+    ) -> Vec<RawSegment> {
+        if pcm_16k.len() < 3200 {
+            return Vec::new();
+        }
+        let mut raw = self.transcribe_pcm(pcm_16k, track, hotwords, |_, _| {});
+        for seg in &mut raw {
+            seg.start += offset_s;
+            seg.end += offset_s;
+            for w in &mut seg.words {
+                w.start += offset_s;
+                w.end += offset_s;
+            }
+        }
+        raw
+    }
 }
 
 fn merge_vad_chunks(

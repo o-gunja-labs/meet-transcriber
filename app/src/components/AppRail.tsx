@@ -4,10 +4,12 @@ import {
   RefreshCw,
   Search,
   Settings as SettingsIcon,
+  Sparkles,
   Square,
   Users,
 } from "lucide-react";
 import { formatDuration } from "../lib/format";
+import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore, type AppSection } from "../lib/store";
 import { Button } from "./ui/button";
@@ -127,6 +129,21 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
       </div>
 
       <div className="flex flex-col items-center gap-1">
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Плавающий ассистент (HUD)"
+              className="h-9 w-9 rounded-xl text-muted hover:text-accent"
+              onClick={() => api.openLiveHud().catch(() => {})}
+            >
+              <Sparkles className="h-[17px] w-[17px]" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="right">Плавающий ассистент (HUD)</TooltipContent>
+        </Tooltip>
+
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

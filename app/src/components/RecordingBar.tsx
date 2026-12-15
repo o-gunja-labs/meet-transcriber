@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
-import { AlertTriangle, Mic, Square, Trash2, Volume2 } from "lucide-react";
+import { AlertTriangle, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
@@ -91,6 +91,15 @@ export function RecordingBar({ onStopped }: Props) {
         )}
 
         <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="secondary"
+            onClick={() => api.openLiveHud().catch(() => {})}
+            className="h-7 rounded-lg px-2.5 text-xs"
+          >
+            <Sparkles className="h-3 w-3 text-accent" />
+            HUD
+          </Button>
           <Button
             size="sm"
             variant="destructive"

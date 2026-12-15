@@ -176,6 +176,122 @@ pub fn ask_assistant(
     Ok((user_entry, assistant_entry))
 }
 
+/// Задать вопрос живому ассистенту прямо во время идущей записи (по живым репликам из памяти).
+/// Переписка сразу сохраняется в `assistant/chat.jsonl` папки записи (если запись не временная).
+#[allow(clippy::too_many_arguments)]
+pub fn ask_live_assistant(
+    folder: Option<&Path>,
+    live_transcript_lines: &[String],
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+) -> Result<(ChatEntry, ChatEntry), LlmError> {
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+
+    let history = folder.map(load_chat).unwrap_or_default();
+    let next_seq = history.iter().filter_map(|e| e.seq).max().unwrap_or(0) + 1;
+
+    let user_entry = ChatEntry {
+        id: Uuid::new_v4().to_string(),
+        kind: "user".into(),
+        text: Some(message.trim().to_string()),
+        at: Some(now_ts),
+        seq: Some(next_seq),
+        after_meeting: false,
+        extra: Default::default(),
+    };
+    if let Some(dir) = folder {
+        let _ = append_chat_entry(dir, &user_entry);
+    }
+
+    let gate = ConsentGate::new(AutonomyMode::parse(autonomy), kb_exclude.to_vec());
+    let mut history_block = String::new();
+    let recent_start = history.len().saturating_sub(CHAT_HISTORY_TURNS);
+    for h in &history[recent_start..] {
+        if let Some(ref txt) = h.text {
+            let role = if h.kind == "user" {
+                "Пользователь"
+            } else {
+                "Ассистент"
+            };
+            history_block.push_str(&format!("{role}: {txt}\n"));
+        }
+    }
+
+    let profile_hint = if profile == "personal" {
+        "Это личный созвон."
+    } else {
+        "Это рабочий созвон."
+    };
+    let mode_hint = match gate.mode {
+        AutonomyMode::Readonly => "Режим: только ответы и подсказки.",
+        AutonomyMode::Confirm => "Режим: с подтверждением действий.",
+        AutonomyMode::Auto => "Режим: автономный помощник.",
+    };
+
+    let system = format!(
+        "Ты — живой ассистент Meet прямо во время идущего звонка. {profile_hint} {mode_hint}\n\
+         Отвечай максимально кратко, чётко и по делу по-русски, чтобы человек успел прочитать за 3 секунды во время разговора. \
+         Не склеивай фрагменты через «·»."
+    );
+
+    let transcript_text = if live_transcript_lines.is_empty() {
+        "(Живых реплик пока не распознано)".to_string()
+    } else {
+        let tail_start = live_transcript_lines.len().saturating_sub(120);
+        live_transcript_lines[tail_start..].join("\n")
+    };
+
+    let mut prompt = String::new();
+    prompt.push_str("ЖИВАЯ РАСШИФРОВКА ТЕКУЩЕГО ЗВОНКА:\n");
+    prompt.push_str(&transcript_text);
+    prompt.push_str("\n\n");
+    if !history_block.is_empty() {
+        prompt.push_str("ПРЕДЫДУЩИЕ СООБЩЕНИЯ:\n");
+        prompt.push_str(&history_block);
+        prompt.push('\n');
+    }
+    prompt.push_str(&format!("ЗАПРОС:\n{}", message.trim()));
+
+    let resp = complete(
+        cfg,
+        &LlmRequest {
+            system,
+            prompt,
+            json_only: false,
+        },
+    )?;
+
+    let reply_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(now_ts);
+
+    let mut reply_extra = serde_json::Map::new();
+    reply_extra.insert("provider".into(), serde_json::json!(resp.provider));
+    reply_extra.insert("elapsed_ms".into(), serde_json::json!(resp.elapsed_ms));
+
+    let assistant_entry = ChatEntry {
+        id: Uuid::new_v4().to_string(),
+        kind: "assistant".into(),
+        text: Some(resp.text),
+        at: Some(reply_ts),
+        seq: Some(next_seq + 1),
+        after_meeting: false,
+        extra: reply_extra,
+    };
+    if let Some(dir) = folder {
+        let _ = append_chat_entry(dir, &assistant_entry);
+    }
+
+    Ok((user_entry, assistant_entry))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

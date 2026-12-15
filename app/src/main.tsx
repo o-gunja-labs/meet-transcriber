@@ -3,6 +3,8 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "./theme/index.css";
 import { App } from "./App";
+import { LiveHud } from "./live/LiveHud";
+import { TrayPanel } from "./tray/TrayPanel";
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -13,10 +15,18 @@ const queryClient = new QueryClient({
   },
 });
 
+const windowKind = new URLSearchParams(window.location.search).get("window");
+
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <QueryClientProvider client={queryClient}>
-      <App />
+      {windowKind === "hud" ? (
+        <LiveHud />
+      ) : windowKind === "tray" ? (
+        <TrayPanel />
+      ) : (
+        <App />
+      )}
     </QueryClientProvider>
   </StrictMode>,
 );

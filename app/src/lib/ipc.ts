@@ -10,6 +10,7 @@ import type {
   JobInfo,
   LibraryQuery,
   LibraryStats,
+  LiveSegment,
   ModelStatus,
   ProviderInfo,
   RecordingDetail,
@@ -105,6 +106,17 @@ export const api = {
   exportToKb: (id: string, force = false) =>
     invoke<ExportResult>("export_to_kb", { id, force }),
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
+  openLiveHud: () => invoke<void>("open_live_hud"),
+  closeLiveHud: () => invoke<void>("close_live_hud"),
+  setHudMode: (mode: "pill" | "chat" | "wide") =>
+    invoke<void>("set_hud_mode", { mode }),
+  showMainWindow: () => invoke<void>("show_main_window"),
+  hideTrayPanel: () => invoke<void>("hide_tray_panel"),
+  getLiveSegments: () => invoke<LiveSegment[]>("get_live_segments"),
+  getLiveChat: () => invoke<ChatEntry[]>("get_live_chat"),
+  clearLiveChat: () => invoke<void>("clear_live_chat"),
+  askLiveAssistant: (message: string) =>
+    invoke<ChatEntry>("ask_live_assistant", { message }),
 };
 
 export function audioUrl(

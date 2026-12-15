@@ -4,12 +4,16 @@
   "description": "Права окон приложения: главного (main) и плавающей панели ассистента (live) — одинаковые, панели нужен тот же доступ к резиденту (команда endpoint) и событиям. Команды приложения (endpoint, live_set_expanded и др.) ACL не требуют, пока в build.rs нет манифеста команд; права ниже — системные и плагинов. В Tauri 2 системные команды закрыты по умолчанию: без этого файла окно не может ни сфокусироваться, ни закрыться, ни показать уведомление — вызов отвергается с указанием недостающего права.",
   "windows": [
     "main",
-    "live"
+    "live",
+    "live-hud",
+    "tray-panel"
   ],
   "permissions": [
     "core:default",
     "core:window:allow-set-focus",
     "core:window:allow-close",
+    "core:window:allow-start-dragging",
+    "core:window:allow-hide",
     "core:event:default",
     "notification:default",
     "dialog:default"
