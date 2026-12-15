@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../components/ui/button";
 import { Kbd } from "../../components/ui/kbd";
 import { Spinner } from "../../components/ui/spinner";
@@ -6,10 +7,13 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckCircle2,
+  CheckSquare,
+  Combine,
   Filter,
   Plus,
   Search,
   Sparkles,
+  Trash2,
   Upload,
   X,
 } from "lucide-react";
@@ -19,7 +23,7 @@ import {
   formatDateTime,
   formatShortDuration,
 } from "../../lib/format";
-import { useUiStore } from "../../lib/store";
+import { useUiStore, type PeriodFilter } from "../../lib/store";
 import type { LibraryStats, RecordingSummary } from "../../lib/types";
 
 interface Props {
@@ -29,19 +33,108 @@ interface Props {
   isMac: boolean;
 }
 
+const SIDEBAR_WIDTH_KEY = "meet.sidebar.width";
+
+function loadInitialWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(SIDEBAR_WIDTH_KEY));
+    if (Number.isFinite(v) && v >= 240 && v <= 460) return v;
+  } catch {
+    // ignore
+  }
+  return 320;
+}
+
+const PERIOD_OPTIONS: { id: PeriodFilter; label: string }[] = [
+  { id: "all", label: "Все" },
+  { id: "today", label: "Сегодня" },
+  { id: "7d", label: "7 дней" },
+  { id: "30d", label: "30 дней" },
+];
+
 export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) {
+  const qc = useQueryClient();
   const selectedId = useUiStore((s) => s.selectedId);
   const selectRecording = useUiStore((s) => s.selectRecording);
   const searchQuery = useUiStore((s) => s.searchQuery);
   const setSearchQuery = useUiStore((s) => s.setSearchQuery);
   const categoryFilter = useUiStore((s) => s.categoryFilter);
   const setCategoryFilter = useUiStore((s) => s.setCategoryFilter);
+  const groupFilter = useUiStore((s) => s.groupFilter);
+  const setGroupFilter = useUiStore((s) => s.setGroupFilter);
+  const periodFilter = useUiStore((s) => s.periodFilter);
+  const setPeriodFilter = useUiStore((s) => s.setPeriodFilter);
   const speakerFilter = useUiStore((s) => s.speakerFilter);
   const setSpeakerFilter = useUiStore((s) => s.setSpeakerFilter);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(loadInitialWidth);
+  const [resizing, setResizing] = useState(false);
+  const [selectMode, setSelectMode] = useState(false);
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const listRef = useRef<HTMLDivElement>(null);
+
+  const { data: groups = [] } = useQuery({
+    queryKey: ["groups"],
+    queryFn: api.listGroups,
+    staleTime: 60_000,
+  });
+
+  const { data: categories = [] } = useQuery({
+    queryKey: ["categories"],
+    queryFn: api.listCategories,
+    staleTime: 60_000,
+  });
+
+  const mergeMut = useMutation({
+    mutationFn: (ids: string[]) => api.mergeRecordings(ids),
+    onSuccess: (merged) => {
+      setSelectMode(false);
+      setCheckedIds([]);
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+      selectRecording(merged.id);
+    },
+  });
+
+  const batchDeleteMut = useMutation({
+    mutationFn: async (ids: string[]) => {
+      for (const id of ids) {
+        await api.deleteRecording(id);
+      }
+    },
+    onSuccess: () => {
+      setSelectMode(false);
+      setCheckedIds([]);
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+
+  // Перетаскивание правой границы списка встреч (PaneResizer)
+  useEffect(() => {
+    if (!resizing) return;
+    const onMove = (e: MouseEvent) => {
+      // Учитываем ширину левой навигационной полосы AppRail (~56px)
+      const next = Math.min(460, Math.max(240, Math.round(e.clientX - 56)));
+      setSidebarWidth(next);
+    };
+    const onUp = () => {
+      setResizing(false);
+      try {
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [resizing, sidebarWidth]);
 
   // Нативный Drag & Drop аудиофайлов из Finder / Проводника (Tauri 2)
   useEffect(() => {
@@ -124,11 +217,32 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   }, [recordings, rowVirtualizer, selectRecording, selectedId]);
 
   const activeFiltersCount =
-    (categoryFilter ? 1 : 0) + (speakerFilter ? 1 : 0);
+    (categoryFilter ? 1 : 0) +
+    (groupFilter ? 1 : 0) +
+    (periodFilter !== "all" ? 1 : 0) +
+    (speakerFilter ? 1 : 0);
+
+  const toggleChecked = (id: string) => {
+    setCheckedIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id],
+    );
+  };
+
+  const catLabel = (id: string | null) => {
+    if (!id) return null;
+    const custom = categories.find((c) => c.id === id);
+    return custom ? custom.label : categoryLabel(id);
+  };
+
+  const groupLabel = (id: string | null) => {
+    if (!id) return null;
+    return groups.find((g) => g.id === id)?.name ?? id;
+  };
 
   return (
     <section
       aria-label="Список встреч"
+      style={{ width: `${sidebarWidth}px` }}
       onDragOver={(e) => {
         e.preventDefault();
         setDragging(true);
@@ -140,7 +254,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         e.preventDefault();
         setDragging(false);
       }}
-      className="relative flex h-full w-80 shrink-0 flex-col border-r border-separator/70 bg-surface-secondary/35"
+      className="relative flex h-full shrink-0 flex-col border-r border-separator/70 bg-surface-secondary/35"
     >
       {/* Шапка сайдбара */}
       <div
@@ -161,8 +275,22 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
           <div className="flex items-center gap-1">
             <Button
               size="icon-sm"
+              variant={selectMode ? "secondary" : "ghost"}
+              aria-label="Выбрать несколько встреч"
+              title="Выбрать несколько встреч для объединения или удаления"
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              onClick={() => {
+                setSelectMode((v) => !v);
+                setCheckedIds([]);
+              }}
+            >
+              <CheckSquare className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="icon-sm"
               variant="ghost"
               aria-label="Импортировать аудиофайл"
+              title="Импортировать аудиофайл"
               className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
               onClick={async () => {
                 const imported = await api.pickAndImportAudio();
@@ -213,7 +341,29 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
 
         {/* Панель фильтров (раскрывается по клику, не загромождает экран) */}
         {filtersOpen && stats && (
-          <div className="space-y-2 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
+          <div className="space-y-2.5 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
+            <div>
+              <div className="mb-1 text-[11px] font-medium text-muted">
+                Период
+              </div>
+              <div className="flex flex-wrap gap-1">
+                {PERIOD_OPTIONS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPeriodFilter(p.id)}
+                    className={`rounded-lg px-2 py-1 transition-colors ${
+                      periodFilter === p.id
+                        ? "bg-accent text-accent-foreground"
+                        : "bg-surface-secondary text-muted hover:text-foreground"
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
             <div>
               <div className="mb-1 text-[11px] font-medium text-muted">
                 Категория
@@ -243,11 +393,48 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         : "bg-surface-secondary text-muted hover:text-foreground"
                     }`}
                   >
-                    {categoryLabel(cat)}
+                    {catLabel(cat)}
                   </button>
                 ))}
               </div>
             </div>
+
+            {groups.length > 0 && (
+              <div>
+                <div className="mb-1 text-[11px] font-medium text-muted">
+                  Группа
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setGroupFilter(null)}
+                    className={`rounded-lg px-2 py-1 transition-colors ${
+                      groupFilter === null
+                        ? "bg-accent text-accent-foreground"
+                        : "bg-surface-secondary text-muted hover:text-foreground"
+                    }`}
+                  >
+                    Все
+                  </button>
+                  {groups.map((g) => (
+                    <button
+                      key={g.id}
+                      type="button"
+                      onClick={() =>
+                        setGroupFilter(groupFilter === g.id ? null : g.id)
+                      }
+                      className={`rounded-lg px-2 py-1 transition-colors ${
+                        groupFilter === g.id
+                          ? "bg-accent text-accent-foreground"
+                          : "bg-surface-secondary text-muted hover:text-foreground"
+                      }`}
+                    >
+                      {g.name}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {stats.speakers.length > 0 && (
               <div>
@@ -267,6 +454,21 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                   ))}
                 </select>
               </div>
+            )}
+
+            {activeFiltersCount > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPeriodFilter("all");
+                  setCategoryFilter(null);
+                  setGroupFilter(null);
+                  setSpeakerFilter(null);
+                }}
+                className="text-[11px] font-medium text-accent hover:underline"
+              >
+                Сбросить все фильтры
+              </button>
             )}
           </div>
         )}
@@ -295,7 +497,9 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             {rowVirtualizer.getVirtualItems().map((vRow) => {
               const rec = recordings[vRow.index];
               const active = rec.id === selectedId;
-              const cat = categoryLabel(rec.category_id);
+              const isChecked = checkedIds.includes(rec.id);
+              const cat = catLabel(rec.category_id);
+              const grp = groupLabel(rec.group_id);
               return (
                 <div
                   key={rec.id}
@@ -312,21 +516,39 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                 >
                   <button
                     type="button"
-                    onClick={() => selectRecording(rec.id)}
+                    onClick={() => {
+                      if (selectMode) {
+                        toggleChecked(rec.id);
+                      } else {
+                        selectRecording(rec.id);
+                      }
+                    }}
                     className={`group flex w-full flex-col gap-1 rounded-xl px-3 py-2.5 text-left transition-colors ${
-                      active
-                        ? "bg-surface text-foreground shadow-xs"
-                        : "text-foreground/90 hover:bg-surface/60"
+                      selectMode && isChecked
+                        ? "bg-accent/15 text-foreground ring-1 ring-accent/50"
+                        : active
+                          ? "bg-surface text-foreground shadow-xs"
+                          : "text-foreground/90 hover:bg-surface/60"
                     }`}
                   >
                     <div className="flex items-start justify-between gap-2">
-                      <span
-                        className={`line-clamp-1 text-[13px] leading-snug ${
-                          active ? "font-semibold" : "font-medium"
-                        }`}
-                      >
-                        {rec.title}
-                      </span>
+                      <div className="flex min-w-0 items-center gap-2">
+                        {selectMode && (
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            readOnly
+                            className="h-3.5 w-3.5 shrink-0 accent-accent"
+                          />
+                        )}
+                        <span
+                          className={`line-clamp-1 text-[13px] leading-snug ${
+                            active ? "font-semibold" : "font-medium"
+                          }`}
+                        >
+                          {rec.title}
+                        </span>
+                      </div>
                       <span className="shrink-0 text-[11px] tabular-nums text-muted">
                         {formatShortDuration(rec.duration_s)}
                       </span>
@@ -335,6 +557,11 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                     <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
                       <span>{formatDateTime(rec.started_at)}</span>
                       <div className="flex items-center gap-1.5">
+                        {grp && (
+                          <span className="rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
+                            {grp}
+                          </span>
+                        )}
                         {cat && (
                           <span className="rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted">
                             {cat}
@@ -369,6 +596,45 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         )}
       </div>
 
+      {/* Нижняя панель массовых действий (Объединить / Удалить) */}
+      {selectMode && (
+        <div className="flex items-center justify-between gap-1.5 border-t border-separator/70 bg-surface px-3 py-2 text-xs">
+          <span className="text-[11px] text-muted">
+            Выбрано: {checkedIds.length}
+          </span>
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="default"
+              disabled={checkedIds.length < 2 || mergeMut.isPending}
+              className="h-7 gap-1 rounded-lg px-2 text-[11px]"
+              onClick={() => mergeMut.mutate(checkedIds)}
+            >
+              <Combine className="h-3 w-3" />
+              {mergeMut.isPending ? "Склеиваю…" : "Объединить"}
+            </Button>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Удалить выбранные"
+              disabled={checkedIds.length === 0 || batchDeleteMut.isPending}
+              className="h-7 w-7 rounded-lg text-muted hover:text-danger"
+              onClick={() => {
+                if (
+                  window.confirm(
+                    `Удалить выбранные встречи (${checkedIds.length}) с диска?`,
+                  )
+                ) {
+                  batchDeleteMut.mutate(checkedIds);
+                }
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Аккуратный overlay при перетаскивании файла вместо постоянной пунктирной коробки */}
       {dragging && (
         <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl bg-surface/95 text-center ring-2 ring-accent">
@@ -378,6 +644,20 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
           </p>
         </div>
       )}
+
+      {/* Ручка изменения ширины панели списка (PaneResizer) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Изменить ширину списка встреч"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          setResizing(true);
+        }}
+        className={`absolute right-0 top-0 z-10 h-full w-1.5 cursor-col-resize transition-colors ${
+          resizing ? "bg-accent/60" : "hover:bg-accent/35"
+        }`}
+      />
     </section>
   );
 }

@@ -3,7 +3,7 @@
 use crate::jobs::{JobInfo, JobManager};
 use crate::recorder::{LiveSegment, RecorderManager};
 use crate::system::{
-    self, DiagnosticsPayload, OwnerVoiceStatus, ReplacementRule, UpdateInfo,
+    self, CategoryDef, DiagnosticsPayload, GroupDef, OwnerVoiceStatus, ReplacementRule, UpdateInfo,
 };
 use crate::windows;
 use meet_audio::{
@@ -748,6 +748,107 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
     tokio::task::spawn_blocking(system::check_for_updates)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rediarize_recording(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<JobInfo, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let settings = state.settings.read().unwrap().clone();
+    state
+        .jobs
+        .enqueue_rediarize(id, dir, &state.paths, &settings)
+}
+
+#[tauri::command]
+pub async fn split_recording_speaker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    speaker_name: String,
+) -> Result<serde_json::Value, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let models_dir = state.settings.read().unwrap().models_dir(&state.paths);
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let (name_a, name_b, moved) = tokio::task::spawn_blocking(move || {
+        meet_ml::split_speaker_in_recording(&models_dir, &dir, &speaker_name)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = store.reindex_id(&rec_id);
+    let _ = app.emit("library:updated", &rec_id);
+    Ok(serde_json::json!({
+        "name_a": name_a,
+        "name_b": name_b,
+        "moved": moved,
+    }))
+}
+
+#[tauri::command]
+pub fn set_recording_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    group_id: Option<String>,
+) -> Result<RecordingSummary, String> {
+    let summary = state
+        .store
+        .set_group(&id, group_id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", &id);
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn merge_recordings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    ids: Vec<String>,
+    title: Option<String>,
+) -> Result<RecordingSummary, String> {
+    let store = state.store.clone();
+    let summary =
+        tokio::task::spawn_blocking(move || system::merge_recordings(&store, &ids, title))
+            .await
+            .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &summary.id);
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn list_categories(state: State<'_, AppState>) -> Vec<CategoryDef> {
+    system::list_categories(&state.paths)
+}
+
+#[tauri::command]
+pub fn save_categories(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    categories: Vec<CategoryDef>,
+) -> Result<(), String> {
+    system::save_categories(&state.paths, &categories)?;
+    let _ = app.emit("library:updated", "");
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_groups(state: State<'_, AppState>) -> Vec<GroupDef> {
+    system::list_groups(&state.paths)
+}
+
+#[tauri::command]
+pub fn save_groups(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    groups: Vec<GroupDef>,
+) -> Result<(), String> {
+    system::save_groups(&state.paths, &groups)?;
+    let _ = app.emit("library:updated", "");
+    Ok(())
 }
 
 #[tauri::command]

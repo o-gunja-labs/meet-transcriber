@@ -10,17 +10,24 @@ pub mod post;
 
 use crate::asr::{AsrEngine, AsrError};
 use crate::audio::{decode_to_mono_16k, AudioDecodeError, TARGET_SAMPLE_RATE};
-use crate::diarize::{assign_speaker_to_segment, DiarError, Diarizer};
+use crate::diarize::{
+    assign_speaker_for_span, assign_speaker_to_segment, extract_voice_embeddings_batch,
+    split_embeddings_two_means, DiarError, Diarizer,
+};
 use crate::models::{
     download_model, list_models, DownloadProgress, ModelError, ModelStatus, MODEL_GIGAAM_V4,
     MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34, MODEL_WHISPER_TURBO,
 };
 use crate::post::{dedupe_mic_echo, interleave_and_merge, write_transcript_outputs, AttributedSegment};
-use meet_core::Segment;
+use meet_core::paths::write_atomic;
+use meet_core::{Segment, Transcript};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use thiserror::Error;
+use unicode_normalization::UnicodeNormalization;
 
 const AUDIO_EXTS: &[&str] = &["opus", "wav", "ogg", "flac", "mp3", "m4a", "webm"];
 
@@ -373,6 +380,251 @@ impl MlEngine {
             echo_dropped,
         })
     }
+
+    /// Переразделить спикеров и переузнать голоса без повторного запуска ASR.
+    pub fn rediarize_recording<F>(
+        &mut self,
+        recording_dir: &Path,
+        voices_dir: &Path,
+        voice_threshold: f32,
+        mut on_progress: F,
+    ) -> Result<TranscribeStats, MlError>
+    where
+        F: FnMut(ProgressUpdate),
+    {
+        let t_total = Instant::now();
+        let tr_path = recording_dir.join("transcript.json");
+        let raw_tr = std::fs::read_to_string(&tr_path)?;
+        let mut tr: Transcript = serde_json::from_str(&raw_tr)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+        let sys_path = find_track(recording_dir, "sys")
+            .or_else(|| find_track(recording_dir, "source"))
+            .ok_or_else(|| MlError::NoAudio(recording_dir.display().to_string()))?;
+
+        // Проверяем только модели диаризации (ASR не нужен!)
+        models::model_path(&self.models_dir, MODEL_PYANNOTE_SEG)?;
+        models::model_path(&self.models_dir, MODEL_WESPEAKER_R34)?;
+
+        on_progress(ProgressUpdate {
+            stage: "load".into(),
+            percent: 8,
+            message: "Загружаю модели разделения спикеров…".into(),
+            text_ready: false,
+        });
+        let t_load = Instant::now();
+        if self.diar.is_none() {
+            self.diar = Some(Diarizer::load(&self.models_dir)?);
+        }
+        let load_s = t_load.elapsed().as_secs_f64();
+
+        on_progress(ProgressUpdate {
+            stage: "decode".into(),
+            percent: 18,
+            message: "Декодирую аудиодорожку…".into(),
+            text_ready: false,
+        });
+        let t_dec = Instant::now();
+        let sys_pcm = decode_to_mono_16k(&sys_path)?;
+        let decode_s = t_dec.elapsed().as_secs_f64();
+        let audio_duration_s = sys_pcm.len() as f64 / TARGET_SAMPLE_RATE as f64;
+
+        let t_diar = Instant::now();
+        let diar = self.diar.as_ref().unwrap();
+        let diar_res = diar.diarize(&sys_pcm, voices_dir, voice_threshold, |done, total| {
+            let pct = 25 + ((done as f64 / total.max(1) as f64) * 70.0) as u8;
+            on_progress(ProgressUpdate {
+                stage: "diarize".into(),
+                percent: pct.min(95),
+                message: format!("Переразделяю спикеров и сверяю голоса ({done}/{total})…"),
+                text_ready: false,
+            });
+        })?;
+        let diar_s = t_diar.elapsed().as_secs_f64();
+
+        // Сохраняем бэкап для Undo
+        write_atomic(&recording_dir.join("transcript.json.bak"), raw_tr.as_bytes())?;
+
+        for seg in &mut tr.segments {
+            if seg.track.as_deref() == Some("mic") {
+                continue;
+            }
+            seg.speaker = assign_speaker_for_span(seg.start, seg.end, &diar_res);
+        }
+        let mut speakers_map = HashMap::new();
+        for c in &diar_res.clusters {
+            speakers_map.insert(c.label.clone(), c.display.clone());
+        }
+        tr.speakers = speakers_map;
+        tr.phase = None;
+
+        let out_bytes = serde_json::to_vec_pretty(&tr)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&tr_path, &out_bytes)?;
+
+        if !diar_res.clusters.is_empty() {
+            let folder_name = recording_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("meeting");
+            let date_prefix = folder_name.get(0..10).unwrap_or("meeting");
+            let spk_json = json!({
+                "model": "wespeaker_en_voxceleb_resnet34_LM.onnx",
+                "source": folder_name,
+                "date": date_prefix,
+                "speakers": diar_res.clusters,
+            });
+            let s_bytes = serde_json::to_vec_pretty(&spk_json)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            write_atomic(
+                &recording_dir.join(format!("{date_prefix}_speakers.json")),
+                &s_bytes,
+            )?;
+        }
+
+        let mut speakers: Vec<String> = Vec::new();
+        for s in &tr.segments {
+            if !speakers.contains(&s.speaker) {
+                speakers.push(s.speaker.clone());
+            }
+        }
+
+        on_progress(ProgressUpdate {
+            stage: "done".into(),
+            percent: 100,
+            message: "Спикеры обновлены".into(),
+            text_ready: true,
+        });
+
+        Ok(TranscribeStats {
+            audio_duration_s,
+            load_s,
+            decode_s,
+            asr_s: 0.0,
+            diar_s,
+            total_s: t_total.elapsed().as_secs_f64(),
+            segments_count: tr.segments.len(),
+            speakers,
+            echo_dropped: 0,
+        })
+    }
+}
+
+/// Разделить реплики одного спикера на двух (`<имя> (А)` и `<имя> (Б)`) с использованием
+/// 2-means по 256-dim WeSpeaker-эмбеддингам сегментов (или хронологически при нехватке аудио).
+pub fn split_speaker_in_recording(
+    models_dir: &Path,
+    recording_dir: &Path,
+    speaker_name: &str,
+) -> Result<(String, String, usize), MlError> {
+    let target_nfc: String = speaker_name.trim().nfc().collect();
+    let tr_path = recording_dir.join("transcript.json");
+    let raw_tr = std::fs::read_to_string(&tr_path)?;
+    let mut tr: Transcript = serde_json::from_str(&raw_tr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
+    let target_indices: Vec<usize> = tr
+        .segments
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.speaker.nfc().collect::<String>() == target_nfc)
+        .map(|(i, _)| i)
+        .collect();
+
+    if target_indices.len() < 2 {
+        return Err(MlError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "У спикера меньше двух реплик — делить нечего",
+        )));
+    }
+
+    // Пробуем извлечь WeSpeaker-эмбеддинги по сегментам аудио за одну загрузку ONNX-модели
+    let mut seg_embs: Vec<(usize, Vec<f32>)> = Vec::new();
+    if let Some(audio_path) = find_track(recording_dir, "sys")
+        .or_else(|| find_track(recording_dir, "source"))
+        .or_else(|| find_track(recording_dir, "mic"))
+    {
+        if models::model_path(models_dir, MODEL_WESPEAKER_R34).is_ok() {
+            if let Ok(pcm) = decode_to_mono_16k(&audio_path) {
+                let mut chunks: Vec<(usize, &[f32])> = Vec::new();
+                for &idx in &target_indices {
+                    let s = &tr.segments[idx];
+                    let i0 = ((s.start * TARGET_SAMPLE_RATE as f64).floor() as usize).min(pcm.len());
+                    let i1 = ((s.end * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(pcm.len());
+                    if i1 > i0 + 9600 {
+                        chunks.push((idx, &pcm[i0..i1]));
+                    }
+                }
+                if chunks.len() >= 2 {
+                    if let Ok(embs) = extract_voice_embeddings_batch(models_dir, &chunks) {
+                        seg_embs = embs;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut groups: HashMap<usize, u8> = if seg_embs.len() >= 2 {
+        split_embeddings_two_means(&seg_embs)
+    } else {
+        HashMap::new()
+    };
+
+    // Назначаем метки сегментам без эмбеддинга (или всем пополам, если эмбеддингов < 2)
+    if groups.len() < 2 {
+        let mid = target_indices.len() / 2;
+        for (pos, &idx) in target_indices.iter().enumerate() {
+            groups.insert(idx, if pos < mid { 0 } else { 1 });
+        }
+    } else {
+        // Короткие сегменты получают кластер ближайшего по времени размеченного сегмента
+        let anchored: Vec<(f64, u8)> = groups
+            .iter()
+            .map(|(&idx, &g)| {
+                let s = &tr.segments[idx];
+                ((s.start + s.end) * 0.5, g)
+            })
+            .collect();
+        for &idx in &target_indices {
+            if let std::collections::hash_map::Entry::Vacant(e) = groups.entry(idx) {
+                let s = &tr.segments[idx];
+                let mid = (s.start + s.end) * 0.5;
+                let nearest = anchored
+                    .iter()
+                    .min_by(|a, b| {
+                        (a.0 - mid)
+                            .abs()
+                            .partial_cmp(&(b.0 - mid).abs())
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .map(|(_, g)| *g)
+                    .unwrap_or(0);
+                e.insert(nearest);
+            }
+        }
+    }
+
+    // Сохраняем бэкап для Undo
+    write_atomic(&recording_dir.join("transcript.json.bak"), raw_tr.as_bytes())?;
+
+    let name_a = format!("{target_nfc} (А)");
+    let name_b = format!("{target_nfc} (Б)");
+    let mut moved = 0usize;
+    for &idx in &target_indices {
+        let g = groups.get(&idx).copied().unwrap_or(0);
+        if g == 0 {
+            tr.segments[idx].speaker = name_a.clone();
+        } else {
+            tr.segments[idx].speaker = name_b.clone();
+            moved += 1;
+        }
+    }
+
+    let out_bytes = serde_json::to_vec_pretty(&tr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    write_atomic(&tr_path, &out_bytes)?;
+
+    Ok((name_a, name_b, moved))
 }
 
 fn find_track(dir: &Path, stem: &str) -> Option<PathBuf> {

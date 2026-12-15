@@ -4,10 +4,12 @@ import type {
   AudioDevices,
   AudioPermissions,
   BootstrapPayload,
+  CategoryDef,
   ChatEntry,
   DiagnosticsPayload,
   ExportResult,
   FinishedRecording,
+  GroupDef,
   JobInfo,
   LibraryQuery,
   LibraryStats,
@@ -23,6 +25,7 @@ import type {
   ReplacementRule,
   Settings,
   SpeakerPanelData,
+  SplitSpeakerResult,
   UpdateInfo,
   VoiceProfile,
   WatcherSnapshot,
@@ -145,6 +148,19 @@ export const api = {
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  rediarizeRecording: (id: string) =>
+    invoke<JobInfo>("rediarize_recording", { id }),
+  splitRecordingSpeaker: (id: string, speakerName: string) =>
+    invoke<SplitSpeakerResult>("split_recording_speaker", { id, speakerName }),
+  setRecordingGroup: (id: string, groupId: string | null) =>
+    invoke<RecordingSummary>("set_recording_group", { id, groupId }),
+  mergeRecordings: (ids: string[], title?: string | null) =>
+    invoke<RecordingSummary>("merge_recordings", { ids, title: title ?? null }),
+  listCategories: () => invoke<CategoryDef[]>("list_categories"),
+  saveCategories: (categories: CategoryDef[]) =>
+    invoke<void>("save_categories", { categories }),
+  listGroups: () => invoke<GroupDef[]>("list_groups"),
+  saveGroups: (groups: GroupDef[]) => invoke<void>("save_groups", { groups }),
 };
 
 export function audioUrl(

@@ -440,3 +440,318 @@ fn dir_size(path: &Path) -> u64 {
     }
     total
 }
+
+// ── Категории и группы (совместимы с 0.6.x) ──────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CategoryDef {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GroupDef {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+fn default_categories() -> Vec<CategoryDef> {
+    vec![
+        CategoryDef { id: "meeting".into(), label: "Встреча".into(), color: Some("#3b82f6".into()) },
+        CategoryDef { id: "standup".into(), label: "Дейлик".into(), color: Some("#10b981".into()) },
+        CategoryDef { id: "one_on_one".into(), label: "1-on-1".into(), color: Some("#8b5cf6".into()) },
+        CategoryDef { id: "interview".into(), label: "Интервью".into(), color: Some("#f59e0b".into()) },
+        CategoryDef { id: "demo".into(), label: "Демо".into(), color: Some("#06b6d4".into()) },
+        CategoryDef { id: "personal".into(), label: "Личное".into(), color: Some("#ec4899".into()) },
+    ]
+}
+
+pub fn list_categories(paths: &AppPaths) -> Vec<CategoryDef> {
+    let p = paths.data_dir.join("categories.json");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return default_categories();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<CategoryDef>>(&raw) {
+        if !list.is_empty() {
+            return list;
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(arr) = v.get("categories").and_then(|x| x.as_array()) {
+            let parsed: Vec<CategoryDef> = arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(|s| s.as_str())?.to_string();
+                    let label = item
+                        .get("label")
+                        .or_else(|| item.get("name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let color = item.get("color").and_then(|s| s.as_str()).map(String::from);
+                    Some(CategoryDef { id, label, color })
+                })
+                .collect();
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    default_categories()
+}
+
+pub fn save_categories(paths: &AppPaths, categories: &[CategoryDef]) -> Result<(), String> {
+    let clean: Vec<CategoryDef> = categories
+        .iter()
+        .filter(|c| !c.id.trim().is_empty() && !c.label.trim().is_empty())
+        .map(|c| CategoryDef {
+            id: c.id.trim().to_string(),
+            label: c.label.trim().to_string(),
+            color: c.color.clone(),
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+    write_atomic(&paths.data_dir.join("categories.json"), &bytes).map_err(|e| e.to_string())
+}
+
+pub fn list_groups(paths: &AppPaths) -> Vec<GroupDef> {
+    let p = paths.data_dir.join("groups.json");
+    let Ok(raw) = fs::read_to_string(&p) else {
+        return Vec::new();
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<GroupDef>>(&raw) {
+        return list;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(arr) = v.get("groups").and_then(|x| x.as_array()) {
+            return arr
+                .iter()
+                .filter_map(|item| {
+                    let id = item.get("id").and_then(|s| s.as_str())?.to_string();
+                    let name = item
+                        .get("name")
+                        .or_else(|| item.get("label"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or(&id)
+                        .to_string();
+                    let color = item.get("color").and_then(|s| s.as_str()).map(String::from);
+                    Some(GroupDef { id, name, color })
+                })
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_groups(paths: &AppPaths, groups: &[GroupDef]) -> Result<(), String> {
+    let clean: Vec<GroupDef> = groups
+        .iter()
+        .filter(|g| !g.id.trim().is_empty() && !g.name.trim().is_empty())
+        .map(|g| GroupDef {
+            id: g.id.trim().to_string(),
+            name: g.name.trim().to_string(),
+            color: g.color.clone(),
+        })
+        .collect();
+    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
+    write_atomic(&paths.data_dir.join("groups.json"), &bytes).map_err(|e| e.to_string())
+}
+
+// ── Объединение нескольких записей в одну (аудио + транскрипт + слова) ───────
+
+pub fn merge_recordings(
+    store: &meet_store::Store,
+    ids: &[String],
+    title: Option<String>,
+) -> Result<meet_core::RecordingSummary, String> {
+    if ids.len() < 2 {
+        return Err("Выберите минимум 2 записи для объединения".into());
+    }
+
+    let mut details = Vec::with_capacity(ids.len());
+    for id in ids {
+        let d = store.get_recording_detail(id).map_err(|e| e.to_string())?;
+        details.push(d);
+    }
+    details.sort_by(|a, b| a.summary.started_at.cmp(&b.summary.started_at));
+
+    let first_prefix = details[0]
+        .summary
+        .id
+        .get(..16)
+        .unwrap_or(&details[0].summary.id);
+    let base_id = format!("{first_prefix}_merged");
+    let rec_root = store.recordings_dir();
+    fs::create_dir_all(rec_root).map_err(|e| e.to_string())?;
+
+    let mut new_id = base_id.clone();
+    let mut suffix = 2usize;
+    while rec_root.join(&new_id).exists() {
+        new_id = format!("{base_id}_{suffix}");
+        suffix += 1;
+    }
+    let dest_dir = rec_root.join(&new_id);
+    fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
+
+    let opus_path = dest_dir.join("source.opus");
+    let mut opus_writer =
+        meet_audio::encoder::OpusTrackWriter::create(&opus_path, 64).map_err(|e| e.to_string())?;
+    let mut resampler =
+        meet_audio::encoder::StreamResampler::new(16_000, meet_audio::encoder::OPUS_SAMPLE_RATE);
+    let mut pcm48_buf = Vec::new();
+    let mut any_audio = false;
+
+    let mut merged_segments: Vec<meet_core::Segment> = Vec::new();
+    let mut merged_word_items: Vec<serde_json::Value> = Vec::new();
+    let mut merged_summaries: Vec<String> = Vec::new();
+    let mut offset_s = 0.0f64;
+
+    for det in &details {
+        let dir = PathBuf::from(&det.summary.path);
+        // 1. Декодируем аудиодорожку (миксуя sys + mic если есть обе)
+        let sys_pcm = store
+            .resolve_audio_file(&det.summary.id, "sys")
+            .ok()
+            .and_then(|p| meet_ml::audio::decode_to_mono_16k(&p).ok());
+        let mic_pcm = store
+            .resolve_audio_file(&det.summary.id, "mic")
+            .ok()
+            .and_then(|p| meet_ml::audio::decode_to_mono_16k(&p).ok());
+
+        let part_pcm: Option<Vec<f32>> = match (sys_pcm, mic_pcm) {
+            (Some(sys), Some(mic)) => {
+                let len = sys.len().max(mic.len());
+                let mut mixed = Vec::with_capacity(len);
+                for i in 0..len {
+                    let s = sys.get(i).copied().unwrap_or(0.0);
+                    let m = mic.get(i).copied().unwrap_or(0.0);
+                    mixed.push((s + m).tanh());
+                }
+                Some(mixed)
+            }
+            (Some(a), None) | (None, Some(a)) => Some(a),
+            (None, None) => store
+                .resolve_audio_file(&det.summary.id, "both")
+                .ok()
+                .and_then(|p| meet_ml::audio::decode_to_mono_16k(&p).ok()),
+        };
+
+        let mut part_dur_s = det.summary.duration_s;
+        if let Some(pcm16) = part_pcm {
+            if !pcm16.is_empty() {
+                any_audio = true;
+                part_dur_s = pcm16.len() as f64 / 16_000.0;
+                pcm48_buf.clear();
+                resampler.push_mono(&pcm16, &mut pcm48_buf);
+                opus_writer
+                    .push_48k_mono(&pcm48_buf)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+
+        // 2. Смещаем сегменты транскрипта
+        if let Some(ref tr) = det.transcript {
+            for seg in &tr.segments {
+                if seg.end > part_dur_s {
+                    part_dur_s = seg.end;
+                }
+                let mut shifted = seg.clone();
+                shifted.start += offset_s;
+                shifted.end += offset_s;
+                merged_segments.push(shifted);
+            }
+        }
+
+        // 3. Смещаем words.json если есть
+        if let Some(ref words_groups) = det.words {
+            for wg in words_groups {
+                if wg.is_empty() {
+                    continue;
+                }
+                let s0 = wg.first().map(|w| w.start + offset_s).unwrap_or(offset_s);
+                let e0 = wg.last().map(|w| w.end + offset_s).unwrap_or(offset_s);
+                let ws: Vec<serde_json::Value> = wg
+                    .iter()
+                    .map(|w| {
+                        serde_json::json!([
+                            ((w.start + offset_s) * 100.0).round() / 100.0,
+                            ((w.end + offset_s) * 100.0).round() / 100.0,
+                            w.text
+                        ])
+                    })
+                    .collect();
+                merged_word_items.push(serde_json::json!([
+                    (s0 * 100.0).round() / 100.0,
+                    (e0 * 100.0).round() / 100.0,
+                    ws
+                ]));
+            }
+        }
+
+        if let Some(ref sm) = det.summary_md {
+            if !sm.trim().is_empty() {
+                merged_summaries.push(format!("## {}\n\n{}", det.summary.title, sm.trim()));
+            }
+        }
+
+        // Небольшая пауза 0.5 сек между склеенными частями
+        let _ = dir;
+        if any_audio {
+            let _ = opus_writer.push_silence(meet_audio::encoder::OPUS_SAMPLE_RATE as usize / 2);
+        }
+        offset_s += part_dur_s + 0.5;
+    }
+
+    let _ = opus_writer.finish();
+    if !any_audio {
+        let _ = fs::remove_file(&opus_path);
+    }
+
+    let merged_title = title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("{} (объединённая)", details[0].summary.title));
+
+    let mut meta = meet_core::RecordingMeta {
+        title: Some(merged_title),
+        title_source: Some("user".into()),
+        source: Some("merged".into()),
+        category: details[0].meta.category.clone(),
+        group: details[0].meta.group.clone(),
+        ..Default::default()
+    };
+    meta.extra.insert(
+        "merged_from".into(),
+        serde_json::json!(details.iter().map(|d| d.summary.id.clone()).collect::<Vec<_>>()),
+    );
+    let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| e.to_string())?;
+    write_atomic(&dest_dir.join("meta.json"), &meta_bytes).map_err(|e| e.to_string())?;
+
+    if !merged_segments.is_empty() {
+        let tr = meet_core::Transcript {
+            version: 1,
+            segments: merged_segments,
+            ..Default::default()
+        };
+        let tr_bytes = serde_json::to_vec_pretty(&tr).map_err(|e| e.to_string())?;
+        write_atomic(&dest_dir.join("transcript.json"), &tr_bytes).map_err(|e| e.to_string())?;
+    }
+
+    if !merged_word_items.is_empty() {
+        let w_json = serde_json::json!({ "version": 1, "items": merged_word_items });
+        let w_bytes = serde_json::to_vec(&w_json).map_err(|e| e.to_string())?;
+        write_atomic(&dest_dir.join("words.json"), &w_bytes).map_err(|e| e.to_string())?;
+    }
+
+    if !merged_summaries.is_empty() {
+        let combined = merged_summaries.join("\n\n---\n\n");
+        write_atomic(&dest_dir.join("summary.md"), combined.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+
+    store.reindex_id(&new_id).map_err(|e| e.to_string())
+}

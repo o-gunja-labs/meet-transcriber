@@ -4,6 +4,7 @@ import { create } from "zustand";
 export type AppSection = "recordings" | "voices" | "settings";
 export type CardTab = "transcript" | "summary" | "assistant";
 export type TrackMode = "both" | "sys" | "mic";
+export type PeriodFilter = "all" | "today" | "7d" | "30d";
 export type SettingsSection =
   | "general"
   | "audio"
@@ -17,6 +18,8 @@ interface UiStore {
   selectedId: string | null;
   searchQuery: string;
   categoryFilter: string | null;
+  groupFilter: string | null;
+  periodFilter: PeriodFilter;
   speakerFilter: string | null;
   commandPaletteOpen: boolean;
   cardTab: CardTab;
@@ -29,6 +32,8 @@ interface UiStore {
   selectRecording: (id: string | null) => void;
   setSearchQuery: (q: string) => void;
   setCategoryFilter: (cat: string | null) => void;
+  setGroupFilter: (grp: string | null) => void;
+  setPeriodFilter: (p: PeriodFilter) => void;
   setSpeakerFilter: (spk: string | null) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setCardTab: (tab: CardTab) => void;
@@ -44,6 +49,8 @@ export const useUiStore = create<UiStore>((set) => ({
   selectedId: null,
   searchQuery: "",
   categoryFilter: null,
+  groupFilter: null,
+  periodFilter: "all",
   speakerFilter: null,
   commandPaletteOpen: false,
   cardTab: "transcript",
@@ -61,6 +68,8 @@ export const useUiStore = create<UiStore>((set) => ({
     }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setCategoryFilter: (categoryFilter) => set({ categoryFilter }),
+  setGroupFilter: (groupFilter) => set({ groupFilter }),
+  setPeriodFilter: (periodFilter) => set({ periodFilter }),
   setSpeakerFilter: (speakerFilter) => set({ speakerFilter }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setCardTab: (cardTab) => set({ cardTab }),

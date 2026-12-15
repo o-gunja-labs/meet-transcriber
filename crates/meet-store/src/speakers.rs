@@ -12,6 +12,12 @@ use unicode_normalization::UnicodeNormalization;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceSuggestion {
+    pub name: String,
+    pub score_pct: u8,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpeakerStats {
     pub name: String,
     pub segment_count: usize,
@@ -20,6 +26,8 @@ pub struct SpeakerStats {
     pub sample_quote: String,
     pub has_embedding: bool,
     pub in_voice_db: bool,
+    #[serde(default)]
+    pub suggestions: Vec<VoiceSuggestion>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,7 +47,8 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
     }
     let tr: Transcript = serde_json::from_str(&fs::read_to_string(&tr_path)?)?;
     let embeddings = load_recording_embeddings(folder);
-    let known_voices = load_voice_names(voices_dir);
+    let voice_db = load_voice_db(voices_dir);
+    let known_voices: HashSet<String> = voice_db.iter().map(|(n, _)| n.clone()).collect();
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut durations: HashMap<String, f64> = HashMap::new();
@@ -69,8 +78,12 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
             } else {
                 0.0
             };
-            let has_embedding = embeddings.contains_key(&name);
+            let emb_opt = embeddings.get(&name);
+            let has_embedding = emb_opt.is_some();
             let in_voice_db = known_voices.contains(&name);
+            let suggestions = emb_opt
+                .map(|emb| top_voice_suggestions(emb, &voice_db, &name))
+                .unwrap_or_default();
             SpeakerStats {
                 sample_quote: quotes.remove(&name).unwrap_or_default(),
                 name,
@@ -79,6 +92,7 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
                 share_pct,
                 has_embedding,
                 in_voice_db,
+                suggestions,
             }
         })
         .collect();
@@ -216,20 +230,85 @@ fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
     map
 }
 
-fn load_voice_names(voices_dir: &Path) -> HashSet<String> {
-    let mut set = HashSet::new();
+fn load_voice_db(voices_dir: &Path) -> Vec<(String, Vec<Vec<f32>>)> {
+    let mut out = Vec::new();
     let Ok(entries) = fs::read_dir(voices_dir) else {
-        return set;
+        return out;
     };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) == Some("json") {
-            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
-                set.insert(stem.nfc().collect());
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let name: String = stem.nfc().collect();
+        let vecs = fs::read_to_string(&p)
+            .ok()
+            .and_then(|s| serde_json::from_str::<VoiceFile>(&s).ok())
+            .map(|vf| {
+                vf.samples
+                    .into_iter()
+                    .filter(|s| !s.embedding.is_empty())
+                    .map(|mut s| {
+                        l2_norm(&mut s.embedding);
+                        s.embedding
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        out.push((name, vecs));
+    }
+    out
+}
+
+fn top_voice_suggestions(
+    emb: &[f32],
+    db: &[(String, Vec<Vec<f32>>)],
+    current_name: &str,
+) -> Vec<VoiceSuggestion> {
+    if emb.is_empty() || db.is_empty() {
+        return Vec::new();
+    }
+    let mut q = emb.to_vec();
+    l2_norm(&mut q);
+
+    let mut scored: Vec<(String, f32)> = db
+        .iter()
+        .filter(|(n, vecs)| n != current_name && !vecs.is_empty())
+        .filter_map(|(n, vecs)| {
+            let best = vecs
+                .iter()
+                .filter(|v| v.len() == q.len())
+                .map(|v| q.iter().zip(v.iter()).map(|(a, b)| a * b).sum::<f32>())
+                .fold(-1.0f32, f32::max);
+            if best >= 0.45 {
+                Some((n.clone(), best))
+            } else {
+                None
             }
+        })
+        .collect();
+
+    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scored
+        .into_iter()
+        .take(3)
+        .map(|(name, sim)| VoiceSuggestion {
+            name,
+            score_pct: (sim.clamp(0.0, 1.0) * 100.0).round() as u8,
+        })
+        .collect()
+}
+
+fn l2_norm(v: &mut [f32]) {
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 1e-9 {
+        for x in v.iter_mut() {
+            *x /= norm;
         }
     }
-    set
 }
 
 fn append_voice_sample(

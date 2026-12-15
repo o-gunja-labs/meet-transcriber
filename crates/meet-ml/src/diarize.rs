@@ -278,9 +278,15 @@ impl Diarizer {
 
 /// Извлечь нормализованный 256-dim WeSpeaker-вектор из произвольного 16 кГц фрагмента («Мой голос»).
 pub fn extract_voice_embedding(models_dir: &Path, pcm_16k: &[f32]) -> Result<Vec<f32>, DiarError> {
-    if pcm_16k.len() < 8000 {
-        return Err(DiarError::Init("Слишком короткий образец голоса".into()));
-    }
+    let mut batch = extract_voice_embeddings_batch(models_dir, &[(0, pcm_16k)])?;
+    batch.pop().map(|(_, v)| v).ok_or(DiarError::RunFailed)
+}
+
+/// Пакетно извлечь 256-dim WeSpeaker-векторы для набора фрагментов за одну загрузку ONNX-модели.
+pub fn extract_voice_embeddings_batch(
+    models_dir: &Path,
+    chunks: &[(usize, &[f32])],
+) -> Result<Vec<(usize, Vec<f32>)>, DiarError> {
     let emb_path = model_path(models_dir, MODEL_WESPEAKER_R34)?;
     let ext_cfg = SpeakerEmbeddingExtractorConfig {
         model: Some(emb_path.to_string_lossy().into_owned()),
@@ -290,21 +296,35 @@ pub fn extract_voice_embedding(models_dir: &Path, pcm_16k: &[f32]) -> Result<Vec
     };
     let extractor = SpeakerEmbeddingExtractor::create(&ext_cfg)
         .ok_or_else(|| DiarError::Init("SpeakerEmbeddingExtractor".into()))?;
-    let stream = extractor
-        .create_stream()
-        .ok_or_else(|| DiarError::Init("SpeakerEmbeddingStream".into()))?;
-    stream.accept_waveform(TARGET_SAMPLE_RATE as i32, pcm_16k);
-    stream.input_finished();
-    if !extractor.is_ready(&stream) {
-        return Err(DiarError::RunFailed);
+
+    let mut out = Vec::with_capacity(chunks.len());
+    for &(idx, samples) in chunks {
+        if samples.len() < 8000 {
+            continue;
+        }
+        let Some(stream) = extractor.create_stream() else {
+            continue;
+        };
+        stream.accept_waveform(TARGET_SAMPLE_RATE as i32, samples);
+        stream.input_finished();
+        if !extractor.is_ready(&stream) {
+            continue;
+        }
+        if let Some(mut emb) = extractor.compute(&stream) {
+            l2_normalize(&mut emb);
+            out.push((idx, emb));
+        }
     }
-    let mut emb = extractor.compute(&stream).ok_or(DiarError::RunFailed)?;
-    l2_normalize(&mut emb);
-    Ok(emb)
+    Ok(out)
 }
 
 /// Привязать распознанный сегмент `sys` к спикеру по максимальному перекрытию интервалов.
 pub fn assign_speaker_to_segment(seg: &RawSegment, diar: &DiarizationResult) -> String {
+    assign_speaker_for_span(seg.start, seg.end, diar)
+}
+
+/// Привязать произвольный временной интервал `[start, end]` к спикеру по диаризации.
+pub fn assign_speaker_for_span(start: f64, end: f64, diar: &DiarizationResult) -> String {
     if diar.turns.is_empty() {
         return "Собеседник".to_string();
     }
@@ -312,7 +332,7 @@ pub fn assign_speaker_to_segment(seg: &RawSegment, diar: &DiarizationResult) -> 
     let mut best_ov = 0.0f64;
 
     for t in &diar.turns {
-        let ov = t.end.min(seg.end) - t.start.max(seg.start);
+        let ov = t.end.min(end) - t.start.max(start);
         if ov > best_ov {
             best_ov = ov;
             best_spk = Some(t.speaker);
@@ -321,7 +341,7 @@ pub fn assign_speaker_to_segment(seg: &RawSegment, diar: &DiarizationResult) -> 
 
     // Если нет прямого перекрытия — ищем ближайший интервал в пределах 3 с
     if best_spk.is_none() {
-        let mid = (seg.start + seg.end) * 0.5;
+        let mid = (start + end) * 0.5;
         let mut best_dist = 3.0f64;
         for t in &diar.turns {
             let dist = if mid < t.start {
@@ -341,6 +361,81 @@ pub fn assign_speaker_to_segment(seg: &RawSegment, diar: &DiarizationResult) -> 
     best_spk
         .and_then(|id| diar.label_to_display.get(&id).cloned())
         .unwrap_or_else(|| "Собеседник".to_string())
+}
+
+/// Разделить набор L2-нормализованных эмбеддингов на 2 кластера (farthest-first 2-means).
+pub fn split_embeddings_two_means(items: &[(usize, Vec<f32>)]) -> HashMap<usize, u8> {
+    let mut labels = HashMap::new();
+    if items.len() < 2 {
+        for (idx, _) in items {
+            labels.insert(*idx, 0);
+        }
+        return labels;
+    }
+
+    // Выбираем два наиболее несхожих вектора как начальные центроиды
+    let mut best_pair = (0usize, 1usize);
+    let mut min_sim = f32::INFINITY;
+    for i in 0..items.len() {
+        for j in (i + 1)..items.len() {
+            let sim = cosine_sim(&items[i].1, &items[j].1);
+            if sim < min_sim {
+                min_sim = sim;
+                best_pair = (i, j);
+            }
+        }
+    }
+
+    let mut c0 = items[best_pair.0].1.clone();
+    let mut c1 = items[best_pair.1].1.clone();
+    let dim = c0.len();
+
+    let mut assign = vec![0u8; items.len()];
+    for _ in 0..10 {
+        let mut changed = false;
+        for (i, (_, emb)) in items.iter().enumerate() {
+            let s0 = cosine_sim(emb, &c0);
+            let s1 = cosine_sim(emb, &c1);
+            let next = if s1 > s0 { 1 } else { 0 };
+            if assign[i] != next {
+                assign[i] = next;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        let mut n0 = vec![0.0f32; dim];
+        let mut n1 = vec![0.0f32; dim];
+        let mut cnt0 = 0usize;
+        let mut cnt1 = 0usize;
+        for (i, (_, emb)) in items.iter().enumerate() {
+            if assign[i] == 0 {
+                for (a, &v) in n0.iter_mut().zip(emb) {
+                    *a += v;
+                }
+                cnt0 += 1;
+            } else {
+                for (a, &v) in n1.iter_mut().zip(emb) {
+                    *a += v;
+                }
+                cnt1 += 1;
+            }
+        }
+        if cnt0 > 0 {
+            l2_normalize(&mut n0);
+            c0 = n0;
+        }
+        if cnt1 > 0 {
+            l2_normalize(&mut n1);
+            c1 = n1;
+        }
+    }
+
+    for ((idx, _), grp) in items.iter().zip(assign) {
+        labels.insert(*idx, grp);
+    }
+    labels
 }
 
 fn merge_micro_clusters(

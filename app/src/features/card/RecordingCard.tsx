@@ -13,11 +13,13 @@ import {
   MessageSquare,
   Pencil,
   RefreshCw,
+  Replace,
   Sparkles,
   Terminal,
   Trash2,
   Users,
   Wand2,
+  X,
 } from "lucide-react";
 import { MarkdownView } from "../../components/MarkdownView";
 import {
@@ -62,6 +64,11 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const [aiMessage, setAiMessage] = useState<string | null>(null);
   const [speakersOpen, setSpeakersOpen] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [textFixOpen, setTextFixOpen] = useState(false);
+  const [fixFind, setFixFind] = useState("");
+  const [fixReplace, setFixReplace] = useState("");
+  const [fixSaveRule, setFixSaveRule] = useState(false);
+  const [fixNotice, setFixNotice] = useState<string | null>(null);
   const selectRecording = useUiStore((s) => s.selectRecording);
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
@@ -176,6 +183,46 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
       qc.invalidateQueries({ queryKey: ["recordings"] });
     },
+  });
+
+  const groupMut = useMutation({
+    mutationFn: (groupId: string | null) =>
+      api.setRecordingGroup(recordingId, groupId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+    },
+  });
+
+  const textFixMut = useMutation({
+    mutationFn: () =>
+      api.applyTextFix(recordingId, fixFind, fixReplace, fixSaveRule),
+    onSuccess: (count) => {
+      setFixNotice(
+        count > 0
+          ? `Заменено в репликах: ${count}`
+          : "Совпадений в этой расшифровке не найдено",
+      );
+      if (count > 0) {
+        refreshCard();
+      }
+      if (fixSaveRule) {
+        qc.invalidateQueries({ queryKey: ["replacements"] });
+      }
+    },
+    onError: (e) => setFixNotice(String(e)),
+  });
+
+  const { data: categories = [] } = useQuery({
+    queryKey: ["categories"],
+    queryFn: api.listCategories,
+    staleTime: 60_000,
+  });
+
+  const { data: groups = [] } = useQuery({
+    queryKey: ["groups"],
+    queryFn: api.listGroups,
+    staleTime: 60_000,
   });
 
   const segments = detail?.transcript?.segments ?? [];
@@ -329,17 +376,42 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 className="rounded-md bg-surface-secondary px-2 py-0.5 text-xs text-foreground/85 outline-none hover:bg-surface-tertiary"
               >
                 <option value="">Без категории</option>
-                {Object.entries(CATEGORY_LABELS).map(([k, label]) => (
+                {(categories.length > 0
+                  ? categories.map((c) => [c.id, c.label] as const)
+                  : Object.entries(CATEGORY_LABELS)
+                ).map(([k, label]) => (
                   <option key={k} value={k}>
                     {label}
                   </option>
                 ))}
-                {summary.category_id && !CATEGORY_LABELS[summary.category_id] && (
-                  <option value={summary.category_id}>
-                    {categoryLabel(summary.category_id)}
-                  </option>
-                )}
+                {summary.category_id &&
+                  !categories.some((c) => c.id === summary.category_id) &&
+                  !CATEGORY_LABELS[summary.category_id] && (
+                    <option value={summary.category_id}>
+                      {categoryLabel(summary.category_id)}
+                    </option>
+                  )}
               </select>
+
+              {(groups.length > 0 || summary.group_id) && (
+                <select
+                  aria-label="Группа встречи"
+                  value={summary.group_id ?? ""}
+                  onChange={(e) => groupMut.mutate(e.target.value || null)}
+                  className="rounded-md bg-surface-secondary px-2 py-0.5 text-xs text-foreground/85 outline-none hover:bg-surface-tertiary"
+                >
+                  <option value="">Без группы</option>
+                  {groups.map((g) => (
+                    <option key={g.id} value={g.id}>
+                      {g.name}
+                    </option>
+                  ))}
+                  {summary.group_id &&
+                    !groups.some((g) => g.id === summary.group_id) && (
+                      <option value={summary.group_id}>{summary.group_id}</option>
+                    )}
+                </select>
+              )}
 
               {summary.speakers.slice(0, 5).map((spk) => (
                 <button
@@ -522,8 +594,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             })}
           </div>
 
-          {cardTab === "transcript" && availablePhraseTypes.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1">
+          {cardTab === "transcript" && (
+            <div className="flex flex-wrap items-center gap-1.5">
               {availablePhraseTypes.map(([pt, count]) => {
                 const meta = PHRASE_TYPE_LABELS[pt] ?? {
                   label: pt,
@@ -545,9 +617,77 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                   </button>
                 );
               })}
+              {segments.length > 0 && (
+                <Button
+                  size="sm"
+                  variant={textFixOpen ? "secondary" : "ghost"}
+                  onClick={() => {
+                    setTextFixOpen((v) => !v);
+                    setFixNotice(null);
+                  }}
+                  className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
+                >
+                  <Replace className="h-3.5 w-3.5" />
+                  Заменить слово
+                </Button>
+              )}
             </div>
           )}
         </div>
+
+        {/* Компактная панель массовой замены слова по расшифровке (TextFix) */}
+        {cardTab === "transcript" && textFixOpen && (
+          <form
+            className="flex flex-wrap items-center gap-2 rounded-xl border border-separator/70 bg-surface-secondary/60 px-3 py-2 text-xs"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (fixFind.trim()) textFixMut.mutate();
+            }}
+          >
+            <input
+              autoFocus
+              value={fixFind}
+              onChange={(e) => setFixFind(e.target.value)}
+              placeholder="Найти слово или фразу…"
+              className="w-44 rounded-lg bg-surface px-2.5 py-1 text-xs outline-none ring-1 ring-border/50 focus:ring-accent/60"
+            />
+            <span className="text-muted">→</span>
+            <input
+              value={fixReplace}
+              onChange={(e) => setFixReplace(e.target.value)}
+              placeholder="Заменить на…"
+              className="w-44 rounded-lg bg-surface px-2.5 py-1 text-xs outline-none ring-1 ring-border/50 focus:ring-accent/60"
+            />
+            <label className="flex items-center gap-1.5 text-[11px] text-muted">
+              <input
+                type="checkbox"
+                checked={fixSaveRule}
+                onChange={(e) => setFixSaveRule(e.target.checked)}
+              />
+              Запомнить на будущее
+            </label>
+            <Button
+              size="sm"
+              variant="default"
+              type="submit"
+              disabled={!fixFind.trim() || textFixMut.isPending}
+              className="h-7 rounded-lg px-3 text-xs"
+            >
+              Заменить
+            </Button>
+            {fixNotice && (
+              <span className="text-[11px] text-muted">{fixNotice}</span>
+            )}
+            <button
+              type="button"
+              onClick={() => setTextFixOpen(false)}
+              aria-label="Закрыть панель замены"
+              className="ml-auto rounded-md p-1 text-muted hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </form>
+        )}
       </header>
 
       {/* Контент активной вкладки */}

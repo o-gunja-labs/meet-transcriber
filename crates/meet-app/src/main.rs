@@ -152,6 +152,14 @@ fn main() {
             commands::list_llm_models,
             commands::get_diagnostics,
             commands::check_for_updates,
+            commands::rediarize_recording,
+            commands::split_recording_speaker,
+            commands::set_recording_group,
+            commands::merge_recordings,
+            commands::list_categories,
+            commands::save_categories,
+            commands::list_groups,
+            commands::save_groups,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();

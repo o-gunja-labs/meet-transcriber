@@ -7,7 +7,7 @@ pub mod speakers;
 pub mod voices;
 
 pub use kb_export::ExportResult;
-pub use speakers::{SpeakerPanelData, SpeakerStats};
+pub use speakers::{SpeakerPanelData, SpeakerStats, VoiceSuggestion};
 
 use crate::db::IndexDb;
 use meet_core::paths::write_atomic;
@@ -188,6 +188,17 @@ impl Store {
             source: Some("user".into()),
             confidence: None,
         });
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&dir.join("meta.json"), &bytes)?;
+        self.reindex_one(&dir)
+    }
+
+    pub fn set_group(&self, id: &str, group_id: Option<String>) -> StoreResult<RecordingSummary> {
+        let dir = self.recording_dir(id)?;
+        let mut meta = reader::read_meta(&dir);
+        meta.group = group_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let bytes = serde_json::to_vec_pretty(&meta)?;
         write_atomic(&dir.join("meta.json"), &bytes)?;
         self.reindex_one(&dir)

@@ -1,9 +1,10 @@
 import { useState } from "react";
 import { Button } from "../../components/ui/button";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Undo2, UserCheck, Users, X } from "lucide-react";
+import { Check, RefreshCw, Scissors, Undo2, UserCheck, Users, X } from "lucide-react";
 import { formatShortDuration, speakerBadgeClass } from "../../lib/format";
 import { api } from "../../lib/ipc";
+import { useJobsStore } from "../../lib/jobsStore";
 
 interface Props {
   recordingId: string;
@@ -16,6 +17,10 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   const [editing, setEditing] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [saveVoice, setSaveVoice] = useState(true);
+  const [notice, setNotice] = useState<string | null>(null);
+  const activeJob = useJobsStore((s) => s.jobs[recordingId]);
+  const isJobRunning =
+    activeJob?.status === "queued" || activeJob?.status === "running";
 
   const { data } = useQuery({
     queryKey: ["recording-speakers", recordingId],
@@ -41,13 +46,37 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
       api.renameRecordingSpeaker(recordingId, p.oldName, p.newName, p.save),
     onSuccess: () => {
       setEditing(null);
+      setNotice(null);
       refresh();
     },
+    onError: (e) => setNotice(String(e)),
+  });
+
+  const splitMut = useMutation({
+    mutationFn: (speakerName: string) =>
+      api.splitRecordingSpeaker(recordingId, speakerName),
+    onSuccess: (res) => {
+      setNotice(`Разделено на «${res.name_a}» и «${res.name_b}»`);
+      refresh();
+    },
+    onError: (e) => setNotice(String(e)),
+  });
+
+  const rediarizeMut = useMutation({
+    mutationFn: () => api.rediarizeRecording(recordingId),
+    onSuccess: (job) => {
+      useJobsStore.getState().upsertJob(job);
+      setNotice("Запущено переразделение спикеров без повторной расшифровки");
+    },
+    onError: (e) => setNotice(String(e)),
   });
 
   const undoMut = useMutation({
     mutationFn: () => api.undoSpeakerEdit(recordingId),
-    onSuccess: refresh,
+    onSuccess: () => {
+      setNotice(null);
+      refresh();
+    },
   });
 
   if (!open) return null;
@@ -55,13 +84,24 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   const speakers = data?.speakers ?? [];
 
   return (
-    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/40">
+    <aside className="flex h-full w-84 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/40">
       <div className="flex items-center justify-between border-b border-separator/70 px-4 py-3">
         <div className="flex items-center gap-2">
           <Users className="h-4 w-4 text-accent" />
           <h3 className="text-xs font-semibold">Спикеры встречи</h3>
         </div>
         <div className="flex items-center gap-1">
+          <Button
+            size="sm"
+            variant="ghost"
+            title="Переразделить спикеров и переузнать голоса без повторного ASR"
+            disabled={rediarizeMut.isPending || isJobRunning}
+            onClick={() => rediarizeMut.mutate()}
+            className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
+          >
+            <RefreshCw className={`h-3 w-3 ${isJobRunning ? "animate-spin" : ""}`} />
+            Переразделить
+          </Button>
           {data?.can_undo && (
             <Button
               size="sm"
@@ -85,6 +125,19 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
         </div>
       </div>
 
+      {notice && (
+        <div className="flex items-center justify-between gap-2 border-b border-separator/50 bg-surface px-3 py-1.5 text-[11px] text-muted">
+          <span className="truncate">{notice}</span>
+          <button
+            type="button"
+            onClick={() => setNotice(null)}
+            className="shrink-0 text-muted hover:text-foreground"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+
       <datalist id="meet-voices-datalist">
         {voices.map((v) => (
           <option key={v.name} value={v.name} />
@@ -99,6 +152,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
         ) : (
           speakers.map((spk) => {
             const isEditing = editing === spk.name;
+            const suggestions = spk.suggestions ?? [];
             return (
               <div
                 key={spk.name}
@@ -140,6 +194,30 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                   <p className="mt-2 line-clamp-2 text-[11px] italic text-muted">
                     «{spk.sample_quote}»
                   </p>
+                )}
+
+                {/* Подсказки похожих голосов из базы (в 1 клик) */}
+                {suggestions.length > 0 && !isEditing && (
+                  <div className="mt-2 flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-muted">Похож на:</span>
+                    {suggestions.map((s) => (
+                      <button
+                        key={s.name}
+                        type="button"
+                        disabled={renameMut.isPending}
+                        onClick={() =>
+                          renameMut.mutate({
+                            oldName: spk.name,
+                            newName: s.name,
+                            save: spk.has_embedding,
+                          })
+                        }
+                        className="rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent transition-colors hover:bg-accent/20"
+                      >
+                        {s.name} ({s.score_pct}%)
+                      </button>
+                    ))}
+                  </div>
                 )}
 
                 {isEditing ? (
@@ -199,17 +277,31 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                     </div>
                   </form>
                 ) : (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setEditing(spk.name);
-                      setDraftName(spk.name);
-                      setSaveVoice(!spk.in_voice_db && spk.has_embedding);
-                    }}
-                    className="mt-2 text-[11px] font-medium text-accent hover:underline"
-                  >
-                    Переименовать или объединить
-                  </button>
+                  <div className="mt-2 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditing(spk.name);
+                        setDraftName(spk.name);
+                        setSaveVoice(!spk.in_voice_db && spk.has_embedding);
+                      }}
+                      className="text-[11px] font-medium text-accent hover:underline"
+                    >
+                      Переименовать или объединить
+                    </button>
+                    {spk.segment_count >= 2 && (
+                      <button
+                        type="button"
+                        disabled={splitMut.isPending}
+                        title="Разделить реплики этого спикера на два голоса"
+                        onClick={() => splitMut.mutate(spk.name)}
+                        className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
+                      >
+                        <Scissors className="h-3 w-3" />
+                        Разделить
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
             );

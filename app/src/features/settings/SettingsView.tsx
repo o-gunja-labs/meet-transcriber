@@ -21,6 +21,7 @@ import { useUiStore, type SettingsSection } from "../../lib/store";
 import type { BootstrapPayload, Settings, UpdateInfo } from "../../lib/types";
 import { AiSettings } from "./AiSettings";
 import { AudioSettings } from "./AudioSettings";
+import { CategoriesGroupsCard } from "./CategoriesGroupsCard";
 import { RecognitionSettings } from "./RecognitionSettings";
 
 interface Props {
@@ -66,7 +67,7 @@ const SECTIONS: {
     id: "export",
     title: "Экспорт и интеграции",
     icon: FolderOutput,
-    keywords: ["obsidian", "база знаний", "шаблон", "jira", "субтитры", "аудио", "имена файлов"],
+    keywords: ["obsidian", "база знаний", "шаблон", "jira", "субтитры", "аудио", "имена файлов", "категории", "группы"],
   },
   {
     id: "system",
@@ -518,6 +519,8 @@ export function SettingsView({
                   />
                 </SettingRow>
               </SettingCard>
+
+              <CategoriesGroupsCard />
             </>
           )}
 

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Spinner } from "./components/ui/spinner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -33,6 +33,8 @@ export function App() {
   const selectRecording = useUiStore((s) => s.selectRecording);
   const searchQuery = useUiStore((s) => s.searchQuery);
   const categoryFilter = useUiStore((s) => s.categoryFilter);
+  const groupFilter = useUiStore((s) => s.groupFilter);
+  const periodFilter = useUiStore((s) => s.periodFilter);
   const speakerFilter = useUiStore((s) => s.speakerFilter);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
 
@@ -55,18 +57,36 @@ export function App() {
     staleTime: 60_000,
   });
 
-  const { data: recordings = [], isLoading: listLoading } = useQuery({
-    queryKey: ["recordings", searchQuery, categoryFilter, speakerFilter],
+  const { data: rawRecordings = [], isLoading: listLoading } = useQuery({
+    queryKey: ["recordings", searchQuery, categoryFilter, groupFilter, speakerFilter],
     queryFn: () =>
       api.listRecordings({
         q: searchQuery.trim() || null,
         category_id: categoryFilter,
+        group_id: groupFilter,
         speaker: speakerFilter,
         limit: 500,
       }),
     enabled: Boolean(bootstrap),
     staleTime: 15_000,
   });
+
+  const recordings = useMemo(() => {
+    if (periodFilter === "all") return rawRecordings;
+    const now = Date.now();
+    const startOfToday = new Date();
+    startOfToday.setHours(0, 0, 0, 0);
+    const cutoff =
+      periodFilter === "today"
+        ? startOfToday.getTime()
+        : periodFilter === "7d"
+          ? now - 7 * 86400 * 1000
+          : now - 30 * 86400 * 1000;
+    return rawRecordings.filter((r) => {
+      const ts = Date.parse(r.started_at);
+      return Number.isNaN(ts) || ts >= cutoff;
+    });
+  }, [periodFilter, rawRecordings]);
 
   // Подписка на живые события бэкенда (прогресс ML-задач, загрузки моделей, обновления архива)
   useEffect(() => {

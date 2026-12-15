@@ -30,13 +30,18 @@ pub struct JobInfo {
     pub error: Option<String>,
 }
 
+enum QueuedTaskKind {
+    Transcribe(TranscribeOptions),
+    Rediarize { voice_threshold: f32 },
+}
+
 struct QueuedTask {
     job_id: String,
     recording_id: String,
     recording_dir: PathBuf,
     voices_dir: PathBuf,
     models_dir: PathBuf,
-    options: TranscribeOptions,
+    kind: QueuedTaskKind,
 }
 
 #[derive(Clone)]
@@ -92,79 +97,111 @@ impl JobManager {
                     }
                     let engine = cached_engine.as_mut().unwrap();
 
+                    let is_rediarize = matches!(task.kind, QueuedTaskKind::Rediarize { .. });
                     update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
                         j.status = "running".into();
                         j.stage = "load".into();
                         j.percent = 2;
-                        j.message = "Запускаю расшифровку…".into();
+                        j.message = if is_rediarize {
+                            "Запускаю переразделение спикеров…".into()
+                        } else {
+                            "Запускаю расшифровку…".into()
+                        };
                     });
 
-                    let res = engine.transcribe_recording(
-                        &task.recording_dir,
-                        &task.voices_dir,
-                        &task.options,
-                        |p| {
-                            update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
-                                j.stage = p.stage.clone();
-                                j.percent = p.percent;
-                                j.message = p.message.clone();
-                            });
-                            if p.text_ready {
-                                if let Ok(rules) = std::fs::read_to_string(
-                                task.models_dir
-                                    .parent()
-                                    .unwrap_or(&task.models_dir)
-                                    .join("replacements.json"),
-                            )
-                            .and_then(|s| {
-                                serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
-                                    .map_err(std::io::Error::other)
-                            }) {
-                                crate::system::apply_replacements_to_folder(
-                                    &task.recording_dir,
-                                    &rules,
-                                );
-                            }
-                            let _ = store.reindex_id(&task.recording_id);
-                                emit_event(&app_bg, "library:updated", &task.recording_id);
-                            }
-                        },
-                    );
+                    let res = match &task.kind {
+                        QueuedTaskKind::Transcribe(opts) => engine.transcribe_recording(
+                            &task.recording_dir,
+                            &task.voices_dir,
+                            opts,
+                            |p| {
+                                update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                                    j.stage = p.stage.clone();
+                                    j.percent = p.percent;
+                                    j.message = p.message.clone();
+                                });
+                                if p.text_ready {
+                                    if let Ok(rules) = std::fs::read_to_string(
+                                        task.models_dir
+                                            .parent()
+                                            .unwrap_or(&task.models_dir)
+                                            .join("replacements.json"),
+                                    )
+                                    .and_then(|s| {
+                                        serde_json::from_str::<Vec<crate::system::ReplacementRule>>(
+                                            &s,
+                                        )
+                                        .map_err(std::io::Error::other)
+                                    }) {
+                                        crate::system::apply_replacements_to_folder(
+                                            &task.recording_dir,
+                                            &rules,
+                                        );
+                                    }
+                                    let _ = store.reindex_id(&task.recording_id);
+                                    emit_event(&app_bg, "library:updated", &task.recording_id);
+                                }
+                            },
+                        ),
+                        QueuedTaskKind::Rediarize { voice_threshold } => engine.rediarize_recording(
+                            &task.recording_dir,
+                            &task.voices_dir,
+                            *voice_threshold,
+                            |p| {
+                                update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                                    j.stage = p.stage.clone();
+                                    j.percent = p.percent;
+                                    j.message = p.message.clone();
+                                });
+                            },
+                        ),
+                    };
 
                     match res {
                         Ok(stats) => {
-                            if let Ok(rules) = std::fs::read_to_string(
-                                task.models_dir
-                                    .parent()
-                                    .unwrap_or(&task.models_dir)
-                                    .join("replacements.json"),
-                            )
-                            .and_then(|s| {
-                                serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
-                                    .map_err(std::io::Error::other)
-                            }) {
-                                crate::system::apply_replacements_to_folder(
-                                    &task.recording_dir,
-                                    &rules,
-                                );
+                            if !is_rediarize {
+                                if let Ok(rules) = std::fs::read_to_string(
+                                    task.models_dir
+                                        .parent()
+                                        .unwrap_or(&task.models_dir)
+                                        .join("replacements.json"),
+                                )
+                                .and_then(|s| {
+                                    serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
+                                        .map_err(std::io::Error::other)
+                                }) {
+                                    crate::system::apply_replacements_to_folder(
+                                        &task.recording_dir,
+                                        &rules,
+                                    );
+                                }
                             }
                             let _ = store.reindex_id(&task.recording_id);
                             update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
                                 j.status = "done".into();
                                 j.stage = "done".into();
                                 j.percent = 100;
-                                j.message = format!(
-                                    "Готово за {:.1} с ({} реплик)",
-                                    stats.total_s, stats.segments_count
-                                );
+                                j.message = if is_rediarize {
+                                    format!(
+                                        "Спикеры обновлены за {:.1} с ({} спикеров)",
+                                        stats.total_s,
+                                        stats.speakers.len()
+                                    )
+                                } else {
+                                    format!(
+                                        "Готово за {:.1} с ({} реплик)",
+                                        stats.total_s, stats.segments_count
+                                    )
+                                };
                             });
                             emit_event(&app_bg, "library:updated", &task.recording_id);
 
-                            // Пост-обработка через ИИ в фоновом потоке (не держит очередь ML)
+                            // Пост-обработка через ИИ в фоновом потоке (только после полной расшифровки)
                             let llm_settings = settings.read().unwrap().llm.clone();
-                            if llm_settings.auto_summary
-                                || llm_settings.auto_analysis
-                                || llm_settings.auto_title
+                            if !is_rediarize
+                                && (llm_settings.auto_summary
+                                    || llm_settings.auto_analysis
+                                    || llm_settings.auto_title)
                             {
                                 let folder = task.recording_dir.clone();
                                 let rec_id = task.recording_id.clone();
@@ -275,7 +312,54 @@ impl JobManager {
                 recording_dir,
                 voices_dir: settings.voices_dir(paths),
                 models_dir: settings.models_dir(paths),
-                options,
+                kind: QueuedTaskKind::Transcribe(options),
+            })
+            .map_err(|e| format!("Очередь ML недоступна: {e}"))?;
+
+        Ok(info)
+    }
+
+    pub fn enqueue_rediarize(
+        &self,
+        recording_id: String,
+        recording_dir: PathBuf,
+        paths: &AppPaths,
+        settings: &Settings,
+    ) -> Result<JobInfo, String> {
+        {
+            let guard = self.jobs.lock().unwrap();
+            if let Some(existing) = guard
+                .values()
+                .find(|j| j.recording_id == recording_id && (j.status == "queued" || j.status == "running"))
+            {
+                return Ok(existing.clone());
+            }
+        }
+
+        let job_id = Uuid::new_v4().simple().to_string();
+        let info = JobInfo {
+            id: job_id.clone(),
+            recording_id: recording_id.clone(),
+            kind: "rediarize".into(),
+            status: "queued".into(),
+            stage: "queued".into(),
+            percent: 0,
+            message: "В очереди на переразделение спикеров…".into(),
+            error: None,
+        };
+        self.jobs.lock().unwrap().insert(job_id.clone(), info.clone());
+        emit_event(&self.app, "job:updated", &info);
+
+        self.tx
+            .send(QueuedTask {
+                job_id,
+                recording_id,
+                recording_dir,
+                voices_dir: settings.voices_dir(paths),
+                models_dir: settings.models_dir(paths),
+                kind: QueuedTaskKind::Rediarize {
+                    voice_threshold: settings.asr.voice_threshold,
+                },
             })
             .map_err(|e| format!("Очередь ML недоступна: {e}"))?;
 

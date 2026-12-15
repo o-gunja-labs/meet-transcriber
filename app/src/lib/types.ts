@@ -310,6 +310,11 @@ export interface ProviderInfo {
   hint: string;
 }
 
+export interface VoiceSuggestion {
+  name: string;
+  score_pct: number;
+}
+
 export interface SpeakerStats {
   name: string;
   segment_count: number;
@@ -318,6 +323,7 @@ export interface SpeakerStats {
   sample_quote: string;
   has_embedding: boolean;
   in_voice_db: boolean;
+  suggestions?: VoiceSuggestion[];
 }
 
 export interface SpeakerPanelData {
@@ -390,4 +396,22 @@ export interface UpdateInfo {
   url: string | null;
   notes: string | null;
   error: string | null;
+}
+
+export interface CategoryDef {
+  id: string;
+  label: string;
+  color: string | null;
+}
+
+export interface GroupDef {
+  id: string;
+  name: string;
+  color: string | null;
+}
+
+export interface SplitSpeakerResult {
+  name_a: string;
+  name_b: string;
+  moved: number;
 }
