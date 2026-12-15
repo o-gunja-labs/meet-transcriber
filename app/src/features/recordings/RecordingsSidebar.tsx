@@ -4,11 +4,13 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckCircle2,
   Filter,
+  Plus,
   Search,
   Sparkles,
   Upload,
   X,
 } from "lucide-react";
+import { api } from "../../lib/ipc";
 import {
   categoryLabel,
   formatDateTime,
@@ -113,20 +115,35 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               </span>
             )}
           </div>
-          <Button
-            size="sm"
-            variant={filtersOpen || activeFiltersCount > 0 ? "secondary" : "ghost"}
-            className="h-7 gap-1.5 rounded-lg px-2 text-xs"
-            onPress={() => setFiltersOpen((v) => !v)}
-          >
-            <Filter className="h-3.5 w-3.5" />
-            Фильтры
-            {activeFiltersCount > 0 && (
-              <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-accent-foreground">
-                {activeFiltersCount}
-              </span>
-            )}
-          </Button>
+          <div className="flex items-center gap-1">
+            <Button
+              isIconOnly
+              size="sm"
+              variant="ghost"
+              aria-label="Импортировать аудиофайл"
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              onPress={async () => {
+                const imported = await api.pickAndImportAudio();
+                if (imported) selectRecording(imported.id);
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+            </Button>
+            <Button
+              size="sm"
+              variant={filtersOpen || activeFiltersCount > 0 ? "secondary" : "ghost"}
+              className="h-7 gap-1.5 rounded-lg px-2 text-xs"
+              onPress={() => setFiltersOpen((v) => !v)}
+            >
+              <Filter className="h-3.5 w-3.5" />
+              Фильтры
+              {activeFiltersCount > 0 && (
+                <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[10px] font-semibold text-accent-foreground">
+                  {activeFiltersCount}
+                </span>
+              )}
+            </Button>
+          </div>
         </div>
 
         {/* Поиск по SQLite FTS5 */}

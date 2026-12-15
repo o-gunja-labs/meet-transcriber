@@ -1,8 +1,10 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   BootstrapPayload,
+  JobInfo,
   LibraryQuery,
   LibraryStats,
+  ModelStatus,
   RecordingDetail,
   RecordingSummary,
   Settings,
@@ -35,6 +37,16 @@ export const api = {
   openInFolder: (id: string) => invoke<void>("open_in_folder", { id }),
   openInTerminal: (id: string) => invoke<void>("open_in_terminal", { id }),
   openConfigFile: () => invoke<void>("open_config_file"),
+  listModels: () => invoke<ModelStatus[]>("list_models"),
+  downloadModel: (id: string) => invoke<void>("download_model", { id }),
+  downloadDefaultModels: () => invoke<void>("download_default_models"),
+  transcribeRecording: (id: string) =>
+    invoke<JobInfo>("transcribe_recording", { id }),
+  importAudioFile: (path: string, transcribe = true) =>
+    invoke<RecordingSummary>("import_audio_file", { path, transcribe }),
+  pickAndImportAudio: () =>
+    invoke<RecordingSummary | null>("pick_and_import_audio"),
+  listJobs: () => invoke<JobInfo[]>("list_jobs"),
 };
 
 export function audioUrl(

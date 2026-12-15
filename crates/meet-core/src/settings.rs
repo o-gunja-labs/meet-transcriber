@@ -85,6 +85,10 @@ pub struct RecordingSettings {
     /// macOS: "process_tap" | "screencapturekit"
     pub mac_capture: String,
     pub skip_bluetooth_mic: bool,
+    /// Частота дискретизации записи (48000 Гц Fullband по умолчанию в 1.0)
+    pub sample_rate: u32,
+    /// Битрейт Opus на дорожку, кбит/с (64 кбит/с студийный голос по умолчанию в 1.0)
+    pub opus_bitrate_kbps: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -99,6 +103,8 @@ impl Default for RecordingSettings {
             sys_device: None,
             mac_capture: "process_tap".to_string(),
             skip_bluetooth_mic: true,
+            sample_rate: 48_000,
+            opus_bitrate_kbps: 64,
             extra: Map::new(),
         }
     }

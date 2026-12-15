@@ -13,6 +13,7 @@ import {
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type { BootstrapPayload, Settings } from "../../lib/types";
+import { ModelsCatalog } from "./ModelsCatalog";
 
 interface Props {
   bootstrap: BootstrapPayload;
@@ -338,6 +339,13 @@ export function SettingsView({
                   />
                 </SettingRow>
               </SettingCard>
+
+              <section className="space-y-2">
+                <h3 className="px-1 text-xs font-semibold text-muted">
+                  Модели речи и спикеров на компьютере
+                </h3>
+                <ModelsCatalog />
+              </section>
             </>
           )}
 

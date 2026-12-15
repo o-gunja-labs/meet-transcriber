@@ -11,5 +11,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 meet-core.workspace = true
+meet-ml.workspace = true
 meet-store.workspace = true
+serde.workspace = true
 serde_json.workspace = true

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Spinner } from "@heroui/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { FileText } from "lucide-react";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
@@ -10,7 +11,9 @@ import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
 import { SettingsView } from "./features/settings/SettingsView";
 import { VoicesView } from "./features/voices/VoicesView";
 import { api } from "./lib/ipc";
+import { useJobsStore } from "./lib/jobsStore";
 import { useUiStore } from "./lib/store";
+import type { DownloadProgress, JobInfo } from "./lib/types";
 
 export function App() {
   const qc = useQueryClient();
@@ -52,6 +55,53 @@ export function App() {
     enabled: Boolean(bootstrap),
     staleTime: 15_000,
   });
+
+  // Подписка на живые события бэкенда (прогресс ML-задач, загрузки моделей, обновления архива)
+  useEffect(() => {
+    const cleanups: (() => void)[] = [];
+    let cancelled = false;
+
+    const sub = async () => {
+      try {
+        const u1 = await listen<JobInfo>("job:updated", (e) => {
+          useJobsStore.getState().upsertJob(e.payload);
+        });
+        const u2 = await listen<DownloadProgress>("model:progress", (e) => {
+          if (e.payload.stage === "done") {
+            useJobsStore.getState().clearDownload(e.payload.model_id);
+          } else {
+            useJobsStore.getState().setDownload(e.payload);
+          }
+        });
+        const u3 = await listen<string>("models:updated", (e) => {
+          useJobsStore.getState().clearDownload(e.payload);
+          qc.invalidateQueries({ queryKey: ["models"] });
+        });
+        const u4 = await listen<string>("library:updated", (e) => {
+          qc.invalidateQueries({ queryKey: ["recordings"] });
+          if (e.payload) {
+            qc.invalidateQueries({ queryKey: ["recording-detail", e.payload] });
+          }
+        });
+        if (cancelled) {
+          u1();
+          u2();
+          u3();
+          u4();
+        } else {
+          cleanups.push(u1, u2, u3, u4);
+        }
+      } catch {
+        // В браузерном preview вне Tauri событий нет
+      }
+    };
+    sub();
+
+    return () => {
+      cancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, [qc]);
 
   // Автовыбор первой встречи при открытии
   useEffect(() => {

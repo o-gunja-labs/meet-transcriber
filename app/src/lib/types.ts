@@ -213,3 +213,32 @@ export interface LibraryQuery {
   limit?: number;
   offset?: number;
 }
+
+export interface ModelStatus {
+  id: string;
+  title: string;
+  group: "asr" | "diarization" | "vad" | string;
+  description: string;
+  size_mb: number;
+  required: boolean;
+  installed: boolean;
+  disk_bytes: number;
+}
+
+export interface DownloadProgress {
+  model_id: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  stage: "downloading" | "extracting" | "done" | string;
+}
+
+export interface JobInfo {
+  id: string;
+  recording_id: string;
+  kind: string;
+  status: "queued" | "running" | "done" | "failed" | string;
+  stage: string;
+  percent: number;
+  message: string;
+  error: string | null;
+}

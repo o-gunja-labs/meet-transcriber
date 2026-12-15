@@ -10,6 +10,7 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 axum.workspace = true
 meet-core.workspace = true
+meet-ml.workspace = true
 meet-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

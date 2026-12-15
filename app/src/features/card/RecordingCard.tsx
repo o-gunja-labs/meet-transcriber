@@ -9,6 +9,7 @@ import {
   FolderOpen,
   MessageSquare,
   Pencil,
+  RefreshCw,
   Sparkles,
   Terminal,
 } from "lucide-react";
@@ -22,6 +23,7 @@ import {
   speakerBadgeClass,
 } from "../../lib/format";
 import { api } from "../../lib/ipc";
+import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/store";
 import type { Chapter, Segment } from "../../lib/types";
 import { AudioPlayer } from "./AudioPlayer";
@@ -44,6 +46,14 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const activeJob = useJobsStore((s) => s.jobs[recordingId]);
+  const isJobRunning =
+    activeJob?.status === "queued" || activeJob?.status === "running";
+
+  const transcribeMut = useMutation({
+    mutationFn: () => api.transcribeRecording(recordingId),
+    onSuccess: (job) => useJobsStore.getState().upsertJob(job),
+  });
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: ["recording-detail", recordingId],
@@ -253,6 +263,18 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {summary.has_audio && (
+              <Button
+                size="sm"
+                variant={summary.has_transcript ? "ghost" : "primary"}
+                isDisabled={isJobRunning || transcribeMut.isPending}
+                className="h-8 gap-1.5 rounded-xl px-3 text-xs"
+                onPress={() => transcribeMut.mutate()}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
+                {summary.has_transcript ? "Перерасшифровать" : "Расшифровать"}
+              </Button>
+            )}
             <Button
               size="sm"
               variant="secondary"
@@ -273,6 +295,36 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             </Button>
           </div>
         </div>
+
+        {/* Живая полоса прогресса расшифровки */}
+        {activeJob && (isJobRunning || activeJob.status === "failed") && (
+          <div className="space-y-1.5 rounded-xl bg-surface-secondary/70 px-3.5 py-2.5 text-xs">
+            <div className="flex items-center justify-between gap-2">
+              <span
+                className={
+                  activeJob.status === "failed"
+                    ? "font-medium text-danger"
+                    : "font-medium text-foreground"
+                }
+              >
+                {activeJob.message}
+              </span>
+              {isJobRunning && (
+                <span className="font-mono tabular-nums text-muted">
+                  {activeJob.percent}%
+                </span>
+              )}
+            </div>
+            {isJobRunning && (
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-tertiary">
+                <div
+                  style={{ width: `${activeJob.percent}%` }}
+                  className="h-full rounded-full bg-accent transition-all duration-300"
+                />
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Плеер */}
         {summary.has_audio && (

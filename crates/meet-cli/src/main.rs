@@ -1,22 +1,30 @@
-//! CLI-утилита `meet` (полная версия на Этапе 5; уже умеет индексировать и искать архив 0.6.x).
+//! CLI-утилита `meet`: индексация, поиск, управление моделями ONNX,
+//! расшифровка и изолированный воркер `meet ml-worker --stdio`.
 
 use anyhow::Result;
 use meet_core::{AppPaths, LibraryQuery, Settings};
+use meet_ml::models::{MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34};
+use meet_ml::{MlEngine, TranscribeOptions};
 use meet_store::Store;
+use serde::{Deserialize, Serialize};
+use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let paths = AppPaths::discover();
     let settings = Settings::load(&paths);
-    let store = Store::open(&paths, &settings)?;
+    let models_dir = settings.models_dir(&paths);
 
     match args.get(1).map(String::as_str) {
         Some("index") | None => {
+            let store = Store::open(&paths, &settings)?;
             let stats = store.sync()?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
         Some("search") => {
             let q = args.get(2).cloned().unwrap_or_default();
+            let store = Store::open(&paths, &settings)?;
             store.sync()?;
             let hits = store.list_recordings(&LibraryQuery {
                 q: Some(q),
@@ -26,13 +34,138 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&hits)?);
         }
         Some("voices") => {
+            let store = Store::open(&paths, &settings)?;
             let voices = store.list_voices()?;
             println!("{}", serde_json::to_string_pretty(&voices)?);
         }
+        Some("models") => {
+            let engine = MlEngine::new(&models_dir);
+            println!("{}", serde_json::to_string_pretty(&engine.list_models())?);
+        }
+        Some("download") => {
+            let target = args.get(2).map(String::as_str).unwrap_or("default");
+            let engine = MlEngine::new(&models_dir);
+            let ids: Vec<&str> = if target == "default" {
+                vec![
+                    MODEL_SILERO_VAD,
+                    MODEL_GIGAAM_V4,
+                    MODEL_PYANNOTE_SEG,
+                    MODEL_WESPEAKER_R34,
+                ]
+            } else {
+                vec![target]
+            };
+            for id in ids {
+                eprintln!("Скачиваю {id}…");
+                engine.download_model(id, |p| {
+                    let pct = (p.downloaded_bytes * 100)
+                        .checked_div(p.total_bytes)
+                        .unwrap_or(0);
+                    eprint!("\r  {}: {} ({}%)", p.model_id, p.stage, pct);
+                    let _ = io::stderr().flush();
+                })?;
+                eprintln!();
+            }
+            println!("Готово: {}", models_dir.display());
+        }
+        Some("transcribe") => {
+            let folder = PathBuf::from(
+                args.get(2)
+                    .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
+            );
+            let mut engine = MlEngine::new(&models_dir);
+            let opts = TranscribeOptions {
+                preset: settings.asr.preset.clone(),
+                language: settings.asr.language.clone(),
+                owner_name: settings.asr.owner_name.clone(),
+                voice_threshold: settings.asr.voice_threshold,
+                mic_dedupe: settings.asr.mic_dedupe,
+                hotwords: None,
+                skip_diarization: args.iter().any(|a| a == "--no-diarize"),
+            };
+            let voices_dir = settings.voices_dir(&paths);
+            let stats = engine.transcribe_recording(&folder, &voices_dir, &opts, |p| {
+                eprintln!("[{:3}%] ({}) {}", p.percent, p.stage, p.message);
+            })?;
+            println!("{}", serde_json::to_string_pretty(&stats)?);
+        }
+        Some("ml-worker") => {
+            run_ml_worker(&models_dir)?;
+        }
         Some(cmd) => {
-            eprintln!("Неизвестная команда: {cmd}. Доступны: index, search <запрос>, voices");
+            eprintln!(
+                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, ml-worker"
+            );
             std::process::exit(2);
         }
     }
     Ok(())
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+enum WorkerRequest {
+    Transcribe {
+        recording_dir: String,
+        voices_dir: String,
+        options: TranscribeOptions,
+    },
+    Shutdown,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum WorkerEvent {
+    Progress(meet_ml::ProgressUpdate),
+    Done(meet_ml::TranscribeStats),
+    Error { message: String },
+}
+
+fn run_ml_worker(models_dir: &PathBuf) -> Result<()> {
+    let mut engine = MlEngine::new(models_dir);
+    let stdin = io::stdin();
+    let mut stdout = io::stdout();
+
+    for line in stdin.lock().lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: WorkerRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(e) => {
+                emit(&mut stdout, &WorkerEvent::Error { message: e.to_string() })?;
+                continue;
+            }
+        };
+        match req {
+            WorkerRequest::Shutdown => break,
+            WorkerRequest::Transcribe {
+                recording_dir,
+                voices_dir,
+                options,
+            } => {
+                let res = engine.transcribe_recording(
+                    &PathBuf::from(recording_dir),
+                    &PathBuf::from(voices_dir),
+                    &options,
+                    |p| {
+                        let _ = emit(&mut stdout, &WorkerEvent::Progress(p));
+                    },
+                );
+                match res {
+                    Ok(stats) => emit(&mut stdout, &WorkerEvent::Done(stats))?,
+                    Err(e) => emit(&mut stdout, &WorkerEvent::Error { message: e.to_string() })?,
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit(stdout: &mut io::Stdout, ev: &WorkerEvent) -> io::Result<()> {
+    let s = serde_json::to_string(ev).unwrap_or_default();
+    writeln!(stdout, "{s}")?;
+    stdout.flush()
 }

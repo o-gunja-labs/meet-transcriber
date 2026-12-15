@@ -188,6 +188,54 @@ impl Store {
         self.reindex_one(&dir)
     }
 
+    pub fn reindex_id(&self, id: &str) -> StoreResult<RecordingSummary> {
+        let dir = self.recording_dir(id)?;
+        self.reindex_one(&dir)
+    }
+
+    /// Импортировать внешний аудиофайл в новую папку записи и сразу добавить в SQLite-индекс.
+    pub fn import_audio_file(&self, src_path: &Path) -> StoreResult<RecordingSummary> {
+        if !src_path.is_file() {
+            return Err(StoreError::NotFound(src_path.display().to_string()));
+        }
+        let ext = src_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("wav")
+            .to_ascii_lowercase();
+        let stem = src_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Импорт")
+            .trim()
+            .to_string();
+
+        fs::create_dir_all(&self.recordings_dir)?;
+        let now = chrono::Local::now();
+        let base_id = format!("{}_import", now.format("%Y-%m-%d_%H-%M"));
+        let mut id = base_id.clone();
+        let mut suffix = 2usize;
+        while self.recordings_dir.join(&id).exists() {
+            id = format!("{base_id}_{suffix}");
+            suffix += 1;
+        }
+
+        let dest_dir = self.recordings_dir.join(&id);
+        fs::create_dir_all(&dest_dir)?;
+        fs::copy(src_path, dest_dir.join(format!("source.{ext}")))?;
+
+        let meta = meet_core::RecordingMeta {
+            title: Some(stem),
+            title_source: Some("user".into()),
+            source: Some("import".into()),
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec_pretty(&meta)?;
+        write_atomic(&dest_dir.join("meta.json"), &bytes)?;
+
+        self.reindex_one(&dest_dir)
+    }
+
     fn reindex_one(&self, dir: &Path) -> StoreResult<RecordingSummary> {
         let scanned = reader::scan_recording(dir)
             .ok_or_else(|| StoreError::NotFound(dir.display().to_string()))?;

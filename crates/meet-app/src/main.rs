@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod commands;
+mod jobs;
 mod media;
 
 use commands::AppState;
+use jobs::JobManager;
 use meet_core::{AppPaths, Settings};
 use meet_store::Store;
 use std::sync::{Arc, RwLock};
@@ -21,10 +23,12 @@ fn main() {
 
     let paths = AppPaths::discover();
     let _ = paths.ensure_base_dirs();
-    let settings = Settings::load(&paths);
+    let settings = Arc::new(RwLock::new(Settings::load(&paths)));
     let store = Arc::new(
-        Store::open(&paths, &settings).expect("Не удалось открыть SQLite-индекс Meet"),
+        Store::open(&paths, &settings.read().unwrap())
+            .expect("Не удалось открыть SQLite-индекс Meet"),
     );
+    let jobs = JobManager::start(store.clone(), settings.clone());
 
     let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
     let media_srv = rt
@@ -36,8 +40,9 @@ fn main() {
 
     let app_state = AppState {
         paths,
-        settings: RwLock::new(settings),
+        settings,
         store,
+        jobs,
         media_port: media_srv.port,
         media_token: media_srv.token,
     };
@@ -70,8 +75,16 @@ fn main() {
             commands::open_in_folder,
             commands::open_in_terminal,
             commands::open_config_file,
+            commands::list_models,
+            commands::download_model,
+            commands::download_default_models,
+            commands::transcribe_recording,
+            commands::import_audio_file,
+            commands::pick_and_import_audio,
+            commands::list_jobs,
         ])
         .setup(|app| {
+            app.state::<AppState>().jobs.attach_app(app.handle().clone());
             create_main_window(app.handle())?;
             setup_tray(app.handle())?;
             Ok(())

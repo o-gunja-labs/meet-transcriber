@@ -1,20 +1,24 @@
 //! Типизированные команды Tauri IPC для фронтенда Meet 1.0.
 
+use crate::jobs::{JobInfo, JobManager};
 use meet_core::{
     AppPaths, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary, Settings, VoiceProfile,
 };
+use meet_ml::models::ModelStatus;
 use meet_store::Store;
 use serde::Serialize;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
 use tauri::{AppHandle, Emitter, State};
+use tauri_plugin_dialog::DialogExt;
 
 pub struct AppState {
     pub paths: AppPaths,
-    pub settings: RwLock<Settings>,
+    pub settings: Arc<RwLock<Settings>>,
     pub store: Arc<Store>,
+    pub jobs: JobManager,
     pub media_port: u16,
     pub media_token: String,
 }
@@ -185,6 +189,98 @@ pub fn open_in_terminal(state: State<'_, AppState>, id: String) -> Result<(), St
 #[tauri::command]
 pub fn open_config_file(state: State<'_, AppState>) -> Result<(), String> {
     reveal_path(&state.paths.config_path())
+}
+
+#[tauri::command]
+pub fn list_models(state: State<'_, AppState>) -> Vec<ModelStatus> {
+    let settings = state.settings.read().unwrap();
+    state.jobs.list_models(&state.paths, &settings)
+}
+
+#[tauri::command]
+pub fn download_model(state: State<'_, AppState>, id: String) {
+    let models_dir = state.settings.read().unwrap().models_dir(&state.paths);
+    state.jobs.start_download_models(models_dir, vec![id]);
+}
+
+#[tauri::command]
+pub fn download_default_models(state: State<'_, AppState>) {
+    let models_dir = state.settings.read().unwrap().models_dir(&state.paths);
+    state
+        .jobs
+        .start_download_models(models_dir, JobManager::default_model_ids());
+}
+
+#[tauri::command]
+pub fn transcribe_recording(state: State<'_, AppState>, id: String) -> Result<JobInfo, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let settings = state.settings.read().unwrap().clone();
+    state
+        .jobs
+        .enqueue_transcribe(id, dir, &state.paths, &settings)
+}
+
+#[tauri::command]
+pub fn import_audio_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+    transcribe: Option<bool>,
+) -> Result<RecordingSummary, String> {
+    let summary = state
+        .store
+        .import_audio_file(&PathBuf::from(path))
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", &summary.id);
+    if transcribe.unwrap_or(true) {
+        let dir = state
+            .store
+            .recording_dir(&summary.id)
+            .map_err(|e| e.to_string())?;
+        let settings = state.settings.read().unwrap().clone();
+        let _ = state
+            .jobs
+            .enqueue_transcribe(summary.id.clone(), dir, &state.paths, &settings);
+    }
+    Ok(summary)
+}
+
+#[tauri::command]
+pub fn list_jobs(state: State<'_, AppState>) -> Vec<JobInfo> {
+    state.jobs.list_jobs()
+}
+
+#[tauri::command]
+pub fn pick_and_import_audio(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<RecordingSummary>, String> {
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(
+            "Аудиофайлы",
+            &["opus", "wav", "mp3", "m4a", "ogg", "flac"],
+        )
+        .blocking_pick_file();
+    let Some(file_path) = picked else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|e| format!("Некорректный путь файла: {e}"))?;
+    let summary = state
+        .store
+        .import_audio_file(&path)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", &summary.id);
+    if let Ok(dir) = state.store.recording_dir(&summary.id) {
+        let settings = state.settings.read().unwrap().clone();
+        let _ = state
+            .jobs
+            .enqueue_transcribe(summary.id.clone(), dir, &state.paths, &settings);
+    }
+    Ok(Some(summary))
 }
 
 fn current_platform() -> &'static str {

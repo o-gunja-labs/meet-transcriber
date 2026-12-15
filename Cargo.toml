@@ -18,11 +18,17 @@ license = "Apache-2.0"
 [workspace.dependencies]
 anyhow = "1"
 axum = "0.8"
+bzip2 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "6"
+hound = "3.5"
+opus-pure = "0.2"
 rusqlite = { version = "0.33", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sherpa-onnx = "2.0.4"
+symphonia = { version = "0.5", features = ["mp3", "aac", "isomp4", "flac", "pcm", "wav", "ogg", "vorbis"] }
+tar = "0.4"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
@@ -31,9 +37,11 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
+ureq = "3"
 uuid = { version = "1", features = ["v4"] }
 
 meet-core = { path = "crates/meet-core" }
+meet-ml = { path = "crates/meet-ml" }
 meet-store = { path = "crates/meet-store" }
 
 [profile.release]
