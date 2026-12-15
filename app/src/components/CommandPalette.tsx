@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Settings as SettingsIcon,
+  ShieldCheck,
   Sparkles,
   Square,
   Sun,
@@ -22,6 +23,7 @@ import { useUiStore } from "../lib/store";
 interface Props {
   onToggleTheme: () => void;
   onSync: () => void;
+  onOpenTerms?: () => void;
   onToggleRecord: () => void;
   isDark: boolean;
 }
@@ -29,6 +31,7 @@ interface Props {
 export function CommandPalette({
   onToggleTheme,
   onSync,
+  onOpenTerms,
   onToggleRecord,
   isDark,
 }: Props) {
@@ -115,8 +118,19 @@ export function CommandPalette({
         icon: RefreshCw,
         run: onSync,
       },
+      ...(onOpenTerms
+        ? [
+            {
+              id: "act-terms",
+              label: "Условия использования и приватность",
+              shortcut: null,
+              icon: ShieldCheck,
+              run: onOpenTerms,
+            },
+          ]
+        : []),
     ],
-    [isDark, isRecording, onSync, onToggleRecord, onToggleTheme, selectRecording, selectedId, setSection],
+    [isDark, isRecording, onOpenTerms, onSync, onToggleRecord, onToggleTheme, selectRecording, selectedId, setSection],
   );
 
   const filteredActions = useMemo(() => {

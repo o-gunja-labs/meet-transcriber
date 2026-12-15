@@ -8,6 +8,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FirstRunWizard } from "./components/FirstRunWizard";
 import { RecordingBar } from "./components/RecordingBar";
+import { TermsDialog } from "./components/TermsDialog";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { LibraryHome } from "./features/recordings/LibraryHome";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
@@ -47,6 +48,7 @@ export function App() {
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
+  const [termsOpen, setTermsOpen] = useState(false);
 
   useEffect(() => {
     if (!toast) return;
@@ -391,6 +393,7 @@ export function App() {
                       recordingId={selectedId}
                       mediaPort={bootstrap.media_port}
                       mediaToken={bootstrap.media_token}
+                      voiceThreshold={bootstrap.settings.asr.voice_threshold}
                     />
                   ) : (
                     <LibraryHome
@@ -432,9 +435,16 @@ export function App() {
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           onSync={() => syncMut.mutate()}
+          onOpenTerms={() => setTermsOpen(true)}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
           }}
+        />
+
+        <TermsDialog
+          open={termsOpen}
+          acceptedDate={bootstrap.settings.ui.terms_accepted}
+          onOpenChange={setTermsOpen}
         />
 
         <FirstRunWizard
@@ -445,6 +455,7 @@ export function App() {
               bootstrap.stats.total_recordings === 0)
           }
           isMac={isMac}
+          onOpenTerms={() => setTermsOpen(true)}
           onFinish={() => {
             setWizardManualOpen(false);
             patchSettingsMut.mutate({

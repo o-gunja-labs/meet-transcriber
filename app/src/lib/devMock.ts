@@ -550,16 +550,19 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
 
     case "merge_recordings": {
       const ids = (args?.ids as string[]) ?? [];
+      const keepOriginals = args?.keepOriginals !== false;
       const first = recordings.find((r) => ids.includes(r.id)) ?? recordings[0];
       const merged: RecordingSummary = {
         ...first,
         id: `merged-${Date.now()}`,
-        title: String(args?.title ?? `${first.title} (объединено)`),
+        title: String(args?.title ?? `${first.title} (объединённая)`),
         duration_s: recordings
           .filter((r) => ids.includes(r.id))
           .reduce((acc, r) => acc + r.duration_s, 0),
       };
-      recordings = [merged, ...recordings.filter((r) => !ids.includes(r.id))];
+      recordings = keepOriginals
+        ? [merged, ...recordings]
+        : [merged, ...recordings.filter((r) => !ids.includes(r.id))];
       return merged as T;
     }
 
@@ -779,6 +782,22 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return 2 as T;
     case "get_owner_voice":
       return ownerVoice as T;
+    case "enroll_owner_voice":
+      ownerVoice = {
+        ...ownerVoice,
+        enrolled: true,
+        sample_count: ownerVoice.sample_count + 1,
+        updated_at: new Date().toISOString().slice(0, 10),
+      };
+      return ownerVoice as T;
+    case "delete_owner_voice":
+      ownerVoice = {
+        ...ownerVoice,
+        enrolled: false,
+        sample_count: 0,
+        updated_at: null,
+      };
+      return ownerVoice as T;
     case "get_hud_pinned":
       return hudPinned as T;
     case "set_hud_pinned":
@@ -797,12 +816,72 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         id: `job-${Date.now()}`,
         recording_id: String(args?.id ?? ""),
         kind: "rediarize",
-        status: "running",
-        stage: "diarize",
-        percent: 35,
-        message: "Разделение спикеров",
+        status: "done",
+        stage: "done",
+        percent: 100,
+        message: "Спикеры обновлены за 1.2 с (3 спикеров)",
         error: null,
       } as T;
+    case "cancel_job":
+      return true as T;
+    case "preview_improve_transcript":
+      return [
+        {
+          index: 0,
+          start: 12,
+          speaker: "Андрей",
+          old_text: "Всем привет! Давайте зафиксируем ключевые решения по интерфейсу 1.0 перед запуском ветки.",
+          new_text: "Всем привет! Давайте зафиксируем ключевые решения по интерфейсу Meet 1.0 перед запуском релизной ветки.",
+        },
+        {
+          index: 2,
+          start: 28,
+          speaker: "Никита",
+          old_text: "Убрали все нативные контролы WKWebView и собрали на Radix и shadcn.",
+          new_text: "Убрали все нативные контролы WKWebView и собрали интерфейс на Radix UI и shadcn/ui.",
+        },
+      ] as T;
+    case "apply_improve_edits": {
+      const edits = (args?.edits as unknown[]) ?? [];
+      return edits.length as T;
+    }
+    case "preview_split_speaker": {
+      const name = String(args?.speakerName ?? "Спикер 3");
+      return {
+        speaker_name: name,
+        total_segments: 6,
+        groups: [
+          {
+            key: "a",
+            default_name: name,
+            segment_indices: [0, 2, 4],
+            segment_count: 3,
+            duration_s: 210,
+            share_pct: 58,
+            samples: [
+              { index: 0, start: 12, end: 24, text: "На бэкенде уже готовы нативный ONNX-движок и 48 кГц Opus." },
+              { index: 2, start: 134, end: 148, text: "Кэшируем эмбеддинги сегментов, чтобы переразделение работало за секунды." },
+            ],
+          },
+          {
+            key: "b",
+            default_name: `${name} (Б)`,
+            segment_indices: [1, 3, 5],
+            segment_count: 3,
+            duration_s: 152,
+            share_pct: 42,
+            samples: [
+              { index: 1, start: 46, end: 58, text: "Давайте ещё проверим переключение дорожек на узком окне." },
+              { index: 3, start: 215, end: 229, text: "Да, и добавим подтверждения перед всеми удалениями." },
+            ],
+          },
+        ],
+      } as T;
+    }
+    case "apply_split_speaker": {
+      const assigns = (args?.assignments as unknown[]) ?? [];
+      return assigns.length as T;
+    }
     case "split_recording_speaker": {
       const name = String(args?.speakerName ?? "Спикер");
       return { name_a: `${name} A`, name_b: `${name} B`, moved: 4 } as T;

@@ -11,6 +11,7 @@ import type {
   ExportResult,
   FinishedRecording,
   GroupDef,
+  ImproveEdit,
   JobInfo,
   LibraryQuery,
   LibraryStats,
@@ -26,6 +27,7 @@ import type {
   ReplacementRule,
   Settings,
   SpeakerPanelData,
+  SplitPreview,
   SplitSpeakerResult,
   UpdateInfo,
   VoiceProfile,
@@ -98,6 +100,14 @@ export const api = {
   generateAnalysis: (id: string) => invoke<Analysis>("generate_analysis", { id }),
   generateTitle: (id: string) => invoke<string>("generate_title", { id }),
   improveTranscript: (id: string) => invoke<number>("improve_transcript", { id }),
+  previewImproveTranscript: (id: string, scope: "terms" | "all" = "terms") =>
+    invoke<ImproveEdit[]>("preview_improve_transcript", { id, scope }),
+  applyImproveEdits: (
+    id: string,
+    edits: { index: number; new_text: string }[],
+  ) => invoke<number>("apply_improve_edits", { id, edits }),
+  cancelJob: (recordingId: string) =>
+    invoke<boolean>("cancel_job", { recordingId }),
   askAssistant: (id: string, message: string, quote?: string | null) =>
     invoke<ChatEntry>("ask_assistant", {
       id,
@@ -164,14 +174,36 @@ export const api = {
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
-  rediarizeRecording: (id: string) =>
-    invoke<JobInfo>("rediarize_recording", { id }),
+  rediarizeRecording: (
+    id: string,
+    voiceThreshold?: number | null,
+    forceAudio = false,
+  ) =>
+    invoke<JobInfo>("rediarize_recording", {
+      id,
+      voiceThreshold: voiceThreshold ?? null,
+      forceAudio,
+    }),
   splitRecordingSpeaker: (id: string, speakerName: string) =>
     invoke<SplitSpeakerResult>("split_recording_speaker", { id, speakerName }),
+  previewSplitSpeaker: (id: string, speakerName: string) =>
+    invoke<SplitPreview>("preview_split_speaker", { id, speakerName }),
+  applySplitSpeaker: (
+    id: string,
+    assignments: { index: number; speaker: string }[],
+  ) => invoke<number>("apply_split_speaker", { id, assignments }),
   setRecordingGroup: (id: string, groupId: string | null) =>
     invoke<RecordingSummary>("set_recording_group", { id, groupId }),
-  mergeRecordings: (ids: string[], title?: string | null) =>
-    invoke<RecordingSummary>("merge_recordings", { ids, title: title ?? null }),
+  mergeRecordings: (
+    ids: string[],
+    title?: string | null,
+    keepOriginals = true,
+  ) =>
+    invoke<RecordingSummary>("merge_recordings", {
+      ids,
+      title: title ?? null,
+      keepOriginals,
+    }),
   listCategories: () => invoke<CategoryDef[]>("list_categories"),
   saveCategories: (categories: CategoryDef[]) =>
     invoke<void>("save_categories", { categories }),

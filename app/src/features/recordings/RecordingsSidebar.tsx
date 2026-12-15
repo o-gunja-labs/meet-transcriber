@@ -60,6 +60,7 @@ import {
 } from "../../lib/store";
 import type { GroupDef, LibraryStats, RecordingSummary } from "../../lib/types";
 import { GroupDialog } from "./GroupDialog";
+import { MergeRecordingsDialog } from "./MergeRecordingsDialog";
 
 interface Props {
   recordings: RecordingSummary[];
@@ -197,6 +198,7 @@ export function RecordingsSidebar({
   const [resizing, setResizing] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const [mergeDialogOpen, setMergeDialogOpen] = useState(false);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<RecordingSummary | null>(null);
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
@@ -243,8 +245,10 @@ export function RecordingsSidebar({
   });
 
   const mergeMut = useMutation({
-    mutationFn: (ids: string[]) => api.mergeRecordings(ids),
+    mutationFn: (p: { ids: string[]; title: string; keepOriginals: boolean }) =>
+      api.mergeRecordings(p.ids, p.title, p.keepOriginals),
     onSuccess: (merged) => {
+      setMergeDialogOpen(false);
       setSelectMode(false);
       setCheckedIds([]);
       qc.invalidateQueries({ queryKey: ["recordings"] });
@@ -508,6 +512,7 @@ export function RecordingsSidebar({
 
   const anyOverlayOpen =
     commandPaletteOpen ||
+    mergeDialogOpen ||
     groupDialog !== null ||
     deleteGroupTarget !== null ||
     deleteTarget !== null ||
@@ -1708,7 +1713,7 @@ export function RecordingsSidebar({
               variant="default"
               disabled={checkedIds.length < 2 || mergeMut.isPending}
               className="h-7 gap-1 rounded-lg px-2 text-[11px]"
-              onClick={() => mergeMut.mutate(checkedIds)}
+              onClick={() => setMergeDialogOpen(true)}
             >
               <Combine className="h-3 w-3" />
               {mergeMut.isPending
@@ -1752,6 +1757,16 @@ export function RecordingsSidebar({
           </div>
         </div>
       )}
+
+      <MergeRecordingsDialog
+        open={mergeDialogOpen}
+        recordings={allRecordings.filter((r) => checkedIds.includes(r.id))}
+        pending={mergeMut.isPending}
+        onOpenChange={setMergeDialogOpen}
+        onConfirm={(title, keepOriginals) =>
+          mergeMut.mutate({ ids: checkedIds, title, keepOriginals })
+        }
+      />
 
       <GroupDialog
         open={groupDialog !== null}

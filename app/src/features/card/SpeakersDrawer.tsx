@@ -13,19 +13,20 @@ import {
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
-import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { formatDuration, formatShortDuration, speakerBadgeClass } from "../../lib/format";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, useUiStore } from "../../lib/store";
 import type { Segment } from "../../lib/types";
+import { SplitSpeakerDialog } from "./SplitSpeakerDialog";
 
 interface Props {
   recordingId: string;
   open: boolean;
   hasAudio?: boolean;
   segments?: Segment[];
+  onOpenRediarize?: () => void;
   onClose: () => void;
 }
 
@@ -34,6 +35,7 @@ export function SpeakersDrawer({
   open,
   hasAudio = false,
   segments = [],
+  onOpenRediarize,
   onClose,
 }: Props) {
   const qc = useQueryClient();
@@ -46,7 +48,6 @@ export function SpeakersDrawer({
   const [draftName, setDraftName] = useState("");
   const [saveVoice, setSaveVoice] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
-  const [rediarizeConfirmOpen, setRediarizeConfirmOpen] = useState(false);
   const [splitTarget, setSplitTarget] = useState<string | null>(null);
 
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
@@ -102,30 +103,6 @@ export function SpeakersDrawer({
         setSpeakerFilter(vars.newName);
       }
       refresh();
-    },
-    onError: (e) => setNotice(String(e)),
-  });
-
-  const splitMut = useMutation({
-    mutationFn: (speakerName: string) =>
-      api.splitRecordingSpeaker(recordingId, speakerName),
-    onSuccess: (res) => {
-      setSplitTarget(null);
-      setNotice(`Разделено на «${res.name_a}» и «${res.name_b}»`);
-      refresh();
-    },
-    onError: (e) => {
-      setSplitTarget(null);
-      setNotice(String(e));
-    },
-  });
-
-  const rediarizeMut = useMutation({
-    mutationFn: () => api.rediarizeRecording(recordingId),
-    onSuccess: (job) => {
-      useJobsStore.getState().upsertJob(job);
-      setNotice("Запущено переразделение спикеров без повторной расшифровки");
-      showToast("Запущено переразделение спикеров", "info");
     },
     onError: (e) => setNotice(String(e)),
   });
@@ -423,7 +400,6 @@ export function SpeakersDrawer({
                         <TooltipTrigger asChild>
                           <button
                             type="button"
-                            disabled={splitMut.isPending}
                             onClick={() => setSplitTarget(spk.name)}
                             className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
                           >
@@ -450,45 +426,31 @@ export function SpeakersDrawer({
             <Button
               size="sm"
               variant="outline"
-              disabled={rediarizeMut.isPending || isJobRunning}
-              onClick={() => setRediarizeConfirmOpen(true)}
+              disabled={isJobRunning}
+              onClick={() => onOpenRediarize?.()}
               className="h-8 w-full gap-1.5 rounded-xl text-xs"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
-              Переразделить спикеров
+              Переразделить спикеров…
             </Button>
           </TooltipTrigger>
           <TooltipContent side="top">
-            Переразделить спикеров и переузнать голоса без повторного ASR
+            Настроить и переразделить спикеров без повторного ASR
           </TooltipContent>
         </Tooltip>
       </div>
 
-      <ConfirmDialog
-        open={rediarizeConfirmOpen}
-        onOpenChange={setRediarizeConfirmOpen}
-        title="Переразделить спикеров?"
-        description="Разметка спикеров будет пересчитана заново без повторной расшифровки текста. Несохранённые в базе голосов имена могут быть заменены."
-        confirmLabel="Переразделить"
-        pending={rediarizeMut.isPending}
-        onConfirm={() => rediarizeMut.mutate()}
-      />
-
-      <ConfirmDialog
+      <SplitSpeakerDialog
         open={splitTarget !== null}
+        recordingId={recordingId}
+        speakerName={splitTarget}
+        hasAudio={hasAudio}
         onOpenChange={(v) => {
           if (!v) setSplitTarget(null);
         }}
-        title="Разделить спикера на два голоса?"
-        description={
-          splitTarget
-            ? `Реплики «${splitTarget}» будут разделены на два отдельных голоса по сходству речи. При необходимости изменение можно отменить кнопкой «Отменить».`
-            : ""
-        }
-        confirmLabel="Разделить"
-        pending={splitMut.isPending}
-        onConfirm={() => {
-          if (splitTarget) splitMut.mutate(splitTarget);
+        onApplied={(msg) => {
+          setNotice(msg);
+          refresh();
         }}
       />
     </aside>

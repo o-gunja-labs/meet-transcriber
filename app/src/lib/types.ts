@@ -415,3 +415,34 @@ export interface SplitSpeakerResult {
   name_b: string;
   moved: number;
 }
+
+export interface SplitSample {
+  index: number;
+  start: number;
+  end: number;
+  text: string;
+}
+
+export interface SplitGroupPreview {
+  key: string;
+  default_name: string;
+  segment_indices: number[];
+  segment_count: number;
+  duration_s: number;
+  share_pct: number;
+  samples: SplitSample[];
+}
+
+export interface SplitPreview {
+  speaker_name: string;
+  total_segments: number;
+  groups: SplitGroupPreview[];
+}
+
+export interface ImproveEdit {
+  index: number;
+  start: number;
+  speaker: string;
+  old_text: string;
+  new_text: string;
+}

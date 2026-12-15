@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Button } from "../../components/ui/button";
-import { Checkbox } from "../../components/ui/checkbox";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import {
   DropdownMenu,
@@ -59,12 +58,16 @@ import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/stor
 import type { Chapter, Segment } from "../../lib/types";
 import { AssistantTab } from "./AssistantTab";
 import { AudioPlayer } from "./AudioPlayer";
+import { ImproveDialog } from "./ImproveDialog";
+import { RediarizeDialog } from "./RediarizeDialog";
 import { SpeakersDrawer } from "./SpeakersDrawer";
+import { TextFixDialog } from "./TextFixDialog";
 
 interface Props {
   recordingId: string;
   mediaPort: number;
   mediaToken: string;
+  voiceThreshold?: number;
 }
 
 interface SearchMatch {
@@ -156,7 +159,12 @@ function renderHighlightedText(
   return parts;
 }
 
-export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
+export function RecordingCard({
+  recordingId,
+  mediaPort,
+  mediaToken,
+  voiceThreshold = 0.72,
+}: Props) {
   const qc = useQueryClient();
   const cardTab = useUiStore((s) => s.cardTab);
   const setCardTab = useUiStore((s) => s.setCardTab);
@@ -181,14 +189,12 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [retranscribeConfirmOpen, setRetranscribeConfirmOpen] = useState(false);
   const [reanalyzeConfirmOpen, setReanalyzeConfirmOpen] = useState(false);
-  const [rediarizeConfirmOpen, setRediarizeConfirmOpen] = useState(false);
+  const [rediarizeOpen, setRediarizeOpen] = useState(false);
+  const [improveOpen, setImproveOpen] = useState(false);
   const [resummaryConfirmOpen, setResummaryConfirmOpen] = useState(false);
   const [followPlayback, setFollowPlayback] = useState(true);
   const [textFixOpen, setTextFixOpen] = useState(false);
-  const [fixFind, setFixFind] = useState("");
-  const [fixReplace, setFixReplace] = useState("");
-  const [fixSaveRule, setFixSaveRule] = useState(false);
-  const [fixNotice, setFixNotice] = useState<string | null>(null);
+  const [textFixInitial, setTextFixInitial] = useState("");
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
@@ -201,15 +207,6 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const transcribeMut = useMutation({
     mutationFn: () => api.transcribeRecording(recordingId),
     onSuccess: (job) => useJobsStore.getState().upsertJob(job),
-  });
-
-  const rediarizeMut = useMutation({
-    mutationFn: () => api.rediarizeRecording(recordingId),
-    onSuccess: (job) => {
-      useJobsStore.getState().upsertJob(job);
-      showToast("Запущено переразделение спикеров", "info");
-    },
-    onError: (e) => setAiMessage(String(e)),
   });
 
   const refreshCard = () => {
@@ -239,19 +236,6 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     mutationFn: () => api.generateTitle(recordingId),
     onSuccess: () => {
       setAiMessage(null);
-      refreshCard();
-    },
-    onError: (e) => setAiMessage(String(e)),
-  });
-
-  const improveMut = useMutation({
-    mutationFn: () => api.improveTranscript(recordingId),
-    onSuccess: (n) => {
-      setAiMessage(
-        n > 0
-          ? `Улучшено реплик: ${n}`
-          : "Термины и текст уже аккуратные, правок не потребовалось",
-      );
       refreshCard();
     },
     onError: (e) => setAiMessage(String(e)),
@@ -295,8 +279,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const aiBusy =
     summaryMut.isPending ||
     analysisMut.isPending ||
-    titleMut.isPending ||
-    improveMut.isPending;
+    titleMut.isPending;
 
   const { data: detail, isLoading, error } = useQuery({
     queryKey: ["recording-detail", recordingId],
@@ -329,25 +312,6 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
       qc.invalidateQueries({ queryKey: ["recordings"] });
     },
-  });
-
-  const textFixMut = useMutation({
-    mutationFn: () =>
-      api.applyTextFix(recordingId, fixFind, fixReplace, fixSaveRule),
-    onSuccess: (count) => {
-      setFixNotice(
-        count > 0
-          ? `Заменено в репликах: ${count}`
-          : "Совпадений в этой расшифровке не найдено",
-      );
-      if (count > 0) {
-        refreshCard();
-      }
-      if (fixSaveRule) {
-        qc.invalidateQueries({ queryKey: ["replacements"] });
-      }
-    },
-    onError: (e) => setFixNotice(String(e)),
   });
 
   const { data: categories = [] } = useQuery({
@@ -534,11 +498,18 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     });
   }, [safeMatchIdx, searchMatches]);
 
+  const openTextFixWithSelection = useCallback(() => {
+    const sel = window.getSelection?.()?.toString().trim() ?? "";
+    setTextFixInitial(sel.length > 0 && sel.length <= 80 ? sel : "");
+    setTextFixOpen(true);
+  }, []);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (cardTab !== "transcript" || segments.length === 0) return;
       if (!(e.metaKey || e.ctrlKey) || e.altKey || e.shiftKey) return;
-      if (e.key.toLowerCase() !== "f") return;
+      const key = e.key.toLowerCase();
+      if (key !== "f" && key !== "e") return;
 
       if (document.querySelector('[role="dialog"], [role="alertdialog"]')) {
         return;
@@ -557,6 +528,10 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       }
 
       e.preventDefault();
+      if (key === "e") {
+        openTextFixWithSelection();
+        return;
+      }
       setSearchOpen(true);
       requestAnimationFrame(() => {
         searchInputRef.current?.focus();
@@ -565,7 +540,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [cardTab, segments.length]);
+  }, [cardTab, openTextFixWithSelection, segments.length]);
 
   const playTime = usePlayTime();
 
@@ -1014,10 +989,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-60">
                   {summary.has_audio && summary.has_transcript && (
-                    <DropdownMenuItem
-                      disabled={isJobRunning || rediarizeMut.isPending}
-                      onSelect={() => setRediarizeConfirmOpen(true)}
-                    >
+                    <DropdownMenuItem onSelect={() => setRediarizeOpen(true)}>
                       <Users className="h-3.5 w-3.5 text-muted" />
                       Переразделить на спикеров…
                     </DropdownMenuItem>
@@ -1034,14 +1006,9 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                     </DropdownMenuItem>
                   )}
                   {summary.has_transcript && (
-                    <DropdownMenuItem
-                      disabled={aiBusy}
-                      onSelect={() => improveMut.mutate()}
-                    >
+                    <DropdownMenuItem onSelect={() => setImproveOpen(true)}>
                       <Wand2 className="h-3.5 w-3.5 text-muted" />
-                      {improveMut.isPending
-                        ? "Улучшаю расшифровку…"
-                        : "Улучшить расшифровку"}
+                      Улучшить расшифровку…
                     </DropdownMenuItem>
                   )}
                   {summary.has_transcript && (
@@ -1269,10 +1236,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                     <Button
                       size="sm"
                       variant={textFixOpen ? "secondary" : "ghost"}
-                      onClick={() => {
-                        setTextFixOpen((v) => !v);
-                        setFixNotice(null);
-                      }}
+                      onClick={openTextFixWithSelection}
                       className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px] text-muted hover:text-foreground"
                     >
                       <Replace className="h-3.5 w-3.5" />
@@ -1335,11 +1299,9 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                           ? "Переанализировать…"
                           : "Разбить на главы и важность"}
                     </DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => improveMut.mutate()}>
+                    <DropdownMenuItem onSelect={() => setImproveOpen(true)}>
                       <Wand2 className="h-3.5 w-3.5 text-muted" />
-                      {improveMut.isPending
-                        ? "Правлю термины…"
-                        : "Улучшить термины и текст"}
+                      Улучшить термины и текст…
                     </DropdownMenuItem>
                     <DropdownMenuItem onSelect={() => titleMut.mutate()}>
                       <Pencil className="h-3.5 w-3.5 text-muted" />
@@ -1442,63 +1404,11 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 type="button"
                 onClick={() => setSearchOpen(false)}
                 aria-label="Закрыть поиск"
-                title="Закрыть (Esc)"
                 className="ml-auto rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
-          )}
-          {cardTab === "transcript" && textFixOpen && (
-            <form
-              className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-surface/90 px-3 py-2 text-xs shadow-2xs"
-              onSubmit={(e) => {
-                e.preventDefault();
-                if (fixFind.trim()) textFixMut.mutate();
-              }}
-            >
-              <input
-                autoFocus
-                value={fixFind}
-                onChange={(e) => setFixFind(e.target.value)}
-                placeholder="Найти слово или фразу…"
-                className="h-7 w-44 rounded-lg border border-border/70 bg-surface-secondary/50 px-2.5 text-xs outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
-              />
-              <span className="text-muted">→</span>
-              <input
-                value={fixReplace}
-                onChange={(e) => setFixReplace(e.target.value)}
-                placeholder="Заменить на…"
-                className="h-7 w-44 rounded-lg border border-border/70 bg-surface-secondary/50 px-2.5 text-xs outline-none focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
-              />
-              <label className="flex cursor-pointer items-center gap-2 text-[11.5px] text-muted hover:text-foreground">
-                <Checkbox
-                  checked={fixSaveRule}
-                  onCheckedChange={(v) => setFixSaveRule(Boolean(v))}
-                />
-                Запомнить на будущее
-              </label>
-              <Button
-                size="sm"
-                variant="default"
-                type="submit"
-                disabled={!fixFind.trim() || textFixMut.isPending}
-                className="h-7 rounded-lg px-3 text-xs"
-              >
-                Заменить
-              </Button>
-              {fixNotice && (
-                <span className="text-[11px] text-muted">{fixNotice}</span>
-              )}
-              <button
-                type="button"
-                onClick={() => setTextFixOpen(false)}
-                aria-label="Закрыть панель замены"
-                className="ml-auto rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </form>
           )}
         </header>
 
@@ -1967,17 +1877,37 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
         open={speakersOpen}
         hasAudio={summary.has_audio}
         segments={segments}
+        onOpenRediarize={() => setRediarizeOpen(true)}
         onClose={() => setSpeakersOpen(false)}
       />
 
-      <ConfirmDialog
-        open={rediarizeConfirmOpen}
-        onOpenChange={setRediarizeConfirmOpen}
-        title="Переразделить спикеров?"
-        description="Разметка спикеров будет пересчитана заново без повторной расшифровки текста. Несохранённые в базе голосов имена могут быть заменены."
-        confirmLabel="Переразделить"
-        pending={rediarizeMut.isPending}
-        onConfirm={() => rediarizeMut.mutate()}
+      <TextFixDialog
+        open={textFixOpen}
+        recordingId={recordingId}
+        segments={segments}
+        hasAudio={summary.has_audio}
+        initialFind={textFixInitial}
+        onOpenChange={setTextFixOpen}
+        onApplied={refreshCard}
+      />
+
+      <RediarizeDialog
+        open={rediarizeOpen}
+        recordingId={recordingId}
+        defaultThreshold={voiceThreshold}
+        currentSpeakerCount={summary.speakers.length}
+        hasAudio={summary.has_audio}
+        segments={segments}
+        onOpenChange={setRediarizeOpen}
+        onUpdated={refreshCard}
+      />
+
+      <ImproveDialog
+        open={improveOpen}
+        recordingId={recordingId}
+        hasAudio={summary.has_audio}
+        onOpenChange={setImproveOpen}
+        onApplied={refreshCard}
       />
 
       <ConfirmDialog

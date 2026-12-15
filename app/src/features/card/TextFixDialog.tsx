@@ -1,0 +1,294 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as DialogPrimitive from "@radix-ui/react-dialog";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { ArrowRight, Play, Replace, X } from "lucide-react";
+import { Button } from "../../components/ui/button";
+import { Checkbox } from "../../components/ui/checkbox";
+import { formatDuration } from "../../lib/format";
+import { api } from "../../lib/ipc";
+import { playClock, useUiStore } from "../../lib/store";
+import type { Segment } from "../../lib/types";
+
+interface Props {
+  open: boolean;
+  recordingId: string;
+  segments: Segment[];
+  hasAudio: boolean;
+  initialFind?: string;
+  onOpenChange: (open: boolean) => void;
+  onApplied: () => void;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function TextFixDialog({
+  open,
+  recordingId,
+  segments,
+  hasAudio,
+  initialFind = "",
+  onOpenChange,
+  onApplied,
+}: Props) {
+  const qc = useQueryClient();
+  const showToast = useUiStore((s) => s.showToast);
+
+  const [find, setFind] = useState("");
+  const [replace, setReplace] = useState("");
+  const [saveRule, setSaveRule] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const findRef = useRef<HTMLInputElement>(null);
+  const replaceRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setFind(initialFind);
+    setReplace("");
+    setSaveRule(false);
+    setErr(null);
+    const raf = requestAnimationFrame(() => {
+      if (initialFind.trim()) {
+        replaceRef.current?.focus();
+      } else {
+        findRef.current?.focus();
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [initialFind, open]);
+
+  const matches = useMemo(() => {
+    const q = find.trim();
+    if (!q) return [];
+    const lower = q.toLowerCase();
+    const out: { idx: number; seg: Segment; count: number }[] = [];
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const textLow = seg.text.toLowerCase();
+      let pos = 0;
+      let count = 0;
+      while (pos <= textLow.length - lower.length) {
+        const hit = textLow.indexOf(lower, pos);
+        if (hit === -1) break;
+        count++;
+        pos = hit + lower.length;
+      }
+      if (count > 0) out.push({ idx: i, seg, count });
+    }
+    return out;
+  }, [find, segments]);
+
+  const totalOccurrences = useMemo(
+    () => matches.reduce((acc, m) => acc + m.count, 0),
+    [matches],
+  );
+
+  const applyMut = useMutation({
+    mutationFn: () =>
+      api.applyTextFix(recordingId, find.trim(), replace, saveRule),
+    onSuccess: (count) => {
+      if (saveRule) {
+        qc.invalidateQueries({ queryKey: ["replacements"] });
+      }
+      if (count > 0) {
+        onApplied();
+        showToast(`Заменено в репликах: ${count}`, "success");
+        onOpenChange(false);
+      } else {
+        setErr("Совпадений в этой расшифровке не найдено");
+      }
+    },
+    onError: (e) => setErr(String(e)),
+  });
+
+  const renderPreviewLine = (text: string) => {
+    const q = find.trim();
+    if (!q) return text;
+    const re = new RegExp(`(${escapeRegExp(q)})`, "gi");
+    const parts = text.split(re);
+    return parts.map((p, i) => {
+      if (p.toLowerCase() === q.toLowerCase()) {
+        return (
+          <span key={i} className="inline-flex items-baseline gap-1">
+            <span className="rounded bg-danger/15 px-1 text-danger line-through">
+              {p}
+            </span>
+            {replace && (
+              <span className="rounded bg-emerald-500/15 px-1 font-medium text-emerald-700 dark:text-emerald-400">
+                {replace}
+              </span>
+            )}
+          </span>
+        );
+      }
+      return <span key={i}>{p}</span>;
+    });
+  };
+
+  return (
+    <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
+      <DialogPrimitive.Portal>
+        <DialogPrimitive.Overlay className="meet-fade-in fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px]" />
+        <DialogPrimitive.Content className="meet-popover fixed left-1/2 top-1/2 z-50 flex max-h-[82vh] w-full max-w-xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-border/80 bg-surface shadow-2xl outline-none">
+          <div className="flex items-start justify-between gap-3 border-b border-separator/70 px-5 py-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
+                <Replace className="h-4 w-4" />
+              </div>
+              <div>
+                <DialogPrimitive.Title className="text-[15px] font-semibold tracking-tight text-foreground">
+                  Заменить слово в расшифровке
+                </DialogPrimitive.Title>
+                <DialogPrimitive.Description className="mt-0.5 text-xs text-muted">
+                  Найдёт все вхождения во встрече и покажет превью перед заменой
+                </DialogPrimitive.Description>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenChange(false)}
+              aria-label="Закрыть окно"
+              className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+
+          <form
+            className="flex min-h-0 flex-1 flex-col"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (find.trim() && matches.length > 0 && !applyMut.isPending) {
+                applyMut.mutate();
+              }
+            }}
+          >
+            <div className="space-y-3 border-b border-separator/60 px-5 py-4">
+              <div className="grid grid-cols-1 items-center gap-2 sm:grid-cols-[1fr_auto_1fr]">
+                <input
+                  ref={findRef}
+                  value={find}
+                  onChange={(e) => {
+                    setFind(e.target.value);
+                    setErr(null);
+                  }}
+                  placeholder="Найти слово или фразу…"
+                  aria-label="Найти слово или фразу"
+                  className="h-9 rounded-xl border border-border/75 bg-surface-secondary/50 px-3 text-xs text-foreground outline-none placeholder:text-muted focus:border-accent/65 focus:ring-2 focus:ring-accent/25"
+                />
+                <ArrowRight className="hidden h-4 w-4 text-muted sm:block" />
+                <input
+                  ref={replaceRef}
+                  value={replace}
+                  onChange={(e) => {
+                    setReplace(e.target.value);
+                    setErr(null);
+                  }}
+                  placeholder="Заменить на…"
+                  aria-label="Заменить на"
+                  className="h-9 rounded-xl border border-border/75 bg-surface-secondary/50 px-3 text-xs text-foreground outline-none placeholder:text-muted focus:border-accent/65 focus:ring-2 focus:ring-accent/25"
+                />
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs text-muted hover:text-foreground">
+                  <Checkbox
+                    checked={saveRule}
+                    onCheckedChange={(v) => setSaveRule(Boolean(v))}
+                  />
+                  Запомнить в автозаменах для будущих встреч
+                </label>
+                {find.trim() && (
+                  <span className="font-mono text-[11px] tabular-nums text-muted">
+                    Совпадений: {totalOccurrences} (реплик: {matches.length})
+                  </span>
+                )}
+              </div>
+
+              {err && (
+                <div className="rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger">
+                  {err}
+                </div>
+              )}
+            </div>
+
+            <div className="min-h-[140px] flex-1 overflow-y-auto px-5 py-3">
+              {!find.trim() ? (
+                <p className="py-10 text-center text-xs text-muted">
+                  Введите слово или выделите его в расшифровке, чтобы увидеть все совпадения
+                </p>
+              ) : matches.length === 0 ? (
+                <p className="py-10 text-center text-xs text-muted">
+                  По запросу «{find.trim()}» в этой расшифровке ничего не найдено
+                </p>
+              ) : (
+                <ul className="space-y-2">
+                  {matches.slice(0, 40).map(({ idx, seg }) => (
+                    <li
+                      key={idx}
+                      className="rounded-xl border border-border/60 bg-surface-secondary/35 px-3 py-2 text-xs"
+                    >
+                      <div className="mb-1 flex items-center justify-between gap-2">
+                        <span className="font-medium text-foreground">
+                          {seg.speaker || "Собеседник"}
+                        </span>
+                        {hasAudio ? (
+                          <button
+                            type="button"
+                            onClick={() => playClock.seek(seg.start)}
+                            className="inline-flex items-center gap-1 rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-accent hover:bg-accent/22"
+                          >
+                            <Play className="h-2.5 w-2.5 fill-current" />
+                            {formatDuration(seg.start)}
+                          </button>
+                        ) : (
+                          <span className="font-mono text-[10.5px] tabular-nums text-muted">
+                            {formatDuration(seg.start)}
+                          </span>
+                        )}
+                      </div>
+                      <p className="leading-relaxed text-foreground/90">
+                        {renderPreviewLine(seg.text)}
+                      </p>
+                    </li>
+                  ))}
+                  {matches.length > 40 && (
+                    <li className="py-1 text-center text-[11px] text-muted">
+                      Показаны первые 40 из {matches.length} реплик
+                    </li>
+                  )}
+                </ul>
+              )}
+            </div>
+
+            <div className="flex items-center justify-end gap-2 border-t border-separator/70 bg-surface-secondary/30 px-5 py-3.5">
+              <Button
+                type="button"
+                size="sm"
+                variant="secondary"
+                onClick={() => onOpenChange(false)}
+                className="h-8 rounded-xl px-3.5 text-xs"
+              >
+                Отмена
+              </Button>
+              <Button
+                type="submit"
+                size="sm"
+                variant="default"
+                disabled={!find.trim() || matches.length === 0 || applyMut.isPending}
+                className="h-8 rounded-xl px-4 text-xs"
+              >
+                {applyMut.isPending
+                  ? "Заменяю…"
+                  : matches.length > 0
+                    ? `Заменить (${totalOccurrences})`
+                    : "Заменить"}
+              </Button>
+            </div>
+          </form>
+        </DialogPrimitive.Content>
+      </DialogPrimitive.Portal>
+    </DialogPrimitive.Root>
+  );
+}

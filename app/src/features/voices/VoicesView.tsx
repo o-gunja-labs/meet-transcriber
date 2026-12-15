@@ -35,6 +35,7 @@ import {
 import { api } from "../../lib/ipc";
 import { useUiStore } from "../../lib/store";
 import type { VoiceProfile } from "../../lib/types";
+import { OwnerVoiceDialog } from "./OwnerVoiceDialog";
 
 interface Props {
   isMac: boolean;
@@ -110,7 +111,7 @@ export function VoicesView({ isMac }: Props) {
   const [focusNameSignal, setFocusNameSignal] = useState(0);
   const [focusMergeSignal, setFocusMergeSignal] = useState(0);
   const [ownerErr, setOwnerErr] = useState<string | null>(null);
-  const [enrollSecondsLeft, setEnrollSecondsLeft] = useState<number | null>(null);
+  const [ownerDialogOpen, setOwnerDialogOpen] = useState(false);
   const [resetOwnerOpen, setResetOwnerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [mergeConfirm, setMergeConfirm] = useState<{ from: string; to: string } | null>(
@@ -170,33 +171,6 @@ export function VoicesView({ isMac }: Props) {
     if (!selectedPerson) return [];
     return allRecordings.filter((r) => r.speakers.includes(selectedPerson.name));
   }, [allRecordings, selectedPerson]);
-
-  const enrollOwnerMut = useMutation({
-    mutationFn: () => api.enrollOwnerVoice(5),
-    onSuccess: () => {
-      setOwnerErr(null);
-      qc.invalidateQueries({ queryKey: ["owner-voice"] });
-      qc.invalidateQueries({ queryKey: ["voices"] });
-      showToast("Образец вашего голоса сохранён", "success");
-    },
-    onError: (err) => {
-      setOwnerErr(String(err));
-      showToast(`Не удалось записать голос: ${String(err)}`, "error");
-    },
-  });
-
-  // Живой обратный отсчёт 5 секунд во время записи образца «Мой голос»
-  useEffect(() => {
-    if (!enrollOwnerMut.isPending) {
-      setEnrollSecondsLeft(null);
-      return;
-    }
-    setEnrollSecondsLeft(5);
-    const id = window.setInterval(() => {
-      setEnrollSecondsLeft((prev) => (prev !== null && prev > 1 ? prev - 1 : 1));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [enrollOwnerMut.isPending]);
 
   const deleteOwnerMut = useMutation({
     mutationFn: () => api.deleteOwnerVoice(),
@@ -287,6 +261,7 @@ export function VoicesView({ isMac }: Props) {
 
   const anyDialogOpen =
     commandPaletteOpen ||
+    ownerDialogOpen ||
     resetOwnerOpen ||
     Boolean(deleteTarget) ||
     Boolean(mergeConfirm);
@@ -465,21 +440,11 @@ export function VoicesView({ isMac }: Props) {
                 <Button
                   size="sm"
                   variant={ownerEnrolled ? "outline" : "default"}
-                  disabled={enrollOwnerMut.isPending}
                   className="h-8 gap-1.5 rounded-lg px-3.5 text-xs"
-                  onClick={() => enrollOwnerMut.mutate()}
+                  onClick={() => setOwnerDialogOpen(true)}
                 >
-                  {enrollOwnerMut.isPending ? (
-                    <>
-                      <Spinner size="sm" />
-                      Слушаю: {enrollSecondsLeft ?? 5} с…
-                    </>
-                  ) : (
-                    <>
-                      <Mic className="h-3.5 w-3.5" />
-                      {ownerEnrolled ? "Перезаписать" : "Записать"}
-                    </>
-                  )}
+                  <Mic className="h-3.5 w-3.5" />
+                  {ownerEnrolled ? "Перезаписать" : "Записать"}
                 </Button>
 
                 {ownerEnrolled && (
@@ -508,19 +473,6 @@ export function VoicesView({ isMac }: Props) {
               </div>
             </div>
 
-            {enrollOwnerMut.isPending && enrollSecondsLeft !== null && (
-              <div className="space-y-1">
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
-                  <div
-                    className="h-full rounded-full bg-accent transition-[width] duration-700"
-                    style={{ width: `${Math.min(100, ((6 - enrollSecondsLeft) / 5) * 100)}%` }}
-                  />
-                </div>
-                <p className="text-[11px] text-muted">
-                  Говорите обычным голосом в микрофон, пока идёт запись образца…
-                </p>
-              </div>
-            )}
           </section>
 
           {/* Таблица людей (1-в-1 VoicesPane из 0.6.8 на shadcn/ui) */}
@@ -748,6 +700,13 @@ export function VoicesView({ isMac }: Props) {
         onConfirm={() => {
           if (mergeConfirm) mergeMut.mutate(mergeConfirm);
         }}
+      />
+
+      <OwnerVoiceDialog
+        open={ownerDialogOpen}
+        enrolled={ownerEnrolled}
+        sampleCount={ownerSamples}
+        onOpenChange={setOwnerDialogOpen}
       />
 
       <ConfirmDialog

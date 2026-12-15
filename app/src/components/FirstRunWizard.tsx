@@ -16,10 +16,11 @@ import { useJobsStore } from "../lib/jobsStore";
 interface Props {
   open: boolean;
   isMac: boolean;
+  onOpenTerms?: () => void;
   onFinish: () => void;
 }
 
-export function FirstRunWizard({ open, isMac, onFinish }: Props) {
+export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
   const qc = useQueryClient();
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const downloads = useJobsStore((s) => s.downloads);
@@ -104,6 +105,15 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
               <div className="rounded-2xl bg-surface-secondary/60 p-3.5 text-xs leading-relaxed text-foreground/90">
                 Пожалуйста, предупреждайте участников созвона о записи встречи в
                 соответствии с правилами вашей компании и законодательством.
+                {onOpenTerms && (
+                  <button
+                    type="button"
+                    onClick={onOpenTerms}
+                    className="ml-1.5 font-medium text-accent hover:underline"
+                  >
+                    Подробнее об условиях
+                  </button>
+                )}
               </div>
             </div>
           )}
