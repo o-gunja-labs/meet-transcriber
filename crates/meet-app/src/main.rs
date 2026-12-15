@@ -5,6 +5,7 @@ mod commands;
 mod jobs;
 mod media;
 mod recorder;
+mod system;
 mod windows;
 
 use commands::AppState;
@@ -136,6 +137,21 @@ fn main() {
             commands::get_live_chat,
             commands::clear_live_chat,
             commands::ask_live_assistant,
+            commands::pick_folder,
+            commands::open_path,
+            commands::set_autostart,
+            commands::check_audio_process_tap,
+            commands::get_hotwords,
+            commands::save_hotwords,
+            commands::get_replacements,
+            commands::save_replacements,
+            commands::apply_text_fix,
+            commands::get_owner_voice,
+            commands::enroll_owner_voice,
+            commands::delete_owner_voice,
+            commands::list_llm_models,
+            commands::get_diagnostics,
+            commands::check_for_updates,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();

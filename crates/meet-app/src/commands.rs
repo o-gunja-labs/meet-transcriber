@@ -2,10 +2,13 @@
 
 use crate::jobs::{JobInfo, JobManager};
 use crate::recorder::{LiveSegment, RecorderManager};
+use crate::system::{
+    self, DiagnosticsPayload, OwnerVoiceStatus, ReplacementRule, UpdateInfo,
+};
 use crate::windows;
 use meet_audio::{
-    check_permissions, list_devices, request_permission, AudioDevices, AudioPermissions,
-    FinishedRecording, RecordingSnapshot, WatcherSnapshot,
+    check_permissions, check_process_tap, list_devices, request_permission, AudioDevices,
+    AudioPermissions, FinishedRecording, ProcessTapCheck, RecordingSnapshot, WatcherSnapshot,
 };
 use meet_core::{
     Analysis, AppPaths, ChatEntry, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary,
@@ -14,8 +17,8 @@ use meet_core::{
 use meet_llm::{
     ask_assistant as llm_ask_assistant, clear_chat as llm_clear_chat, detect_providers,
     generate_analysis as llm_generate_analysis, generate_summary as llm_generate_summary,
-    generate_title as llm_generate_title, improve_transcript as llm_improve_transcript, LlmConfig,
-    ProviderInfo,
+    generate_title as llm_generate_title, improve_transcript as llm_improve_transcript,
+    list_provider_models, LlmConfig, ModelOption, ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
 use meet_store::{ExportResult, SpeakerPanelData, Store};
@@ -599,6 +602,152 @@ pub async fn ask_live_assistant(
     tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message))
         .await
         .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn pick_folder(app: AppHandle, title: Option<String>) -> Option<String> {
+    let mut dlg = app.dialog().file();
+    if let Some(t) = title {
+        dlg = dlg.set_title(t);
+    }
+    dlg.blocking_pick_folder()
+        .and_then(|p| p.into_path().ok())
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+pub fn open_path(path: String) -> Result<(), String> {
+    reveal_path(Path::new(&path))
+}
+
+#[tauri::command]
+pub fn set_autostart(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<Settings, String> {
+    let actual = system::apply_autostart(enabled)?;
+    let updated = {
+        let mut guard = state.settings.write().unwrap();
+        guard.ui.autostart = actual;
+        guard.save(&state.paths).map_err(|e| e.to_string())?;
+        guard.clone()
+    };
+    let _ = app.emit("settings:updated", &updated);
+    Ok(updated)
+}
+
+#[tauri::command]
+pub async fn check_audio_process_tap(seconds: Option<u32>) -> Result<ProcessTapCheck, String> {
+    let secs = seconds.unwrap_or(3);
+    tokio::task::spawn_blocking(move || check_process_tap(secs))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn get_hotwords(state: State<'_, AppState>) -> String {
+    system::read_hotwords(&state.paths)
+}
+
+#[tauri::command]
+pub fn save_hotwords(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    system::save_hotwords(&state.paths, &text)
+}
+
+#[tauri::command]
+pub fn get_replacements(state: State<'_, AppState>) -> Vec<ReplacementRule> {
+    system::read_replacements(&state.paths)
+}
+
+#[tauri::command]
+pub fn save_replacements(
+    state: State<'_, AppState>,
+    rules: Vec<ReplacementRule>,
+) -> Result<(), String> {
+    system::save_replacements(&state.paths, &rules)
+}
+
+#[tauri::command]
+pub fn apply_text_fix(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    find: String,
+    replace: String,
+    save_rule: Option<bool>,
+) -> Result<usize, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let rule = ReplacementRule {
+        find,
+        replace,
+        case_sensitive: false,
+    };
+    let changed = system::apply_replacements_to_folder(&dir, std::slice::from_ref(&rule));
+    if save_rule.unwrap_or(false) && !rule.find.trim().is_empty() {
+        let mut rules = system::read_replacements(&state.paths);
+        if !rules.iter().any(|r| r.find.eq_ignore_ascii_case(&rule.find)) {
+            rules.push(rule);
+            let _ = system::save_replacements(&state.paths, &rules);
+        }
+    }
+    if changed > 0 {
+        let _ = state.store.reindex_id(&id);
+        let _ = app.emit("library:updated", &id);
+    }
+    Ok(changed)
+}
+
+#[tauri::command]
+pub fn get_owner_voice(state: State<'_, AppState>) -> OwnerVoiceStatus {
+    let s = state.settings.read().unwrap();
+    system::get_owner_voice(&state.paths, &s)
+}
+
+#[tauri::command]
+pub async fn enroll_owner_voice(
+    state: State<'_, AppState>,
+    seconds: Option<u32>,
+) -> Result<OwnerVoiceStatus, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    let secs = seconds.unwrap_or(5);
+    tokio::task::spawn_blocking(move || system::enroll_owner_voice(&paths, &settings, secs))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn delete_owner_voice(state: State<'_, AppState>) -> Result<OwnerVoiceStatus, String> {
+    let s = state.settings.read().unwrap();
+    system::delete_owner_voice(&state.paths, &s)
+}
+
+#[tauri::command]
+pub async fn list_llm_models(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+) -> Result<Vec<ModelOption>, String> {
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    tokio::task::spawn_blocking(move || list_provider_models(&cfg, provider.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<DiagnosticsPayload, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    tokio::task::spawn_blocking(move || system::get_diagnostics(&paths, &settings))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn check_for_updates() -> Result<UpdateInfo, String> {
+    tokio::task::spawn_blocking(system::check_for_updates)
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]

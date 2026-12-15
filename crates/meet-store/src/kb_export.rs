@@ -169,6 +169,21 @@ pub fn export_to_kb(
         }
     }
 
+    if settings.include_audio {
+        for cand in ["playback.opus", "sys.opus", "source.opus", "source.mp3", "source.m4a", "source.wav"] {
+            let src = recording_dir.join(cand);
+            if src.is_file() {
+                let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("opus");
+                let dst_name = format!("Запись.{ext}");
+                let dst = target_dir.join(&dst_name);
+                if fs::copy(&src, &dst).is_ok() {
+                    written_files.push(dst_name);
+                }
+                break;
+            }
+        }
+    }
+
     meta.kb_export = Some(KbExportMeta {
         path: Some(target_dir.to_string_lossy().into_owned()),
         at: Some(serde_json::json!(Utc::now().to_rfc3339())),

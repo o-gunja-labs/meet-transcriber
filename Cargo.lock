@@ -2685,6 +2685,7 @@ name = "meet-app"
 version = "1.0.0"
 dependencies = [
  "axum",
+ "chrono",
  "hound",
  "meet-audio",
  "meet-core",
@@ -2705,6 +2706,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "ureq 3.6.0",
  "uuid",
 ]
 

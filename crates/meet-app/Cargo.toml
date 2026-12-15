@@ -13,6 +13,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 axum.workspace = true
+chrono.workspace = true
 hound.workspace = true
 meet-audio.workspace = true
 meet-core.workspace = true
@@ -32,4 +33,5 @@ tower.workspace = true
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+ureq.workspace = true
 uuid.workspace = true

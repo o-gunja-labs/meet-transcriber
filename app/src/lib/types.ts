@@ -340,3 +340,54 @@ export interface LiveSegment {
   text: string;
   track: string;
 }
+
+export interface ProcessTapCheck {
+  ok: boolean;
+  frames: number;
+  peak: number;
+  message: string;
+}
+
+export interface ReplacementRule {
+  find: string;
+  replace: string;
+  case_sensitive: boolean;
+}
+
+export interface OwnerVoiceStatus {
+  enrolled: boolean;
+  owner_name: string;
+  sample_count: number;
+  updated_at: string | null;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+}
+
+export interface DiagnosticsPayload {
+  version: string;
+  platform: string;
+  data_dir: string;
+  recordings_dir: string;
+  voices_dir: string;
+  models_dir: string;
+  recordings_bytes: number;
+  models_bytes: number;
+  cache_bytes: number;
+  permissions: AudioPermissions;
+  providers: ProviderInfo[];
+  http_api_enabled: boolean;
+  http_api_port: number;
+  autostart_enabled: boolean;
+}
+
+export interface UpdateInfo {
+  current: string;
+  latest: string | null;
+  has_update: boolean;
+  url: string | null;
+  notes: string | null;
+  error: string | null;
+}

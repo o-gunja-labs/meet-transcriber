@@ -159,3 +159,93 @@ pub fn request_permission(kind: &str) -> AudioPermissions {
     }
     check_permissions()
 }
+
+/// Записать короткий образец речи с микрофона (16 кГц моно `f32`) для создания профиля «Мой голос».
+pub fn capture_mic_sample_16k(
+    preferred: Option<&str>,
+    skip_bluetooth: bool,
+    seconds: u32,
+) -> Result<Vec<f32>, String> {
+    use crate::encoder::{downmix_to_mono, StreamResampler};
+    use cpal::traits::StreamTrait;
+    use cpal::{SampleFormat, StreamConfig};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    let device = resolve_input_device(preferred, skip_bluetooth)
+        .ok_or_else(|| "Микрофон не найден".to_string())?;
+    let default_cfg = device
+        .default_input_config()
+        .map_err(|e| format!("Не удалось получить конфигурацию микрофона: {e}"))?;
+    let fmt = default_cfg.sample_format();
+    let cfg: StreamConfig = default_cfg.into();
+    let in_rate = cfg.sample_rate.0;
+    let ch = cfg.channels as usize;
+
+    let out = Arc::new(Mutex::new(Vec::<f32>::new()));
+    let resampler = Arc::new(Mutex::new(StreamResampler::new(in_rate, 16_000)));
+
+    let out_cb = Arc::clone(&out);
+    let rs_cb = Arc::clone(&resampler);
+
+    let err_fn = |err| tracing::warn!("Ошибка захвата образца голоса: {err}");
+    let stream = match fmt {
+        SampleFormat::F32 => {
+            let mut mono = Vec::new();
+            let mut rs_buf = Vec::new();
+            device.build_input_stream(
+                &cfg,
+                move |data: &[f32], _| {
+                    downmix_to_mono(data, ch, &mut mono);
+                    rs_buf.clear();
+                    if let Ok(mut rs) = rs_cb.lock() {
+                        rs.push_mono(&mono, &mut rs_buf);
+                    }
+                    if let Ok(mut dst) = out_cb.lock() {
+                        dst.extend_from_slice(&rs_buf);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::I16 => {
+            let mut conv = Vec::new();
+            let mut mono = Vec::new();
+            let mut rs_buf = Vec::new();
+            device.build_input_stream(
+                &cfg,
+                move |data: &[i16], _| {
+                    conv.clear();
+                    conv.extend(data.iter().map(|&v| v as f32 / 32768.0));
+                    downmix_to_mono(&conv, ch, &mut mono);
+                    rs_buf.clear();
+                    if let Ok(mut rs) = rs_cb.lock() {
+                        rs.push_mono(&mono, &mut rs_buf);
+                    }
+                    if let Ok(mut dst) = out_cb.lock() {
+                        dst.extend_from_slice(&rs_buf);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        _ => {
+            return Err("Неподдерживаемый формат сэмплов микрофона".into());
+        }
+    }
+    .map_err(|e| format!("Не удалось открыть поток микрофона: {e}"))?;
+
+    stream
+        .play()
+        .map_err(|e| format!("Не удалось запустить микрофон: {e}"))?;
+    std::thread::sleep(Duration::from_secs(seconds.clamp(3, 12) as u64));
+    drop(stream);
+
+    let samples = out.lock().map(|g| g.clone()).unwrap_or_default();
+    if samples.len() < 16_000 {
+        return Err("Микрофон не передал достаточно звука — проверьте разрешение".into());
+    }
+    Ok(samples)
+}

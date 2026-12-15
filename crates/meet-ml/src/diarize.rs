@@ -276,6 +276,33 @@ impl Diarizer {
     }
 }
 
+/// Извлечь нормализованный 256-dim WeSpeaker-вектор из произвольного 16 кГц фрагмента («Мой голос»).
+pub fn extract_voice_embedding(models_dir: &Path, pcm_16k: &[f32]) -> Result<Vec<f32>, DiarError> {
+    if pcm_16k.len() < 8000 {
+        return Err(DiarError::Init("Слишком короткий образец голоса".into()));
+    }
+    let emb_path = model_path(models_dir, MODEL_WESPEAKER_R34)?;
+    let ext_cfg = SpeakerEmbeddingExtractorConfig {
+        model: Some(emb_path.to_string_lossy().into_owned()),
+        num_threads: perf_cores(),
+        debug: false,
+        provider: Some("cpu".to_string()),
+    };
+    let extractor = SpeakerEmbeddingExtractor::create(&ext_cfg)
+        .ok_or_else(|| DiarError::Init("SpeakerEmbeddingExtractor".into()))?;
+    let stream = extractor
+        .create_stream()
+        .ok_or_else(|| DiarError::Init("SpeakerEmbeddingStream".into()))?;
+    stream.accept_waveform(TARGET_SAMPLE_RATE as i32, pcm_16k);
+    stream.input_finished();
+    if !extractor.is_ready(&stream) {
+        return Err(DiarError::RunFailed);
+    }
+    let mut emb = extractor.compute(&stream).ok_or(DiarError::RunFailed)?;
+    l2_normalize(&mut emb);
+    Ok(emb)
+}
+
 /// Привязать распознанный сегмент `sys` к спикеру по максимальному перекрытию интервалов.
 pub fn assign_speaker_to_segment(seg: &RawSegment, diar: &DiarizationResult) -> String {
     if diar.turns.is_empty() {

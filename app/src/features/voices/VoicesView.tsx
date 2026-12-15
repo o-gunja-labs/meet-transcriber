@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { Button } from "../../components/ui/button";
 import { Spinner } from "../../components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Pencil, Search, Trash2, Users } from "lucide-react";
+import { Check, Mic, Pencil, Search, Trash2, Users } from "lucide-react";
 import { speakerBadgeClass } from "../../lib/format";
 import { api } from "../../lib/ipc";
 
@@ -15,6 +15,29 @@ export function VoicesView({ isMac }: Props) {
   const { data: voices = [], isLoading } = useQuery({
     queryKey: ["voices"],
     queryFn: api.listVoices,
+  });
+  const ownerQ = useQuery({
+    queryKey: ["owner-voice"],
+    queryFn: api.getOwnerVoice,
+  });
+  const [ownerErr, setOwnerErr] = useState<string | null>(null);
+  const enrollOwnerMut = useMutation({
+    mutationFn: () => api.enrollOwnerVoice(5),
+    onSuccess: () => {
+      setOwnerErr(null);
+      qc.invalidateQueries({ queryKey: ["owner-voice"] });
+      qc.invalidateQueries({ queryKey: ["voices"] });
+    },
+    onError: (err) => setOwnerErr(String(err)),
+  });
+  const deleteOwnerMut = useMutation({
+    mutationFn: () => api.deleteOwnerVoice(),
+    onSuccess: () => {
+      setOwnerErr(null);
+      qc.invalidateQueries({ queryKey: ["owner-voice"] });
+      qc.invalidateQueries({ queryKey: ["voices"] });
+    },
+    onError: (err) => setOwnerErr(String(err)),
   });
 
   const [editingName, setEditingName] = useState<string | null>(null);
@@ -82,6 +105,59 @@ export function VoicesView({ isMac }: Props) {
       </header>
 
       <div className="flex-1 overflow-y-auto px-8 py-6">
+        <div className="mx-auto mb-5 flex max-w-4xl flex-wrap items-center justify-between gap-3 rounded-2xl border border-separator/70 bg-surface-secondary/55 px-4 py-3">
+          <div className="flex items-center gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
+              <Mic className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="text-xs font-semibold text-foreground">
+                Мой голос ({ownerQ.data?.owner_name ?? "Я"})
+              </div>
+              <div className="text-[11px] text-muted">
+                {ownerErr ? (
+                  <span className="text-danger">{ownerErr}</span>
+                ) : ownerQ.data?.enrolled ? (
+                  `Записано образцов: ${ownerQ.data.sample_count}. Помогает автоматически отделять вашу речь на общих записях.`
+                ) : (
+                  "Запишите 5 секунд своей речи, чтобы Meet надёжно узнавал вас даже без отдельной дорожки микрофона."
+                )}
+              </div>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            <Button
+              size="sm"
+              variant={ownerQ.data?.enrolled ? "secondary" : "default"}
+              disabled={enrollOwnerMut.isPending}
+              className="h-7 gap-1.5 rounded-lg px-3 text-xs"
+              onClick={() => enrollOwnerMut.mutate()}
+            >
+              {enrollOwnerMut.isPending ? (
+                <>
+                  <Spinner size="sm" />
+                  Слушаю 5 сек…
+                </>
+              ) : ownerQ.data?.enrolled ? (
+                "Дописать образец"
+              ) : (
+                "Записать 5 сек"
+              )}
+            </Button>
+            {ownerQ.data?.enrolled && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={deleteOwnerMut.isPending}
+                className="h-7 rounded-lg px-2 text-xs text-muted hover:text-danger"
+                onClick={() => deleteOwnerMut.mutate()}
+              >
+                Сбросить
+              </Button>
+            )}
+          </div>
+        </div>
+
         {isLoading ? (
           <div className="flex h-40 items-center justify-center">
             <Spinner size="md" />

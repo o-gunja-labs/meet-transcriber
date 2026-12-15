@@ -24,6 +24,14 @@ pub struct MacMicUsersSnapshot {
     pub processes: Vec<MacAudioProcess>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessTapCheck {
+    pub ok: bool,
+    pub frames: u64,
+    pub peak: f32,
+    pub message: String,
+}
+
 /// Найти бинарник `meet-audiotap`: рядом с текущим исполняемым файлом, в `Resources/` бандла или собранный `build.rs`.
 pub fn find_audiotap_bin() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("MEET_AUDIOTAP_BIN") {
@@ -182,10 +190,75 @@ mod imp {
             .spawn()
             .map_err(|e| format!("Не удалось запустить meet-audiotap --watch-mic-users: {e}"))
     }
+
+    pub fn check_process_tap(seconds: u32) -> ProcessTapCheck {
+        let Some(bin) = find_audiotap_bin() else {
+            return ProcessTapCheck {
+                ok: false,
+                frames: 0,
+                peak: 0.0,
+                message: "Помощник meet-audiotap не найден".into(),
+            };
+        };
+        let secs = seconds.clamp(1, 6);
+        let Ok(out) = Command::new(bin)
+            .args([
+                "--check-tap",
+                "--seconds",
+                &secs.to_string(),
+                "--exclude-pid",
+                &std::process::id().to_string(),
+            ])
+            .output()
+        else {
+            return ProcessTapCheck {
+                ok: false,
+                frames: 0,
+                peak: 0.0,
+                message: "Не удалось запустить проверку Process Tap".into(),
+            };
+        };
+        if out.status.code() == Some(77) {
+            return ProcessTapCheck {
+                ok: false,
+                frames: 0,
+                peak: 0.0,
+                message: "Нет разрешения «Запись системного звука» в Системных настройках macOS"
+                    .into(),
+            };
+        }
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+            let frames = v.get("frames").and_then(|x| x.as_u64()).unwrap_or(0);
+            let peak_i16 = v.get("peak").and_then(|x| x.as_f64()).unwrap_or(0.0);
+            let peak = (peak_i16 / 32768.0).clamp(0.0, 1.0) as f32;
+            let ok = frames > 0 && peak > 0.001;
+            let message = if ok {
+                format!("Захват работает (пик {:.0}%)", peak * 100.0)
+            } else if frames > 0 {
+                "Поток открылся, но системного звука не было — включите аудио и проверьте снова"
+                    .into()
+            } else {
+                "Буферы не поступили — проверьте разрешение системного звука".into()
+            };
+            return ProcessTapCheck {
+                ok,
+                frames,
+                peak,
+                message,
+            };
+        }
+        ProcessTapCheck {
+            ok: false,
+            frames: 0,
+            peak: 0.0,
+            message: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod imp {
+    use super::ProcessTapCheck;
     use std::process::Child;
 
     pub fn mic_status() -> String {
@@ -206,8 +279,17 @@ mod imp {
     pub fn spawn_watch_mic_users() -> Result<Child, String> {
         Err("meet-audiotap доступен только на macOS".into())
     }
+    pub fn check_process_tap(_seconds: u32) -> ProcessTapCheck {
+        ProcessTapCheck {
+            ok: true,
+            frames: 1,
+            peak: 0.5,
+            message: "На Windows используется нативный WASAPI Loopback".into(),
+        }
+    }
 }
 
 pub use imp::{
-    mic_status, request_mic, request_screen, screen_preflight, spawn_stream, spawn_watch_mic_users,
+    check_process_tap, mic_status, request_mic, request_screen, screen_preflight, spawn_stream,
+    spawn_watch_mic_users,
 };

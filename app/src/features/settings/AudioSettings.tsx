@@ -1,10 +1,19 @@
+import { useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Activity,
+  CheckCircle2,
+  ChevronDown,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  X,
+} from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Switch } from "../../components/ui/switch";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, RefreshCw, ShieldAlert } from "lucide-react";
 import { api } from "../../lib/ipc";
 import { useRecordingStore } from "../../lib/recordingStore";
-import type { Settings } from "../../lib/types";
+import type { ProcessTapCheck, Settings } from "../../lib/types";
 
 interface Props {
   settings: Settings;
@@ -21,6 +30,10 @@ const BITRATE_PRESETS = [
 export function AudioSettings({ settings, onPatch, isMac }: Props) {
   const qc = useQueryClient();
   const watcher = useRecordingStore((s) => s.watcher);
+  const [tapCheck, setTapCheck] = useState<ProcessTapCheck | null>(null);
+  const [listsOpen, setListsOpen] = useState(false);
+  const [newProc, setNewProc] = useState("");
+  const [newSite, setNewSite] = useState("");
 
   const { data: devices, isFetching: devLoading } = useQuery({
     queryKey: ["audio-devices"],
@@ -41,7 +54,46 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
     },
   });
 
+  const checkTapMut = useMutation({
+    mutationFn: () => api.checkProcessTap(3),
+    onSuccess: setTapCheck,
+  });
+
   const bitrate = settings.recording.opus_bitrate_kbps ?? 64;
+
+  const addProcess = () => {
+    const clean = newProc.trim();
+    if (!clean || settings.auto_record.processes.includes(clean)) return;
+    onPatch({
+      auto_record: { processes: [...settings.auto_record.processes, clean] },
+    });
+    setNewProc("");
+  };
+
+  const removeProcess = (name: string) => {
+    onPatch({
+      auto_record: {
+        processes: settings.auto_record.processes.filter((p) => p !== name),
+      },
+    });
+  };
+
+  const addSite = () => {
+    const clean = newSite.trim();
+    if (!clean || settings.auto_record.call_sites.includes(clean)) return;
+    onPatch({
+      auto_record: { call_sites: [...settings.auto_record.call_sites, clean] },
+    });
+    setNewSite("");
+  };
+
+  const removeSite = (site: string) => {
+    onPatch({
+      auto_record: {
+        call_sites: settings.auto_record.call_sites.filter((s) => s !== site),
+      },
+    });
+  };
 
   return (
     <div className="space-y-6">
@@ -87,31 +139,56 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               )}
             </div>
 
-            <div className="flex items-center justify-between gap-4 py-3">
-              <div>
-                <div className="text-xs font-medium">Системный звук / Запись экрана</div>
-                <div className="text-[11px] text-muted">
-                  {settings.recording.mac_capture === "process_tap"
-                    ? "CoreAudio Process Tap работает без значка записи экрана"
-                    : "ScreenCaptureKit требует разрешение «Запись экрана»"}
+            <div className="flex flex-col gap-2 py-3">
+              <div className="flex items-center justify-between gap-4">
+                <div>
+                  <div className="text-xs font-medium">Системный звук / Запись экрана</div>
+                  <div className="text-[11px] text-muted">
+                    {settings.recording.mac_capture === "process_tap"
+                      ? "CoreAudio Process Tap работает без значка записи экрана"
+                      : "ScreenCaptureKit требует разрешение «Запись экрана»"}
+                  </div>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={checkTapMut.isPending}
+                    onClick={() => checkTapMut.mutate()}
+                    className="h-7 text-xs"
+                  >
+                    <Activity className="h-3.5 w-3.5" />
+                    {checkTapMut.isPending ? "Слушаю 3 с…" : "Тест захвата"}
+                  </Button>
+                  {perms.screen_recording ? (
+                    <span className="flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                      <CheckCircle2 className="h-3.5 w-3.5" />
+                      Готово
+                    </span>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={reqPermMut.isPending}
+                      onClick={() => reqPermMut.mutate("screen")}
+                      className="h-7 rounded-lg text-xs"
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      Разрешить
+                    </Button>
+                  )}
                 </div>
               </div>
-              {perms.screen_recording ? (
-                <span className="flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Готово
-                </span>
-              ) : (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={reqPermMut.isPending}
-                  onClick={() => reqPermMut.mutate("screen")}
-                  className="h-7 rounded-lg text-xs"
+              {tapCheck && (
+                <div
+                  className={`rounded-xl px-3 py-1.5 text-[11px] ${
+                    tapCheck.ok
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                      : "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                  }`}
                 >
-                  <ShieldAlert className="h-3.5 w-3.5" />
-                  Запросить доступ
-                </Button>
+                  {tapCheck.message}
+                </div>
               )}
             </div>
           </div>
@@ -324,7 +401,30 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                   },
                 })
               }
-              className="w-20 rounded-xl bg-surface px-2.5 py-1 text-right text-xs outline-none focus:ring-2 focus:ring-accent/50"
+              className="w-20 rounded-xl bg-surface px-2.5 py-1 text-right text-xs outline-none ring-1 ring-border/40 focus:ring-2 focus:ring-accent/50"
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div className="min-w-0">
+              <div className="text-xs font-medium">Минимальная длительность автозаписи, с</div>
+              <div className="text-[11px] text-muted">
+                Случайные короткие созвоны короче этого порога не сохраняются
+              </div>
+            </div>
+            <input
+              type="number"
+              min={0}
+              max={600}
+              defaultValue={settings.auto_record.min_call_seconds}
+              onBlur={(e) =>
+                onPatch({
+                  auto_record: {
+                    min_call_seconds: Math.max(0, Number(e.target.value) || 0),
+                  },
+                })
+              }
+              className="w-20 rounded-xl bg-surface px-2.5 py-1 text-right text-xs outline-none ring-1 ring-border/40 focus:ring-2 focus:ring-accent/50"
             />
           </div>
 
@@ -343,6 +443,101 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                 onPatch({ auto_record: { browser_require_site: v } })
               }
             />
+          </div>
+
+          {/* Раскрываемый список программ и сайтов звонков (не перегружает экран) */}
+          <div className="py-3">
+            <button
+              type="button"
+              onClick={() => setListsOpen((v) => !v)}
+              className="flex w-full items-center justify-between text-xs font-medium text-foreground/90"
+            >
+              <span>
+                Программы ({settings.auto_record.processes.length}) и сайты звонков (
+                {settings.auto_record.call_sites.length})
+              </span>
+              <ChevronDown
+                className={`h-4 w-4 text-muted transition-transform ${
+                  listsOpen ? "rotate-180" : ""
+                }`}
+              />
+            </button>
+
+            {listsOpen && (
+              <div className="mt-3 space-y-4">
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-muted">
+                    Процессы приложений для звонков
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {settings.auto_record.processes.map((proc) => (
+                      <span
+                        key={proc}
+                        className="inline-flex items-center gap-1 rounded-lg bg-surface px-2 py-1 font-mono text-[11px] ring-1 ring-border/50"
+                      >
+                        {proc}
+                        <button
+                          type="button"
+                          onClick={() => removeProcess(proc)}
+                          className="text-muted hover:text-danger"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={newProc}
+                      onChange={(e) => setNewProc(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && addProcess()}
+                      placeholder="Например Slack или Discord"
+                      className="flex-1 rounded-lg bg-surface px-2.5 py-1 text-xs outline-none ring-1 ring-border/50"
+                    />
+                    <Button size="sm" variant="secondary" onClick={addProcess}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div className="text-[11px] font-medium text-muted">
+                    Подстроки в заголовке окна браузера
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {settings.auto_record.call_sites.map((site) => (
+                      <span
+                        key={site}
+                        className="inline-flex items-center gap-1 rounded-lg bg-surface px-2 py-1 text-[11px] ring-1 ring-border/50"
+                      >
+                        {site}
+                        <button
+                          type="button"
+                          onClick={() => removeSite(site)}
+                          className="text-muted hover:text-danger"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={newSite}
+                      onChange={(e) => setNewSite(e.target.value)}
+                      onKeyDown={(e) => e.key === "Enter" && addSite()}
+                      placeholder="Например Контур Толк или SalutJazz"
+                      className="flex-1 rounded-lg bg-surface px-2.5 py-1 text-xs outline-none ring-1 ring-border/50"
+                    />
+                    <Button size="sm" variant="secondary" onClick={addSite}>
+                      <Plus className="h-3.5 w-3.5" />
+                      Добавить
+                    </Button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </section>

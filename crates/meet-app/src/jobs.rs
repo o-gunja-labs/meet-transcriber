@@ -110,7 +110,22 @@ impl JobManager {
                                 j.message = p.message.clone();
                             });
                             if p.text_ready {
-                                let _ = store.reindex_id(&task.recording_id);
+                                if let Ok(rules) = std::fs::read_to_string(
+                                task.models_dir
+                                    .parent()
+                                    .unwrap_or(&task.models_dir)
+                                    .join("replacements.json"),
+                            )
+                            .and_then(|s| {
+                                serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
+                                    .map_err(std::io::Error::other)
+                            }) {
+                                crate::system::apply_replacements_to_folder(
+                                    &task.recording_dir,
+                                    &rules,
+                                );
+                            }
+                            let _ = store.reindex_id(&task.recording_id);
                                 emit_event(&app_bg, "library:updated", &task.recording_id);
                             }
                         },
@@ -118,6 +133,21 @@ impl JobManager {
 
                     match res {
                         Ok(stats) => {
+                            if let Ok(rules) = std::fs::read_to_string(
+                                task.models_dir
+                                    .parent()
+                                    .unwrap_or(&task.models_dir)
+                                    .join("replacements.json"),
+                            )
+                            .and_then(|s| {
+                                serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
+                                    .map_err(std::io::Error::other)
+                            }) {
+                                crate::system::apply_replacements_to_folder(
+                                    &task.recording_dir,
+                                    &rules,
+                                );
+                            }
                             let _ = store.reindex_id(&task.recording_id);
                             update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
                                 j.status = "done".into();
@@ -223,13 +253,18 @@ impl JobManager {
         self.jobs.lock().unwrap().insert(job_id.clone(), info.clone());
         emit_event(&self.app, "job:updated", &info);
 
+        let hotwords = {
+            let raw = crate::system::read_hotwords(paths);
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
         let options = TranscribeOptions {
             preset: settings.asr.preset.clone(),
             language: settings.asr.language.clone(),
             owner_name: settings.asr.owner_name.clone(),
             voice_threshold: settings.asr.voice_threshold,
             mic_dedupe: settings.asr.mic_dedupe,
-            hotwords: None,
+            hotwords,
             skip_diarization: false,
         };
 

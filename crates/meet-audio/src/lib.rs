@@ -8,9 +8,10 @@ pub mod ring;
 pub mod session;
 pub mod watcher;
 
+pub use audiotap::{check_process_tap, ProcessTapCheck};
 pub use devices::{
-    check_permissions, list_devices, request_permission, AudioDeviceInfo, AudioDevices,
-    AudioPermissions,
+    capture_mic_sample_16k, check_permissions, list_devices, request_permission, AudioDeviceInfo,
+    AudioDevices, AudioPermissions,
 };
 pub use encoder::{OpusTrackWriter, StreamResampler, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
 pub use ring::{LevelMeter, PcmRing, PcmTap, LIVE_SAMPLE_RATE};

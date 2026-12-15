@@ -5,19 +5,25 @@ import type {
   AudioPermissions,
   BootstrapPayload,
   ChatEntry,
+  DiagnosticsPayload,
   ExportResult,
   FinishedRecording,
   JobInfo,
   LibraryQuery,
   LibraryStats,
   LiveSegment,
+  ModelOption,
   ModelStatus,
+  OwnerVoiceStatus,
+  ProcessTapCheck,
   ProviderInfo,
   RecordingDetail,
   RecordingSnapshot,
   RecordingSummary,
+  ReplacementRule,
   Settings,
   SpeakerPanelData,
+  UpdateInfo,
   VoiceProfile,
   WatcherSnapshot,
 } from "./types";
@@ -117,6 +123,28 @@ export const api = {
   clearLiveChat: () => invoke<void>("clear_live_chat"),
   askLiveAssistant: (message: string) =>
     invoke<ChatEntry>("ask_live_assistant", { message }),
+  pickFolder: (title?: string) =>
+    invoke<string | null>("pick_folder", { title: title ?? null }),
+  openPath: (path: string) => invoke<void>("open_path", { path }),
+  setAutostart: (enabled: boolean) =>
+    invoke<Settings>("set_autostart", { enabled }),
+  checkProcessTap: (seconds = 3) =>
+    invoke<ProcessTapCheck>("check_audio_process_tap", { seconds }),
+  getHotwords: () => invoke<string>("get_hotwords"),
+  saveHotwords: (text: string) => invoke<void>("save_hotwords", { text }),
+  getReplacements: () => invoke<ReplacementRule[]>("get_replacements"),
+  saveReplacements: (rules: ReplacementRule[]) =>
+    invoke<void>("save_replacements", { rules }),
+  applyTextFix: (id: string, find: string, replace: string, saveRule = false) =>
+    invoke<number>("apply_text_fix", { id, find, replace, saveRule }),
+  getOwnerVoice: () => invoke<OwnerVoiceStatus>("get_owner_voice"),
+  enrollOwnerVoice: (seconds = 5) =>
+    invoke<OwnerVoiceStatus>("enroll_owner_voice", { seconds }),
+  deleteOwnerVoice: () => invoke<OwnerVoiceStatus>("delete_owner_voice"),
+  listLlmModels: (provider?: string | null) =>
+    invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
+  getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
+  checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
 };
 
 export function audioUrl(

@@ -33,6 +33,12 @@ pub struct ProviderInfo {
     pub hint: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelOption {
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
     pub provider: String,
@@ -157,6 +163,85 @@ pub fn detect_providers(cfg: &LlmConfig) -> Vec<ProviderInfo> {
             hint: "Ollama, LM Studio, vLLM, OpenRouter или любой /v1/chat/completions".into(),
         },
     ]
+}
+
+/// Получить динамический список доступных моделей для выбранного ИИ-провайдера.
+pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) -> Vec<ModelOption> {
+    let prov = provider_override
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty() && s != "auto")
+        .or_else(|| resolve_provider(cfg).ok())
+        .unwrap_or_else(|| "agy".into());
+
+    match prov.as_str() {
+        "agy" => {
+            let Some(bin) = find_binary("agy") else {
+                return Vec::new();
+            };
+            let Ok(out) = Command::new(bin).arg("models").output() else {
+                return Vec::new();
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .lines()
+                .filter_map(|line| {
+                    let mut parts = line.split('\t');
+                    let id = parts.next()?.trim();
+                    let label = parts.next()?.trim();
+                    if id.is_empty() || id.contains(' ') {
+                        return None;
+                    }
+                    Some(ModelOption {
+                        id: id.to_string(),
+                        label: label.to_string(),
+                    })
+                })
+                .collect()
+        }
+        "claude" => vec![
+            ModelOption { id: "sonnet".into(), label: "Claude Sonnet (рекомендуется)".into() },
+            ModelOption { id: "opus".into(), label: "Claude Opus (максимальное качество)".into() },
+            ModelOption { id: "haiku".into(), label: "Claude Haiku (быстрая)".into() },
+        ],
+        "codex" => vec![
+            ModelOption { id: "gpt-5.4".into(), label: "GPT-5.4".into() },
+            ModelOption { id: "o3".into(), label: "o3 (рассуждения)".into() },
+            ModelOption { id: "codex-mini".into(), label: "Codex Mini (быстрая)".into() },
+        ],
+        "openai" => {
+            let Some(base) = cfg.openai_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+                return Vec::new();
+            };
+            let url = format!("{}/models", base.trim_end_matches('/'));
+            let mut req = ureq::get(&url);
+            if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
+            let Ok(mut resp) = req.call() else {
+                return Vec::new();
+            };
+            let Ok(raw) = resp.body_mut().read_to_string() else {
+                return Vec::new();
+            };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                return Vec::new();
+            };
+            v.get("data")
+                .and_then(|d| d.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|m| m.get("id").and_then(|s| s.as_str()))
+                        .take(50)
+                        .map(|id| ModelOption {
+                            id: id.to_string(),
+                            label: id.to_string(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// Выполнить текстовый запрос через выбранный или автоматически подобранный провайдер.
