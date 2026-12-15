@@ -23,6 +23,7 @@ interface Props {
   onPatch: (patch: Record<string, unknown>) => void;
   saving: boolean;
   isMac: boolean;
+  onOpenWizard: () => void;
 }
 
 const SECTIONS: {
@@ -83,6 +84,7 @@ export function SettingsView({
   onPatch,
   saving,
   isMac,
+  onOpenWizard,
 }: Props) {
   const active = useUiStore((s) => s.settingsSection);
   const setActive = useUiStore((s) => s.setSettingsSection);
@@ -361,6 +363,50 @@ export function SettingsView({
                     onChange={(v) => onPatch({ export: { auto_export: v } })}
                   />
                 </SettingRow>
+                <SettingRow label="Добавлять субтитры (Транскрипт.srt)">
+                  <Switch
+                    isSelected={settings.export.include_srt}
+                    onChange={(v) => onPatch({ export: { include_srt: v } })}
+                  />
+                </SettingRow>
+              </SettingCard>
+
+              <SettingCard title="Ссылки на Jira">
+                <SettingRow
+                  label="Базовый URL Jira"
+                  hint="Упоминания задач в тексте автоматически превращаются в ссылки"
+                >
+                  <input
+                    defaultValue={settings.export.jira_base_url ?? ""}
+                    placeholder="https://tasks.example.ru"
+                    onBlur={(e) =>
+                      onPatch({
+                        export: { jira_base_url: e.target.value.trim() || null },
+                      })
+                    }
+                    className="w-64 rounded-xl bg-surface px-3 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-accent/50"
+                  />
+                </SettingRow>
+                <SettingRow
+                  label="Ключи проектов (через запятую)"
+                  hint="Например SMDEV, FACTORY, FEATURES"
+                >
+                  <input
+                    defaultValue={(settings.export.jira_projects ?? []).join(", ")}
+                    placeholder="SMDEV, FACTORY"
+                    onBlur={(e) =>
+                      onPatch({
+                        export: {
+                          jira_projects: e.target.value
+                            .split(",")
+                            .map((s) => s.trim().toUpperCase())
+                            .filter(Boolean),
+                        },
+                      })
+                    }
+                    className="w-64 rounded-xl bg-surface px-3 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-accent/50"
+                  />
+                </SettingRow>
               </SettingCard>
             </>
           )}
@@ -382,6 +428,16 @@ export function SettingsView({
                     {bootstrap.stats.total_recordings} встреч проиндексировано за{" "}
                     {bootstrap.stats.indexed_in_ms} мс
                   </span>
+                </SettingRow>
+                <SettingRow label="Мастер первоначальной настройки">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 rounded-lg px-3 text-xs"
+                    onPress={onOpenWizard}
+                  >
+                    Открыть мастер
+                  </Button>
                 </SettingRow>
               </SettingCard>
 

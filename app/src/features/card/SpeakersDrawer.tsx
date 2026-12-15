@@ -1,0 +1,221 @@
+import { useState } from "react";
+import { Button } from "@heroui/react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Check, Undo2, UserCheck, Users, X } from "lucide-react";
+import { formatShortDuration, speakerBadgeClass } from "../../lib/format";
+import { api } from "../../lib/ipc";
+
+interface Props {
+  recordingId: string;
+  open: boolean;
+  onClose: () => void;
+}
+
+export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
+  const qc = useQueryClient();
+  const [editing, setEditing] = useState<string | null>(null);
+  const [draftName, setDraftName] = useState("");
+  const [saveVoice, setSaveVoice] = useState(true);
+
+  const { data } = useQuery({
+    queryKey: ["recording-speakers", recordingId],
+    queryFn: () => api.listRecordingSpeakers(recordingId),
+    enabled: open,
+  });
+
+  const { data: voices = [] } = useQuery({
+    queryKey: ["voices"],
+    queryFn: api.listVoices,
+    enabled: open,
+  });
+
+  const refresh = () => {
+    qc.invalidateQueries({ queryKey: ["recording-speakers", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recordings"] });
+    qc.invalidateQueries({ queryKey: ["voices"] });
+  };
+
+  const renameMut = useMutation({
+    mutationFn: (p: { oldName: string; newName: string; save: boolean }) =>
+      api.renameRecordingSpeaker(recordingId, p.oldName, p.newName, p.save),
+    onSuccess: () => {
+      setEditing(null);
+      refresh();
+    },
+  });
+
+  const undoMut = useMutation({
+    mutationFn: () => api.undoSpeakerEdit(recordingId),
+    onSuccess: refresh,
+  });
+
+  if (!open) return null;
+
+  const speakers = data?.speakers ?? [];
+
+  return (
+    <aside className="flex h-full w-80 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/40">
+      <div className="flex items-center justify-between border-b border-separator/70 px-4 py-3">
+        <div className="flex items-center gap-2">
+          <Users className="h-4 w-4 text-accent" />
+          <h3 className="text-xs font-semibold">Спикеры встречи</h3>
+        </div>
+        <div className="flex items-center gap-1">
+          {data?.can_undo && (
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={undoMut.isPending}
+              onPress={() => undoMut.mutate()}
+              className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
+            >
+              <Undo2 className="h-3.5 w-3.5" />
+              Отменить
+            </Button>
+          )}
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Закрыть панель спикеров"
+            className="rounded-lg p-1 text-muted hover:bg-surface hover:text-foreground"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      </div>
+
+      <datalist id="meet-voices-datalist">
+        {voices.map((v) => (
+          <option key={v.name} value={v.name} />
+        ))}
+      </datalist>
+
+      <div className="flex-1 space-y-2.5 overflow-y-auto p-3">
+        {speakers.length === 0 ? (
+          <p className="py-10 text-center text-xs text-muted">
+            В этой записи пока нет распознанных спикеров
+          </p>
+        ) : (
+          speakers.map((spk) => {
+            const isEditing = editing === spk.name;
+            return (
+              <div
+                key={spk.name}
+                className="rounded-xl border border-border/60 bg-surface p-3"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span
+                    className={`truncate rounded-md px-2 py-0.5 text-xs font-medium ${speakerBadgeClass(
+                      spk.name,
+                    )}`}
+                  >
+                    {spk.name}
+                  </span>
+                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                    {spk.share_pct}%
+                  </span>
+                </div>
+
+                {/* Полоса доли речи */}
+                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
+                  <div
+                    className="h-full rounded-full bg-accent/70"
+                    style={{ width: `${Math.max(4, spk.share_pct)}%` }}
+                  />
+                </div>
+
+                <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted">
+                  <span>
+                    {formatShortDuration(spk.duration_s)}, реплик: {spk.segment_count}
+                  </span>
+                  {spk.in_voice_db && (
+                    <span className="flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
+                      <UserCheck className="h-3 w-3" />В базе
+                    </span>
+                  )}
+                </div>
+
+                {spk.sample_quote && (
+                  <p className="mt-2 line-clamp-2 text-[11px] italic text-muted">
+                    «{spk.sample_quote}»
+                  </p>
+                )}
+
+                {isEditing ? (
+                  <form
+                    className="mt-2.5 space-y-2"
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      const clean = draftName.trim();
+                      if (clean && clean !== spk.name) {
+                        renameMut.mutate({
+                          oldName: spk.name,
+                          newName: clean,
+                          save: spk.has_embedding && saveVoice,
+                        });
+                      } else {
+                        setEditing(null);
+                      }
+                    }}
+                  >
+                    <input
+                      autoFocus
+                      list="meet-voices-datalist"
+                      value={draftName}
+                      onChange={(e) => setDraftName(e.target.value)}
+                      placeholder="Новое имя или выбрать из базы…"
+                      className="w-full rounded-lg bg-surface-secondary px-2.5 py-1.5 text-xs outline-none ring-1 ring-accent/50"
+                    />
+                    {spk.has_embedding && (
+                      <label className="flex items-center gap-1.5 text-[11px] text-muted">
+                        <input
+                          type="checkbox"
+                          checked={saveVoice}
+                          onChange={(e) => setSaveVoice(e.target.checked)}
+                        />
+                        Запомнить голос в базе
+                      </label>
+                    )}
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        type="submit"
+                        isDisabled={renameMut.isPending}
+                        className="h-7 flex-1 gap-1 rounded-lg text-xs"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        Сохранить
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        onPress={() => setEditing(null)}
+                        className="h-7 rounded-lg text-xs"
+                      >
+                        Отмена
+                      </Button>
+                    </div>
+                  </form>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditing(spk.name);
+                      setDraftName(spk.name);
+                      setSaveVoice(!spk.in_voice_db && spk.has_embedding);
+                    }}
+                    className="mt-2 text-[11px] font-medium text-accent hover:underline"
+                  >
+                    Переименовать или объединить
+                  </button>
+                )}
+              </div>
+            );
+          })
+        )}
+      </div>
+    </aside>
+  );
+}

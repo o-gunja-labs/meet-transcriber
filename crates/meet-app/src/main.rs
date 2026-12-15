@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod api;
 mod commands;
 mod jobs;
 mod media;
@@ -42,6 +43,19 @@ fn main() {
     let media_srv = rt
         .block_on(media::start_media_server(store.clone()))
         .expect("Не удалось запустить локальный медиа-сервер");
+
+    {
+        let dev = settings.read().unwrap().developer.clone();
+        if dev.http_api_enabled {
+            let api_port = dev.http_api_port;
+            let s = store.clone();
+            let cfg = settings.clone();
+            let rec = recorder.clone();
+            rt.spawn(async move {
+                api::spawn_http_api(api_port, s, cfg, rec).await;
+            });
+        }
+    }
 
     // Храним runtime живым всё время жизни приложения
     let _rt_guard = Box::leak(Box::new(rt));
@@ -106,6 +120,11 @@ fn main() {
             commands::improve_transcript,
             commands::ask_assistant,
             commands::clear_assistant_chat,
+            commands::list_recording_speakers,
+            commands::rename_recording_speaker,
+            commands::undo_speaker_edit,
+            commands::export_to_kb,
+            commands::delete_recording,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();

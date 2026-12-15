@@ -1,0 +1,250 @@
+//! Панель спикеров: статистика по участникам встречи, переименование/объединение,
+//! сохранение 256-dim эмбеддинга в базу голосов `voices/*.json` и отмена (Undo).
+
+use crate::StoreError;
+use meet_core::paths::write_atomic;
+use meet_core::{Transcript, VoiceFile, VoiceSample};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::Path;
+use unicode_normalization::UnicodeNormalization;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerStats {
+    pub name: String,
+    pub segment_count: usize,
+    pub duration_s: f64,
+    pub share_pct: f64,
+    pub sample_quote: String,
+    pub has_embedding: bool,
+    pub in_voice_db: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerPanelData {
+    pub speakers: Vec<SpeakerStats>,
+    pub can_undo: bool,
+}
+
+/// Собрать статистику по спикерам записи (доли времени, цитаты, наличие эмбеддинга и профиля в базе голосов).
+pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<SpeakerPanelData, StoreError> {
+    let tr_path = folder.join("transcript.json");
+    if !tr_path.is_file() {
+        return Ok(SpeakerPanelData {
+            speakers: Vec::new(),
+            can_undo: folder.join("transcript.json.bak").is_file(),
+        });
+    }
+    let tr: Transcript = serde_json::from_str(&fs::read_to_string(&tr_path)?)?;
+    let embeddings = load_recording_embeddings(folder);
+    let known_voices = load_voice_names(voices_dir);
+
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut durations: HashMap<String, f64> = HashMap::new();
+    let mut quotes: HashMap<String, String> = HashMap::new();
+    let mut total_dur = 0.0f64;
+
+    for seg in &tr.segments {
+        let name: String = seg.speaker.nfc().collect();
+        let dur = (seg.end - seg.start).max(0.0);
+        *counts.entry(name.clone()).or_default() += 1;
+        *durations.entry(name.clone()).or_default() += dur;
+        total_dur += dur;
+        let q = quotes.entry(name).or_default();
+        if seg.text.len() > q.len() && seg.text.len() <= 220 {
+            *q = seg.text.clone();
+        } else if q.is_empty() {
+            *q = seg.text.chars().take(180).collect();
+        }
+    }
+
+    let mut speakers: Vec<SpeakerStats> = counts
+        .into_iter()
+        .map(|(name, segment_count)| {
+            let duration_s = durations.get(&name).copied().unwrap_or(0.0);
+            let share_pct = if total_dur > 0.0 {
+                (duration_s / total_dur * 1000.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let has_embedding = embeddings.contains_key(&name);
+            let in_voice_db = known_voices.contains(&name);
+            SpeakerStats {
+                sample_quote: quotes.remove(&name).unwrap_or_default(),
+                name,
+                segment_count,
+                duration_s: (duration_s * 10.0).round() / 10.0,
+                share_pct,
+                has_embedding,
+                in_voice_db,
+            }
+        })
+        .collect();
+
+    speakers.sort_by(|a, b| {
+        b.duration_s
+            .partial_cmp(&a.duration_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    Ok(SpeakerPanelData {
+        speakers,
+        can_undo: folder.join("transcript.json.bak").is_file(),
+    })
+}
+
+/// Переименовать или слить спикера `old_name` в `new_name` с сохранением резервной копии для Undo
+/// и опциональным пополнением базы голосов `voices/<new_name>.json`.
+pub fn rename_recording_speaker(
+    folder: &Path,
+    voices_dir: &Path,
+    recording_id: &str,
+    old_name: &str,
+    new_name: &str,
+    save_to_voice_db: bool,
+) -> Result<usize, StoreError> {
+    let old_nfc: String = old_name.trim().nfc().collect();
+    let new_nfc: String = new_name.trim().nfc().collect();
+    if old_nfc.is_empty() || new_nfc.is_empty() || old_nfc == new_nfc {
+        return Ok(0);
+    }
+
+    let tr_path = folder.join("transcript.json");
+    let raw = fs::read_to_string(&tr_path)?;
+    // Сохраняем одношаговый Undo перед правкой
+    write_atomic(&folder.join("transcript.json.bak"), raw.as_bytes())?;
+
+    let mut tr: Transcript = serde_json::from_str(&raw)?;
+    let mut updated = 0usize;
+    for seg in &mut tr.segments {
+        let cur: String = seg.speaker.nfc().collect();
+        if cur == old_nfc {
+            seg.speaker = new_nfc.clone();
+            updated += 1;
+        }
+    }
+    for val in tr.speakers.values_mut() {
+        let cur: String = val.nfc().collect();
+        if cur == old_nfc {
+            *val = new_nfc.clone();
+        }
+    }
+
+    let out = serde_json::to_string_pretty(&tr)?;
+    write_atomic(&tr_path, out.as_bytes())?;
+
+    if save_to_voice_db {
+        let embeddings = load_recording_embeddings(folder);
+        if let Some(emb) = embeddings.get(&old_nfc) {
+            append_voice_sample(voices_dir, &new_nfc, emb.clone(), recording_id)?;
+        }
+    }
+
+    Ok(updated)
+}
+
+/// Отменить последнюю правку спикеров (`transcript.json.bak` -> `transcript.json`).
+pub fn undo_speaker_edit(folder: &Path) -> Result<bool, StoreError> {
+    let bak = folder.join("transcript.json.bak");
+    if !bak.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read(&bak)?;
+    write_atomic(&folder.join("transcript.json"), &raw)?;
+    let _ = fs::remove_file(&bak);
+    Ok(true)
+}
+
+fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
+    let mut map = HashMap::new();
+    let Ok(entries) = fs::read_dir(folder) else {
+        return map;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !name.ends_with("_speakers.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        if let Some(arr) = v.get("speakers").and_then(|s| s.as_array()) {
+            for item in arr {
+                let disp = item
+                    .get("display")
+                    .or_else(|| item.get("label"))
+                    .and_then(|s| s.as_str());
+                let emb: Option<Vec<f32>> = item
+                    .get("embedding")
+                    .and_then(|e| serde_json::from_value(e.clone()).ok());
+                if let (Some(d), Some(e)) = (disp, emb) {
+                    if !e.is_empty() {
+                        map.insert(d.nfc().collect(), e);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn load_voice_names(voices_dir: &Path) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(entries) = fs::read_dir(voices_dir) else {
+        return set;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("json") {
+            if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                set.insert(stem.nfc().collect());
+            }
+        }
+    }
+    set
+}
+
+fn append_voice_sample(
+    voices_dir: &Path,
+    name: &str,
+    embedding: Vec<f32>,
+    recording_id: &str,
+) -> Result<(), StoreError> {
+    fs::create_dir_all(voices_dir)?;
+    let safe = name
+        .chars()
+        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
+        .collect::<String>();
+    let path = voices_dir.join(format!("{safe}.json"));
+    let mut vf: VoiceFile = if path.is_file() {
+        fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    } else {
+        VoiceFile::default()
+    };
+
+    let date = recording_id.get(..10).map(String::from);
+    vf.samples.push(VoiceSample {
+        embedding,
+        source: Some("meet-1.0".into()),
+        label: Some(name.to_string()),
+        date,
+        recording: Some(recording_id.to_string()),
+        id: Some(Uuid::new_v4().simple().to_string()),
+        extra: Default::default(),
+    });
+    let json = serde_json::to_string_pretty(&vf)?;
+    write_atomic(&path, json.as_bytes())?;
+    Ok(())
+}

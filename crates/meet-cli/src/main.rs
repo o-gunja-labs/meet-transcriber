@@ -195,12 +195,34 @@ fn main() -> Result<()> {
             )?;
             println!("{}", reply.text.unwrap_or_default());
         }
+        Some("status") => {
+            let store = Store::open(&paths, &settings)?;
+            let stats = store.sync()?;
+            let llm_cfg = LlmConfig::from(&settings.llm);
+            let out = serde_json::json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "stats": stats,
+                "permissions": check_permissions(),
+                "providers": detect_providers(&llm_cfg),
+            });
+            println!("{}", serde_json::to_string_pretty(&out)?);
+        }
+        Some("kb-export") => {
+            let target = args
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("Укажите id записи"))?;
+            let force = args.iter().any(|a| a == "--force");
+            let store = Store::open(&paths, &settings)?;
+            store.sync()?;
+            let res = store.export_to_kb(target, &settings.export, force)?;
+            println!("{}", serde_json::to_string_pretty(&res)?);
+        }
         Some("ml-worker") => {
             run_ml_worker(&models_dir)?;
         }
         Some(cmd) => {
             eprintln!(
-                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, devices, record, providers, summary, analyze, title, improve, ask, ml-worker"
+                "Неизвестная команда: {cmd}. Доступны: status, index, search, voices, models, download, transcribe, devices, record, providers, summary, analyze, title, improve, ask, kb-export, ml-worker"
             );
             std::process::exit(2);
         }

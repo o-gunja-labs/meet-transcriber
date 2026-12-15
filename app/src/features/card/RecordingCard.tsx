@@ -3,6 +3,7 @@ import { Button, Spinner } from "@heroui/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  BookUp,
   Check,
   FileText,
   FolderOpen,
@@ -12,6 +13,7 @@ import {
   RefreshCw,
   Sparkles,
   Terminal,
+  Users,
   Wand2,
 } from "lucide-react";
 import {
@@ -29,6 +31,7 @@ import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/stor
 import type { Chapter, Segment } from "../../lib/types";
 import { AssistantTab } from "./AssistantTab";
 import { AudioPlayer } from "./AudioPlayer";
+import { SpeakersDrawer } from "./SpeakersDrawer";
 
 interface Props {
   recordingId: string;
@@ -50,6 +53,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const [titleDraft, setTitleDraft] = useState("");
   const [assistantQuote, setAssistantQuote] = useState<string | null>(null);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
+  const [speakersOpen, setSpeakersOpen] = useState(false);
+  const [exportNotice, setExportNotice] = useState<string | null>(null);
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
@@ -102,6 +107,19 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       refreshCard();
     },
     onError: (e) => setAiMessage(String(e)),
+  });
+
+  const exportKbMut = useMutation({
+    mutationFn: () => api.exportToKb(recordingId, false),
+    onSuccess: (res) => {
+      const skipped =
+        res.skipped_modified.length > 0
+          ? ` (не перезаписаны изменённые вручную: ${res.skipped_modified.join(", ")})`
+          : "";
+      setExportNotice(`Выгружено в ${res.export_dir}${skipped}`);
+      refreshCard();
+    },
+    onError: (e) => setExportNotice(String(e)),
   });
 
   const aiBusy =
@@ -223,6 +241,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   ];
 
   return (
+    <div className="flex h-full min-w-0 flex-1 overflow-hidden bg-background">
     <main className="flex h-full min-w-0 flex-1 flex-col bg-background">
       {/* Шапка карточки */}
       <header
@@ -318,6 +337,33 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
           </div>
 
           <div className="flex shrink-0 items-center gap-1.5">
+            {summary.has_transcript && (
+              <Button
+                size="sm"
+                variant={summary.kb_export_path ? "secondary" : "primary"}
+                isDisabled={exportKbMut.isPending}
+                className="h-8 gap-1.5 rounded-xl px-3 text-xs"
+                onPress={() => exportKbMut.mutate()}
+              >
+                <BookUp className="h-3.5 w-3.5" />
+                {exportKbMut.isPending
+                  ? "Выгружаю…"
+                  : summary.kb_export_path
+                    ? "Обновить в базе"
+                    : "В базу знаний"}
+              </Button>
+            )}
+            {summary.has_transcript && (
+              <Button
+                size="sm"
+                variant={speakersOpen ? "secondary" : "ghost"}
+                className="h-8 gap-1.5 rounded-xl px-2.5 text-xs"
+                onPress={() => setSpeakersOpen((v) => !v)}
+              >
+                <Users className="h-3.5 w-3.5" />
+                Спикеры
+              </Button>
+            )}
             {summary.has_audio && (
               <Button
                 size="sm"
@@ -333,7 +379,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             <Button
               size="sm"
               variant="secondary"
-              className="h-8 gap-1.5 rounded-xl px-3 text-xs"
+              className="h-8 gap-1.5 rounded-xl px-2.5 text-xs"
               onPress={() => api.openInFolder(recordingId)}
             >
               <FolderOpen className="h-3.5 w-3.5" />
@@ -342,7 +388,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             <Button
               size="sm"
               variant="ghost"
-              className="h-8 gap-1.5 rounded-xl px-3 text-xs text-muted hover:text-foreground"
+              className="h-8 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
               onPress={() => api.openInTerminal(recordingId)}
             >
               <Terminal className="h-3.5 w-3.5" />
@@ -350,6 +396,19 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             </Button>
           </div>
         </div>
+
+        {exportNotice && (
+          <div className="flex items-center justify-between gap-2 rounded-xl bg-surface-secondary px-3 py-1.5 text-xs text-foreground/90">
+            <span className="truncate">{exportNotice}</span>
+            <button
+              type="button"
+              onClick={() => setExportNotice(null)}
+              className="shrink-0 text-[11px] text-muted hover:text-foreground"
+            >
+              Скрыть
+            </button>
+          </div>
+        )}
 
         {/* Живая полоса прогресса расшифровки */}
         {activeJob && (isJobRunning || activeJob.status === "failed") && (
@@ -652,5 +711,11 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
         />
       )}
     </main>
+    <SpeakersDrawer
+      recordingId={recordingId}
+      open={speakersOpen}
+      onClose={() => setSpeakersOpen(false)}
+    />
+    </div>
   );
 }

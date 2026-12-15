@@ -1,8 +1,13 @@
 //! Хранилище Meet 1.0: SQLite FTS5 индекс, чтение архива 0.6.x и база голосов.
 
 pub mod db;
+pub mod kb_export;
 pub mod reader;
+pub mod speakers;
 pub mod voices;
+
+pub use kb_export::ExportResult;
+pub use speakers::{SpeakerPanelData, SpeakerStats};
 
 use crate::db::IndexDb;
 use meet_core::paths::write_atomic;
@@ -261,6 +266,62 @@ impl Store {
 
     pub fn delete_voice(&self, name: &str) -> StoreResult<()> {
         voices::delete_voice(&self.voices_dir, name)?;
+        Ok(())
+    }
+
+    pub fn list_recording_speakers(&self, id: &str) -> StoreResult<SpeakerPanelData> {
+        let dir = self.recording_dir(id)?;
+        speakers::list_recording_speakers(&dir, &self.voices_dir)
+    }
+
+    pub fn rename_recording_speaker(
+        &self,
+        id: &str,
+        old_name: &str,
+        new_name: &str,
+        save_to_voice_db: bool,
+    ) -> StoreResult<usize> {
+        let dir = self.recording_dir(id)?;
+        let n = speakers::rename_recording_speaker(
+            &dir,
+            &self.voices_dir,
+            id,
+            old_name,
+            new_name,
+            save_to_voice_db,
+        )?;
+        self.reindex_id(id)?;
+        Ok(n)
+    }
+
+    pub fn undo_speaker_edit(&self, id: &str) -> StoreResult<bool> {
+        let dir = self.recording_dir(id)?;
+        let ok = speakers::undo_speaker_edit(&dir)?;
+        if ok {
+            self.reindex_id(id)?;
+        }
+        Ok(ok)
+    }
+
+    pub fn export_to_kb(
+        &self,
+        id: &str,
+        export_settings: &meet_core::settings::ExportSettings,
+        force: bool,
+    ) -> StoreResult<ExportResult> {
+        let dir = self.recording_dir(id)?;
+        let res = kb_export::export_to_kb(&dir, id, export_settings, force)?;
+        self.reindex_id(id)?;
+        Ok(res)
+    }
+
+    pub fn delete_recording(&self, id: &str) -> StoreResult<()> {
+        let dir = self.recording_dir(id)?;
+        if dir.is_dir() {
+            fs::remove_dir_all(&dir)?;
+        }
+        let mut db = self.db.lock().unwrap();
+        db.apply_diff(&[], &[id.to_string()])?;
         Ok(())
     }
 }

@@ -6,6 +6,7 @@ import { FileText } from "lucide-react";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { FirstRunWizard } from "./components/FirstRunWizard";
 import { RecordingBar } from "./components/RecordingBar";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
@@ -37,6 +38,7 @@ export function App() {
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  const [wizardManualOpen, setWizardManualOpen] = useState(false);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -303,6 +305,7 @@ export function App() {
                   onPatch={(patch) => patchSettingsMut.mutate(patch)}
                   saving={patchSettingsMut.isPending}
                   isMac={isMac}
+                  onOpenWizard={() => setWizardManualOpen(true)}
                 />
               </ErrorBoundary>
             )}
@@ -315,6 +318,25 @@ export function App() {
           onSync={() => syncMut.mutate()}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
+          }}
+        />
+
+        <FirstRunWizard
+          open={
+            wizardManualOpen ||
+            (!bootstrap.settings.ui.wizard_completed &&
+              !bootstrap.settings.ui.terms_accepted &&
+              bootstrap.stats.total_recordings === 0)
+          }
+          isMac={isMac}
+          onFinish={() => {
+            setWizardManualOpen(false);
+            patchSettingsMut.mutate({
+              ui: {
+                wizard_completed: true,
+                terms_accepted: new Date().toISOString().slice(0, 10),
+              },
+            });
           }}
         />
       </div>

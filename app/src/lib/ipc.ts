@@ -5,6 +5,7 @@ import type {
   AudioPermissions,
   BootstrapPayload,
   ChatEntry,
+  ExportResult,
   FinishedRecording,
   JobInfo,
   LibraryQuery,
@@ -15,6 +16,7 @@ import type {
   RecordingSnapshot,
   RecordingSummary,
   Settings,
+  SpeakerPanelData,
   VoiceProfile,
   WatcherSnapshot,
 } from "./types";
@@ -83,6 +85,24 @@ export const api = {
     }),
   clearAssistantChat: (id: string) =>
     invoke<void>("clear_assistant_chat", { id }),
+  listRecordingSpeakers: (id: string) =>
+    invoke<SpeakerPanelData>("list_recording_speakers", { id }),
+  renameRecordingSpeaker: (
+    id: string,
+    oldName: string,
+    newName: string,
+    saveToVoiceDb = false,
+  ) =>
+    invoke<number>("rename_recording_speaker", {
+      id,
+      oldName,
+      newName,
+      saveToVoiceDb,
+    }),
+  undoSpeakerEdit: (id: string) => invoke<boolean>("undo_speaker_edit", { id }),
+  exportToKb: (id: string, force = false) =>
+    invoke<ExportResult>("export_to_kb", { id, force }),
+  deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
 };
 
 export function audioUrl(

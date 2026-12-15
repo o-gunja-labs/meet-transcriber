@@ -309,3 +309,25 @@ export interface ProviderInfo {
   binary_path: string | null;
   hint: string;
 }
+
+export interface SpeakerStats {
+  name: string;
+  segment_count: number;
+  duration_s: number;
+  share_pct: number;
+  sample_quote: string;
+  has_embedding: boolean;
+  in_voice_db: boolean;
+}
+
+export interface SpeakerPanelData {
+  speakers: SpeakerStats[];
+  can_undo: boolean;
+}
+
+export interface ExportResult {
+  export_dir: string;
+  written_files: string[];
+  skipped_modified: string[];
+  renamed_from: string | null;
+}

@@ -17,7 +17,7 @@ use meet_llm::{
     ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
-use meet_store::Store;
+use meet_store::{ExportResult, SpeakerPanelData, Store};
 use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -456,6 +456,77 @@ pub fn clear_assistant_chat(
     llm_clear_chat(&folder).map_err(|e| e.to_string())?;
     let _ = state.store.reindex_id(&id);
     let _ = app.emit("library:updated", &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_recording_speakers(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<SpeakerPanelData, String> {
+    state
+        .store
+        .list_recording_speakers(&id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn rename_recording_speaker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    old_name: String,
+    new_name: String,
+    save_to_voice_db: Option<bool>,
+) -> Result<usize, String> {
+    let n = state
+        .store
+        .rename_recording_speaker(&id, &old_name, &new_name, save_to_voice_db.unwrap_or(false))
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", &id);
+    Ok(n)
+}
+
+#[tauri::command]
+pub fn undo_speaker_edit(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let ok = state
+        .store
+        .undo_speaker_edit(&id)
+        .map_err(|e| e.to_string())?;
+    if ok {
+        let _ = app.emit("library:updated", &id);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
+pub fn export_to_kb(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    force: Option<bool>,
+) -> Result<ExportResult, String> {
+    let exp_settings = state.settings.read().unwrap().export.clone();
+    let res = state
+        .store
+        .export_to_kb(&id, &exp_settings, force.unwrap_or(false))
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", &id);
+    Ok(res)
+}
+
+#[tauri::command]
+pub fn delete_recording(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<(), String> {
+    state.store.delete_recording(&id).map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "");
     Ok(())
 }
 
