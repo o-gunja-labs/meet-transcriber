@@ -13,6 +13,7 @@ import {
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type { BootstrapPayload, Settings } from "../../lib/types";
+import { AudioSettings } from "./AudioSettings";
 import { ModelsCatalog } from "./ModelsCatalog";
 
 interface Props {
@@ -249,51 +250,13 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="Запись и звук"
-                subtitle="Нативный аудиоконтур без виртуальных кабелей (подключается на Этапе 3)."
+                subtitle="Двухдорожечный захват 48 кГц Fullband Opus без виртуальных кабелей и лишних процессов."
               />
-              <SettingCard title="Автозапись звонков">
-                <SettingRow
-                  label="Автоматически записывать звонки"
-                  hint="Запускать запись при старте созвона в Zoom, Teams, Dion, Телемосте и браузере"
-                >
-                  <Switch
-                    isSelected={settings.auto_record.enabled}
-                    onChange={(v) => onPatch({ auto_record: { enabled: v } })}
-                  />
-                </SettingRow>
-                <SettingRow
-                  label="Ждать возвращения после обрыва, мин"
-                  hint="Обрыв связи не разделит встречу на две"
-                >
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    defaultValue={settings.auto_record.grace_minutes}
-                    onBlur={(e) =>
-                      onPatch({
-                        auto_record: {
-                          grace_minutes: Math.max(1, Number(e.target.value) || 10),
-                        },
-                      })
-                    }
-                    className="w-20 rounded-xl bg-surface px-2.5 py-1 text-right text-xs outline-none focus:ring-2 focus:ring-accent/50"
-                  />
-                </SettingRow>
-                {isMac && (
-                  <SettingRow
-                    label="Не брать Bluetooth-микрофон без звонка"
-                    hint="Предотвращает переход наушников в режим HFP при обычном прослушивании"
-                  >
-                    <Switch
-                      isSelected={settings.recording.skip_bluetooth_mic}
-                      onChange={(v) =>
-                        onPatch({ recording: { skip_bluetooth_mic: v } })
-                      }
-                    />
-                  </SettingRow>
-                )}
-              </SettingCard>
+              <AudioSettings
+                settings={settings}
+                onPatch={onPatch}
+                isMac={isMac}
+              />
             </>
           )}
 

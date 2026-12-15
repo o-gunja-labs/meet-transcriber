@@ -2,6 +2,7 @@
 //! расшифровка и изолированный воркер `meet ml-worker --stdio`.
 
 use anyhow::Result;
+use meet_audio::{check_permissions, list_devices, RecordingConfig, RecordingSession};
 use meet_core::{AppPaths, LibraryQuery, Settings};
 use meet_ml::models::{MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34};
 use meet_ml::{MlEngine, TranscribeOptions};
@@ -89,12 +90,52 @@ fn main() -> Result<()> {
             })?;
             println!("{}", serde_json::to_string_pretty(&stats)?);
         }
+        Some("devices") => {
+            let info = serde_json::json!({
+                "devices": list_devices(),
+                "permissions": check_permissions(),
+            });
+            println!("{}", serde_json::to_string_pretty(&info)?);
+        }
+        Some("record") => {
+            let seconds: Option<u64> = args
+                .windows(2)
+                .find(|w| w[0] == "--seconds")
+                .and_then(|w| w[1].parse().ok());
+            let title: Option<String> = args
+                .windows(2)
+                .find(|w| w[0] == "--title")
+                .map(|w| w[1].clone());
+            let temporary = args.iter().any(|a| a == "--temporary");
+            let cfg = RecordingConfig {
+                recordings_dir: settings.recordings_dir(&paths),
+                mic_device: settings.recording.mic_device.clone(),
+                sys_device: settings.recording.sys_device.clone(),
+                mac_capture: settings.recording.mac_capture.clone(),
+                skip_bluetooth_mic: settings.recording.skip_bluetooth_mic,
+                opus_bitrate_kbps: settings.recording.opus_bitrate_kbps,
+                title,
+                temporary,
+                auto_started: false,
+                call_app: None,
+            };
+            let session = RecordingSession::start(cfg)?;
+            eprintln!("Запись началась: {} (Enter — остановить)", session.id());
+            if let Some(secs) = seconds {
+                std::thread::sleep(std::time::Duration::from_secs(secs));
+            } else {
+                let mut line = String::new();
+                let _ = io::stdin().read_line(&mut line);
+            }
+            let finished = session.stop(false)?;
+            println!("{}", serde_json::to_string_pretty(&finished)?);
+        }
         Some("ml-worker") => {
             run_ml_worker(&models_dir)?;
         }
         Some(cmd) => {
             eprintln!(
-                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, ml-worker"
+                "Неизвестная команда: {cmd}. Доступны: index, search, voices, models, download, transcribe, devices, record, ml-worker"
             );
             std::process::exit(2);
         }

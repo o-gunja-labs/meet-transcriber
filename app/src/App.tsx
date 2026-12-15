@@ -6,14 +6,22 @@ import { FileText } from "lucide-react";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { RecordingBar } from "./components/RecordingBar";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
 import { SettingsView } from "./features/settings/SettingsView";
 import { VoicesView } from "./features/voices/VoicesView";
 import { api } from "./lib/ipc";
 import { useJobsStore } from "./lib/jobsStore";
+import { useRecordingStore } from "./lib/recordingStore";
 import { useUiStore } from "./lib/store";
-import type { DownloadProgress, JobInfo } from "./lib/types";
+import type {
+  DownloadProgress,
+  JobInfo,
+  RecordingSnapshot,
+  Settings,
+  WatcherSnapshot,
+} from "./lib/types";
 
 export function App() {
   const qc = useQueryClient();
@@ -83,13 +91,40 @@ export function App() {
             qc.invalidateQueries({ queryKey: ["recording-detail", e.payload] });
           }
         });
+        const u5 = await listen<RecordingSnapshot>("recording:state", (e) => {
+          useRecordingStore.getState().setRecording(e.payload);
+        });
+        const u6 = await listen<RecordingSnapshot>("recording:levels", (e) => {
+          useRecordingStore.getState().setRecording(e.payload);
+        });
+        const u7 = await listen<WatcherSnapshot>("watcher:state", (e) => {
+          useRecordingStore.getState().setWatcher(e.payload);
+        });
+        const u8 = await listen<Settings>("settings:updated", (e) => {
+          qc.setQueryData(["bootstrap"], (cur: typeof bootstrap) =>
+            cur ? { ...cur, settings: e.payload } : cur,
+          );
+        });
+        // Первоначальная синхронизация статуса записи и вотчера
+        api
+          .getRecordingStatus()
+          .then((s) => useRecordingStore.getState().setRecording(s))
+          .catch(() => {});
+        api
+          .getWatcherStatus()
+          .then((w) => useRecordingStore.getState().setWatcher(w))
+          .catch(() => {});
         if (cancelled) {
           u1();
           u2();
           u3();
           u4();
+          u5();
+          u6();
+          u7();
+          u8();
         } else {
-          cleanups.push(u1, u2, u3, u4);
+          cleanups.push(u1, u2, u3, u4, u5, u6, u7, u8);
         }
       } catch {
         // В браузерном preview вне Tauri событий нет
@@ -171,6 +206,32 @@ export function App() {
     patchSettingsMut.mutate({ ui: { theme: isDark ? "light" : "dark" } });
   }, [isDark, patchSettingsMut]);
 
+  const handleToggleRecord = useCallback(async () => {
+    const active = useRecordingStore.getState().recording.active;
+    if (active) {
+      const fin = await api.stopRecording(false);
+      if (!fin.discarded) {
+        qc.invalidateQueries({ queryKey: ["recordings"] });
+        selectRecording(fin.id);
+        setSection("recordings");
+      }
+    } else {
+      await api.startRecording(null, false);
+    }
+  }, [qc, selectRecording, setSection]);
+
+  // Горячая клавиша ⌘R / Ctrl+R для старта/остановки записи
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.code === "KeyR" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        handleToggleRecord().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [handleToggleRecord]);
+
   if (bootLoading || !bootstrap) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-background">
@@ -186,55 +247,75 @@ export function App() {
           isMac={isMac}
           syncing={syncMut.isPending}
           onSync={() => syncMut.mutate()}
+          onToggleRecord={() => {
+            handleToggleRecord().catch(() => {});
+          }}
         />
 
-        {section === "recordings" && (
-          <div className="flex h-full min-w-0 flex-1 overflow-hidden">
-            <RecordingsSidebar
-              recordings={recordings}
-              loading={listLoading}
-              stats={bootstrap.stats}
-              isMac={isMac}
-            />
-            <ErrorBoundary scope="card">
-              {selectedId ? (
-                <RecordingCard
-                  recordingId={selectedId}
-                  mediaPort={bootstrap.media_port}
-                  mediaToken={bootstrap.media_token}
+        <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
+          <RecordingBar
+            onStopped={(id) => {
+              qc.invalidateQueries({ queryKey: ["recordings"] });
+              if (id) {
+                selectRecording(id);
+                setSection("recordings");
+              }
+            }}
+          />
+
+          <div className="flex min-h-0 flex-1 overflow-hidden">
+            {section === "recordings" && (
+              <div className="flex h-full min-w-0 flex-1 overflow-hidden">
+                <RecordingsSidebar
+                  recordings={recordings}
+                  loading={listLoading}
+                  stats={bootstrap.stats}
+                  isMac={isMac}
                 />
-              ) : (
-                <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 text-muted">
-                  <FileText className="h-8 w-8 opacity-40" />
-                  <p className="text-sm">Выберите встречу в списке слева</p>
-                </div>
-              )}
-            </ErrorBoundary>
+                <ErrorBoundary scope="card">
+                  {selectedId ? (
+                    <RecordingCard
+                      recordingId={selectedId}
+                      mediaPort={bootstrap.media_port}
+                      mediaToken={bootstrap.media_token}
+                    />
+                  ) : (
+                    <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 text-muted">
+                      <FileText className="h-8 w-8 opacity-40" />
+                      <p className="text-sm">Выберите встречу в списке слева</p>
+                    </div>
+                  )}
+                </ErrorBoundary>
+              </div>
+            )}
+
+            {section === "voices" && (
+              <ErrorBoundary scope="voices">
+                <VoicesView isMac={isMac} />
+              </ErrorBoundary>
+            )}
+
+            {section === "settings" && (
+              <ErrorBoundary scope="settings">
+                <SettingsView
+                  bootstrap={bootstrap}
+                  settings={bootstrap.settings}
+                  onPatch={(patch) => patchSettingsMut.mutate(patch)}
+                  saving={patchSettingsMut.isPending}
+                  isMac={isMac}
+                />
+              </ErrorBoundary>
+            )}
           </div>
-        )}
-
-        {section === "voices" && (
-          <ErrorBoundary scope="voices">
-            <VoicesView isMac={isMac} />
-          </ErrorBoundary>
-        )}
-
-        {section === "settings" && (
-          <ErrorBoundary scope="settings">
-            <SettingsView
-              bootstrap={bootstrap}
-              settings={bootstrap.settings}
-              onPatch={(patch) => patchSettingsMut.mutate(patch)}
-              saving={patchSettingsMut.isPending}
-              isMac={isMac}
-            />
-          </ErrorBoundary>
-        )}
+        </div>
 
         <CommandPalette
           isDark={isDark}
           onToggleTheme={handleToggleTheme}
           onSync={() => syncMut.mutate()}
+          onToggleRecord={() => {
+            handleToggleRecord().catch(() => {});
+          }}
         />
       </div>
     </ErrorBoundary>

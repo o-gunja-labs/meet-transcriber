@@ -3,28 +3,38 @@ import { Kbd } from "@heroui/react";
 import { useQuery } from "@tanstack/react-query";
 import {
   FileText,
+  Mic,
   Moon,
   RefreshCw,
   Search,
   Settings as SettingsIcon,
+  Square,
   Sun,
   Users,
 } from "lucide-react";
 import { api } from "../lib/ipc";
 import { formatDateTime, formatShortDuration } from "../lib/format";
+import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore } from "../lib/store";
 
 interface Props {
   onToggleTheme: () => void;
   onSync: () => void;
+  onToggleRecord: () => void;
   isDark: boolean;
 }
 
-export function CommandPalette({ onToggleTheme, onSync, isDark }: Props) {
+export function CommandPalette({
+  onToggleTheme,
+  onSync,
+  onToggleRecord,
+  isDark,
+}: Props) {
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const setSection = useUiStore((s) => s.setSection);
   const selectRecording = useUiStore((s) => s.selectRecording);
+  const isRecording = useRecordingStore((s) => s.recording.active);
 
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
@@ -43,6 +53,12 @@ export function CommandPalette({ onToggleTheme, onSync, isDark }: Props) {
 
   const actions = useMemo(
     () => [
+      {
+        id: "act-record",
+        label: isRecording ? "Остановить текущую запись" : "Начать новую запись",
+        icon: isRecording ? Square : Mic,
+        run: onToggleRecord,
+      },
       {
         id: "act-voices",
         label: "Открыть базу голосов",
@@ -68,7 +84,7 @@ export function CommandPalette({ onToggleTheme, onSync, isDark }: Props) {
         run: onSync,
       },
     ],
-    [isDark, onSync, onToggleTheme, setSection],
+    [isDark, isRecording, onSync, onToggleRecord, onToggleTheme, setSection],
   );
 
   const filteredActions = useMemo(() => {

@@ -1,14 +1,19 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  AudioDevices,
+  AudioPermissions,
   BootstrapPayload,
+  FinishedRecording,
   JobInfo,
   LibraryQuery,
   LibraryStats,
   ModelStatus,
   RecordingDetail,
+  RecordingSnapshot,
   RecordingSummary,
   Settings,
   VoiceProfile,
+  WatcherSnapshot,
 } from "./types";
 
 export const api = {
@@ -47,6 +52,21 @@ export const api = {
   pickAndImportAudio: () =>
     invoke<RecordingSummary | null>("pick_and_import_audio"),
   listJobs: () => invoke<JobInfo[]>("list_jobs"),
+  startRecording: (title?: string | null, temporary = false) =>
+    invoke<RecordingSnapshot>("start_recording", {
+      title: title ?? null,
+      temporary,
+    }),
+  stopRecording: (discard = false) =>
+    invoke<FinishedRecording>("stop_recording", { discard }),
+  setRecordingTitle: (title: string | null) =>
+    invoke<RecordingSnapshot>("set_recording_title", { title }),
+  getRecordingStatus: () => invoke<RecordingSnapshot>("get_recording_status"),
+  listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
+  checkAudioPermissions: () => invoke<AudioPermissions>("check_audio_permissions"),
+  requestAudioPermission: (kind: "microphone" | "screen") =>
+    invoke<AudioPermissions>("request_audio_permission", { kind }),
+  getWatcherStatus: () => invoke<WatcherSnapshot>("get_watcher_status"),
 };
 
 export function audioUrl(

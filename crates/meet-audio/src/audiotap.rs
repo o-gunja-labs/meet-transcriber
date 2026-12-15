@@ -1,0 +1,213 @@
+//! Обёртка над нативным помощником `meet-audiotap` (macOS 13+ ScreenCaptureKit / 14.4+ CoreAudio Process Tap).
+//! На Windows/Linux возвращает аккуратные заглушки без условной компиляции у вызывающего кода.
+
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacAudioProcess {
+    pub pid: u32,
+    pub name: String,
+    #[serde(default)]
+    pub running_input: bool,
+    #[serde(default)]
+    pub running_output: bool,
+    #[serde(default)]
+    pub input_devices: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MacMicUsersSnapshot {
+    #[serde(default)]
+    pub supported: bool,
+    #[serde(default)]
+    pub processes: Vec<MacAudioProcess>,
+}
+
+/// Найти бинарник `meet-audiotap`: рядом с текущим исполняемым файлом, в `Resources/` бандла или собранный `build.rs`.
+pub fn find_audiotap_bin() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var("MEET_AUDIOTAP_BIN") {
+        let p = PathBuf::from(env_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("meet-audiotap");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+            // macOS .app/Contents/MacOS/Meet -> ../Resources/meet-audiotap
+            if let Some(contents) = dir.parent() {
+                let res = contents.join("Resources").join("meet-audiotap");
+                if res.is_file() {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    if let Some(built) = option_env!("MEET_AUDIOTAP_BUILT_PATH") {
+        let p = PathBuf::from(built);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use super::*;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    pub fn mic_status() -> String {
+        let Some(bin) = find_audiotap_bin() else {
+            return "unknown".into();
+        };
+        let Ok(out) = Command::new(bin).arg("--mic-status").output() else {
+            return "unknown".into();
+        };
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v.get("microphone").and_then(|s| s.as_str()).map(String::from))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    pub fn request_mic() -> String {
+        let Some(bin) = find_audiotap_bin() else {
+            return "unknown".into();
+        };
+        let Ok(out) = Command::new(bin).arg("--request-mic").output() else {
+            return "unknown".into();
+        };
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v.get("microphone").and_then(|s| s.as_str()).map(String::from))
+            .unwrap_or_else(|| "unknown".into())
+    }
+
+    pub fn screen_preflight() -> bool {
+        let Some(bin) = find_audiotap_bin() else {
+            return false;
+        };
+        Command::new(bin)
+            .arg("--preflight")
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    pub fn request_screen() -> bool {
+        let Some(bin) = find_audiotap_bin() else {
+            return false;
+        };
+        let Ok(out) = Command::new(bin).arg("--request-screen").output() else {
+            return false;
+        };
+        serde_json::from_slice::<serde_json::Value>(&out.stdout)
+            .ok()
+            .and_then(|v| v.get("screen").and_then(|s| s.as_str()).map(|s| s == "granted"))
+            .unwrap_or(false)
+    }
+
+    /// Запустить потоковый захват системного звука `meet-audiotap --stream`.
+    /// Возвращает дочерний процесс (у которого `stdout` уже после JSON-рукопожатия отдаёт сырой `s16le` 48 кГц моно).
+    pub fn spawn_stream(source: &str, exclude_pid: u32) -> Result<(Child, u32), String> {
+        let bin = find_audiotap_bin()
+            .ok_or_else(|| "Помощник meet-audiotap не найден".to_string())?;
+        let src_arg = if source == "screencapturekit" || source == "screen" {
+            "screen"
+        } else {
+            "process_tap"
+        };
+        let mut child = Command::new(bin)
+            .args([
+                "--stream",
+                "--rate",
+                "48000",
+                "--channels",
+                "1",
+                "--source",
+                src_arg,
+                "--exclude-pid",
+                &exclude_pid.to_string(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить meet-audiotap: {e}"))?;
+
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| "Нет stdout у meet-audiotap".to_string())?;
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Ошибка рукопожатия meet-audiotap: {e}"))?;
+        if line.trim().is_empty() {
+            let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
+            return Err(match status {
+                77 => "Нет разрешения на запись системного звука или экрана".into(),
+                69 => "Текущая версия macOS не поддерживает выбранный режим захвата".into(),
+                _ => format!("meet-audiotap завершился с кодом {status}"),
+            });
+        }
+        let handshake: serde_json::Value = serde_json::from_str(line.trim())
+            .map_err(|e| format!("Некорректное рукопожатие meet-audiotap: {e}"))?;
+        let rate = handshake
+            .get("rate")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(48_000) as u32;
+
+        // Возвращаем внутренний stdout обратно (BufReader больше не читает, остаток байтов должен быть пуст после '\n',
+        // но на всякий случай если в буфере что-то успело прийти — отдаём через wrapper? Нет: helper пишет рукопожатие
+        // и flush до старта стрима, поэтому буфер после read_line пуст).
+        child.stdout = Some(reader.into_inner());
+        Ok((child, rate))
+    }
+
+    pub fn spawn_watch_mic_users() -> Result<Child, String> {
+        let bin = find_audiotap_bin()
+            .ok_or_else(|| "Помощник meet-audiotap не найден".to_string())?;
+        Command::new(bin)
+            .arg("--watch-mic-users")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить meet-audiotap --watch-mic-users: {e}"))
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+mod imp {
+    use std::process::Child;
+
+    pub fn mic_status() -> String {
+        "granted".into()
+    }
+    pub fn request_mic() -> String {
+        "granted".into()
+    }
+    pub fn screen_preflight() -> bool {
+        true
+    }
+    pub fn request_screen() -> bool {
+        true
+    }
+    pub fn spawn_stream(_source: &str, _exclude_pid: u32) -> Result<(Child, u32), String> {
+        Err("meet-audiotap доступен только на macOS".into())
+    }
+    pub fn spawn_watch_mic_users() -> Result<Child, String> {
+        Err("meet-audiotap доступен только на macOS".into())
+    }
+}
+
+pub use imp::{
+    mic_status, request_mic, request_screen, screen_preflight, spawn_stream, spawn_watch_mic_users,
+};

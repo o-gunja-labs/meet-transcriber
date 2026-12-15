@@ -137,6 +137,8 @@ export interface Settings {
     sys_device: string | null;
     mac_capture: "process_tap" | "screencapturekit";
     skip_bluetooth_mic: boolean;
+    sample_rate: number;
+    opus_bitrate_kbps: number;
   };
   auto_record: {
     enabled: boolean;
@@ -241,4 +243,61 @@ export interface JobInfo {
   percent: number;
   message: string;
   error: string | null;
+}
+
+export interface AudioDeviceInfo {
+  name: string;
+  is_default: boolean;
+  is_bluetooth: boolean;
+  sample_rate: number | null;
+  channels: number | null;
+}
+
+export interface AudioDevices {
+  inputs: AudioDeviceInfo[];
+  outputs: AudioDeviceInfo[];
+  platform: string;
+  audiotap_available: boolean;
+}
+
+export interface AudioPermissions {
+  microphone: "granted" | "denied" | "notDetermined" | "restricted" | "unknown" | string;
+  screen_recording: boolean;
+  process_tap_supported: boolean;
+  audiotap_available: boolean;
+}
+
+export interface RecordingSnapshot {
+  active: boolean;
+  id: string | null;
+  folder: string | null;
+  title: string | null;
+  elapsed_s: number;
+  mic_level: number;
+  sys_level: number;
+  mic_ok: boolean;
+  sys_ok: boolean;
+  mic_device: string | null;
+  sys_source: string;
+  temporary: boolean;
+  auto_started: boolean;
+  call_app: string | null;
+  warnings: string[];
+}
+
+export interface FinishedRecording {
+  id: string;
+  folder: string;
+  duration_s: number;
+  has_mic: boolean;
+  has_sys: boolean;
+  discarded: boolean;
+}
+
+export interface WatcherSnapshot {
+  enabled: boolean;
+  in_call: boolean;
+  active_app: string | null;
+  grace_remaining_s: number | null;
+  supported: boolean;
 }

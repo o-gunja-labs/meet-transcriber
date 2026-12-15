@@ -5,14 +5,18 @@ import {
   RefreshCw,
   Search,
   Settings as SettingsIcon,
+  Square,
   Users,
 } from "lucide-react";
+import { formatDuration } from "../lib/format";
+import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore, type AppSection } from "../lib/store";
 
 interface Props {
   isMac: boolean;
   syncing: boolean;
   onSync: () => void;
+  onToggleRecord: () => void;
 }
 
 const NAV_ITEMS: {
@@ -45,10 +49,11 @@ const NAV_ITEMS: {
   },
 ];
 
-export function AppRail({ isMac, syncing, onSync }: Props) {
+export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
+  const recording = useRecordingStore((s) => s.recording);
 
   return (
     <aside
@@ -60,17 +65,31 @@ export function AppRail({ isMac, syncing, onSync }: Props) {
           <Button
             isIconOnly
             size="sm"
-            variant="primary"
-            aria-label="Начать запись (Этап 3)"
-            className="h-9 w-9 rounded-xl shadow-sm"
-            onPress={() => setSection("recordings")}
+            variant={recording.active ? "danger" : "primary"}
+            aria-label={recording.active ? "Остановить запись" : "Начать запись"}
+            className={`relative h-9 w-9 rounded-xl shadow-sm ${
+              recording.active ? "animate-pulse" : ""
+            }`}
+            onPress={onToggleRecord}
           >
-            <Mic className="h-4 w-4" />
+            {recording.active ? (
+              <Square className="h-3.5 w-3.5 fill-current" />
+            ) : (
+              <Mic className="h-4 w-4" />
+            )}
           </Button>
           <Tooltip.Content placement="right">
-            Запись встреч появится на Этапе 3
+            {recording.active
+              ? `Остановить запись (${formatDuration(recording.elapsed_s)})`
+              : `Начать запись (${isMac ? "⌘R" : "Ctrl+R"})`}
           </Tooltip.Content>
         </Tooltip>
+
+        {recording.active && (
+          <span className="font-mono text-[10px] font-semibold tabular-nums text-rose-500">
+            {formatDuration(recording.elapsed_s)}
+          </span>
+        )}
 
         <div className="my-1 h-px w-6 bg-separator/70" />
 

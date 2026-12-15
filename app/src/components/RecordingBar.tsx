@@ -1,0 +1,147 @@
+import { useEffect, useState } from "react";
+import { Button } from "@heroui/react";
+import { AlertTriangle, Mic, Square, Trash2, Volume2 } from "lucide-react";
+import { formatDuration } from "../lib/format";
+import { api } from "../lib/ipc";
+import { useRecordingStore } from "../lib/recordingStore";
+
+interface Props {
+  onStopped: (recordingId: string | null) => void;
+}
+
+export function RecordingBar({ onStopped }: Props) {
+  const rec = useRecordingStore((s) => s.recording);
+  const [title, setTitle] = useState(rec.title ?? "");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setTitle(rec.title ?? "");
+  }, [rec.id, rec.title]);
+
+  if (!rec.active) return null;
+
+  const handleStop = async (discard: boolean) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const finished = await api.stopRecording(discard);
+      onStopped(finished.discarded ? null : finished.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.06] px-4 py-2 backdrop-blur-xs">
+      <div className="flex min-w-0 flex-1 items-center gap-3">
+        <span className="relative flex h-2.5 w-2.5 shrink-0">
+          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-500 opacity-75" />
+          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-rose-500" />
+        </span>
+
+        <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+          {formatDuration(rec.elapsed_s)}
+        </span>
+
+        <input
+          value={title}
+          onChange={(e) => setTitle(e.target.value)}
+          onBlur={() => api.setRecordingTitle(title.trim() || null)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              (e.currentTarget as HTMLInputElement).blur();
+            }
+          }}
+          placeholder={
+            rec.call_app ? `Звонок (${rec.call_app})` : "Название встречи…"
+          }
+          className="min-w-[140px] max-w-xs flex-1 rounded-lg bg-surface/80 px-2.5 py-1 text-xs text-foreground outline-none ring-1 ring-border/40 focus:ring-2 focus:ring-accent/50"
+        />
+
+        {rec.auto_started && rec.call_app && (
+          <span className="hidden rounded-full bg-surface px-2 py-0.5 text-[11px] text-muted sm:inline-block">
+            Автозапись: {rec.call_app}
+          </span>
+        )}
+      </div>
+
+      {/* Индикаторы уровня дорожек */}
+      <div className="flex items-center gap-4">
+        <LevelPill
+          icon={<Mic className="h-3.5 w-3.5" />}
+          label="Вы"
+          level={rec.mic_level}
+          ok={rec.mic_ok}
+        />
+        <LevelPill
+          icon={<Volume2 className="h-3.5 w-3.5" />}
+          label="Собеседники"
+          level={rec.sys_level}
+          ok={rec.sys_ok}
+        />
+
+        {rec.warnings.length > 0 && (
+          <span
+            title={rec.warnings.join("\n")}
+            className="flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300"
+          >
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+            <span className="max-w-[180px] truncate">{rec.warnings[0]}</span>
+          </span>
+        )}
+
+        <div className="flex items-center gap-1.5">
+          <Button
+            size="sm"
+            variant="danger"
+            isDisabled={busy}
+            onPress={() => handleStop(false)}
+            className="h-7 rounded-lg px-3 text-xs font-medium"
+          >
+            <Square className="h-3 w-3 fill-current" />
+            Остановить
+          </Button>
+          <Button
+            isIconOnly
+            size="sm"
+            variant="ghost"
+            isDisabled={busy}
+            aria-label="Удалить без сохранения"
+            onPress={() => handleStop(true)}
+            className="h-7 w-7 rounded-lg text-muted hover:text-rose-500"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function LevelPill({
+  icon,
+  label,
+  level,
+  ok,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  level: number;
+  ok: boolean;
+}) {
+  const pct = Math.min(100, Math.max(4, Math.round(level * 100)));
+  return (
+    <div className="hidden items-center gap-1.5 md:flex" title={`${label}: ${ok ? "активен" : "нет сигнала"}`}>
+      <span className={ok ? "text-foreground/80" : "text-muted/50"}>{icon}</span>
+      <span className="text-[11px] text-muted">{label}</span>
+      <div className="h-1.5 w-14 overflow-hidden rounded-full bg-surface-secondary">
+        <div
+          className={`h-full rounded-full transition-[width] duration-75 ${
+            ok ? "bg-emerald-500" : "bg-muted/40"
+          }`}
+          style={{ width: `${ok ? pct : 0}%` }}
+        />
+      </div>
+    </div>
+  );
+}

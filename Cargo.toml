@@ -20,6 +20,7 @@ anyhow = "1"
 axum = "0.8"
 bzip2 = "0.5"
 chrono = { version = "0.4", features = ["serde"] }
+cpal = "0.15"
 dirs = "6"
 hound = "3.5"
 opus-pure = "0.2"
@@ -40,6 +41,7 @@ unicode-normalization = "0.1"
 ureq = "3"
 uuid = { version = "1", features = ["v4"] }
 
+meet-audio = { path = "crates/meet-audio" }
 meet-core = { path = "crates/meet-core" }
 meet-ml = { path = "crates/meet-ml" }
 meet-store = { path = "crates/meet-store" }

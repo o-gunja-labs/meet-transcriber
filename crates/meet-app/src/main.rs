@@ -3,15 +3,17 @@
 mod commands;
 mod jobs;
 mod media;
+mod recorder;
 
 use commands::AppState;
 use jobs::JobManager;
 use meet_core::{AppPaths, Settings};
 use meet_store::Store;
+use recorder::RecorderManager;
 use std::sync::{Arc, RwLock};
-use tauri::menu::{Menu, MenuItem};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
 fn main() {
     tracing_subscriber::fmt()
@@ -29,6 +31,12 @@ fn main() {
             .expect("Не удалось открыть SQLite-индекс Meet"),
     );
     let jobs = JobManager::start(store.clone(), settings.clone());
+    let recorder = RecorderManager::new(
+        paths.clone(),
+        settings.clone(),
+        store.clone(),
+        jobs.clone(),
+    );
 
     let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
     let media_srv = rt
@@ -43,6 +51,7 @@ fn main() {
         settings,
         store,
         jobs,
+        recorder,
         media_port: media_srv.port,
         media_token: media_srv.token,
     };
@@ -82,9 +91,19 @@ fn main() {
             commands::import_audio_file,
             commands::pick_and_import_audio,
             commands::list_jobs,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::set_recording_title,
+            commands::get_recording_status,
+            commands::list_audio_devices,
+            commands::check_audio_permissions,
+            commands::request_audio_permission,
+            commands::get_watcher_status,
         ])
         .setup(|app| {
-            app.state::<AppState>().jobs.attach_app(app.handle().clone());
+            let st = app.state::<AppState>();
+            st.jobs.attach_app(app.handle().clone());
+            st.recorder.attach_app(app.handle().clone());
             create_main_window(app.handle())?;
             setup_tray(app.handle())?;
             Ok(())
@@ -114,8 +133,23 @@ fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
 
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let open = MenuItem::with_id(app, "open", "Открыть Meet", true, None::<&str>)?;
+    let toggle_rec = MenuItem::with_id(
+        app,
+        "toggle_record",
+        "Начать / остановить запись",
+        true,
+        None::<&str>,
+    )?;
+    let toggle_auto = MenuItem::with_id(
+        app,
+        "toggle_auto_record",
+        "Переключить автозапись звонков",
+        true,
+        None::<&str>,
+    )?;
+    let sep = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&open, &quit])?;
+    let menu = Menu::with_items(app, &[&open, &toggle_rec, &toggle_auto, &sep, &quit])?;
 
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
@@ -128,7 +162,30 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = w.set_focus();
                 }
             }
+            "toggle_record" => {
+                let st = app.state::<AppState>();
+                if st.recorder.is_recording() {
+                    let _ = st.recorder.stop_recording(false);
+                } else {
+                    let _ = st.recorder.start_recording(None, false);
+                }
+            }
+            "toggle_auto_record" => {
+                let st = app.state::<AppState>();
+                let updated = {
+                    let mut guard = st.settings.write().unwrap();
+                    guard.auto_record.enabled = !guard.auto_record.enabled;
+                    let _ = guard.save(&st.paths);
+                    guard.clone()
+                };
+                st.recorder.reload_watcher_config();
+                let _ = app.emit("settings:updated", &updated);
+            }
             "quit" => {
+                let st = app.state::<AppState>();
+                if st.recorder.is_recording() {
+                    let _ = st.recorder.stop_recording(false);
+                }
                 app.exit(0);
             }
             _ => {}

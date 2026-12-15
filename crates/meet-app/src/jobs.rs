@@ -39,6 +39,7 @@ struct QueuedTask {
     options: TranscribeOptions,
 }
 
+#[derive(Clone)]
 pub struct JobManager {
     tx: Sender<QueuedTask>,
     jobs: Arc<Mutex<HashMap<String, JobInfo>>>,

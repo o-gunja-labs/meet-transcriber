@@ -1,6 +1,11 @@
 //! Типизированные команды Tauri IPC для фронтенда Meet 1.0.
 
 use crate::jobs::{JobInfo, JobManager};
+use crate::recorder::RecorderManager;
+use meet_audio::{
+    check_permissions, list_devices, request_permission, AudioDevices, AudioPermissions,
+    FinishedRecording, RecordingSnapshot, WatcherSnapshot,
+};
 use meet_core::{
     AppPaths, LibraryQuery, LibraryStats, RecordingDetail, RecordingSummary, Settings, VoiceProfile,
 };
@@ -19,6 +24,7 @@ pub struct AppState {
     pub settings: Arc<RwLock<Settings>>,
     pub store: Arc<Store>,
     pub jobs: JobManager,
+    pub recorder: Arc<RecorderManager>,
     pub media_port: u16,
     pub media_token: String,
 }
@@ -82,6 +88,7 @@ pub fn patch_settings(
         guard.clone()
     };
     let _ = app.emit("settings:updated", &updated);
+    state.recorder.reload_watcher_config();
     Ok(updated)
 }
 
@@ -248,6 +255,58 @@ pub fn import_audio_file(
 #[tauri::command]
 pub fn list_jobs(state: State<'_, AppState>) -> Vec<JobInfo> {
     state.jobs.list_jobs()
+}
+
+#[tauri::command]
+pub fn start_recording(
+    state: State<'_, AppState>,
+    title: Option<String>,
+    temporary: Option<bool>,
+) -> Result<RecordingSnapshot, String> {
+    state
+        .recorder
+        .start_recording(title, temporary.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn stop_recording(
+    state: State<'_, AppState>,
+    discard: Option<bool>,
+) -> Result<FinishedRecording, String> {
+    state.recorder.stop_recording(discard.unwrap_or(false))
+}
+
+#[tauri::command]
+pub fn set_recording_title(
+    state: State<'_, AppState>,
+    title: Option<String>,
+) -> RecordingSnapshot {
+    state.recorder.set_title(title)
+}
+
+#[tauri::command]
+pub fn get_recording_status(state: State<'_, AppState>) -> RecordingSnapshot {
+    state.recorder.snapshot()
+}
+
+#[tauri::command]
+pub fn list_audio_devices() -> AudioDevices {
+    list_devices()
+}
+
+#[tauri::command]
+pub fn check_audio_permissions() -> AudioPermissions {
+    check_permissions()
+}
+
+#[tauri::command]
+pub fn request_audio_permission(kind: String) -> AudioPermissions {
+    request_permission(&kind)
+}
+
+#[tauri::command]
+pub fn get_watcher_status(state: State<'_, AppState>) -> WatcherSnapshot {
+    state.recorder.watcher_snapshot()
 }
 
 #[tauri::command]

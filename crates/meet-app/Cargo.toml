@@ -9,6 +9,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 axum.workspace = true
+meet-audio.workspace = true
 meet-core.workspace = true
 meet-ml.workspace = true
 meet-store.workspace = true

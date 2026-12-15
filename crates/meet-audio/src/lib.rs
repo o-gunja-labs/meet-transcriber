@@ -1,5 +1,22 @@
-//! Аудиозахват, микшер, Opus-кодирование и детектор звонков (Этап 3).
+//! Нативный аудиозахват (48 кГц / 64 кбит/с Opus), кольцевой PCM-буфер, устройства, разрешения
+//! и детектор звонков для Meet 1.0.
 
-pub fn status() -> &'static str {
-    "meet-audio: ready for Stage 3"
-}
+pub mod audiotap;
+pub mod devices;
+pub mod encoder;
+pub mod ring;
+pub mod session;
+pub mod watcher;
+
+pub use devices::{
+    check_permissions, list_devices, request_permission, AudioDeviceInfo, AudioDevices,
+    AudioPermissions,
+};
+pub use encoder::{OpusTrackWriter, StreamResampler, OPUS_FRAME_SAMPLES, OPUS_SAMPLE_RATE};
+pub use ring::{LevelMeter, PcmRing, PcmTap, LIVE_SAMPLE_RATE};
+pub use session::{
+    FinishedRecording, RecordingConfig, RecordingSession, RecordingSnapshot, SessionError,
+};
+pub use watcher::{
+    CallSignal, CallWatcher, CallWatcherRunner, WatcherAction, WatcherConfig, WatcherSnapshot,
+};
