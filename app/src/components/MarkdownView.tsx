@@ -309,7 +309,7 @@ function renderInline(text: string, onSeek: (sec: number) => void): ReactNode[] 
           type="button"
           onClick={() => onSeek(sec)}
           title="Перейти к этому моменту в записи"
-          className="mx-0.5 inline-flex items-center rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-accent transition-colors hover:bg-accent/22"
+          className="ml-1 inline-flex items-center rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[11px] font-medium tabular-nums text-accent transition-colors hover:bg-accent/22"
         >
           {part.slice(1, -1)}
         </button>

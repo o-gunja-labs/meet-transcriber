@@ -16,7 +16,7 @@ const SelectTrigger = React.forwardRef<
   <SelectPrimitive.Trigger
     ref={ref}
     className={cn(
-      "inline-flex items-center justify-between gap-2 whitespace-nowrap border border-border/70 bg-surface text-foreground shadow-2xs transition-colors outline-none hover:border-border hover:bg-surface-secondary/50 focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-50 [&>span]:line-clamp-1",
+      "inline-flex items-center justify-between gap-2 whitespace-nowrap border border-border/70 bg-surface text-foreground shadow-2xs transition-colors outline-none hover:border-border hover:bg-surface-secondary/50 focus-visible:ring-2 focus-visible:ring-ring/60 disabled:cursor-not-allowed disabled:opacity-50",
       compact
         ? "h-7 rounded-lg px-2.5 text-xs"
         : "h-8 rounded-xl px-3 text-xs",
@@ -119,7 +119,9 @@ export function SelectField({
   icon,
   "aria-label": ariaLabel,
 }: SelectFieldProps) {
-  const mappedValue = value === "" ? EMPTY_SENTINEL : value;
+  const hasEmptyOption = options.some((opt) => opt.value === "");
+  const mappedValue =
+    value === "" ? (hasEmptyOption ? EMPTY_SENTINEL : undefined) : value;
   return (
     <Select
       value={mappedValue}
@@ -131,9 +133,11 @@ export function SelectField({
         aria-label={ariaLabel}
         className={className}
       >
-        <span className="flex min-w-0 items-center gap-1.5 truncate">
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
           {icon && <span className="shrink-0 text-muted">{icon}</span>}
-          <SelectValue placeholder={placeholder} />
+          <span className="min-w-0 truncate">
+            <SelectValue placeholder={placeholder} />
+          </span>
         </span>
       </SelectTrigger>
       <SelectContent>

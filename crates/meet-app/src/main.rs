@@ -101,6 +101,7 @@ fn main() {
             commands::set_voice_role,
             commands::rename_voice,
             commands::delete_voice,
+            commands::merge_voices,
             commands::open_in_folder,
             commands::open_in_terminal,
             commands::open_config_file,

@@ -1,0 +1,749 @@
+import type {
+  AudioDevices,
+  AudioPermissions,
+  BootstrapPayload,
+  CategoryDef,
+  ChatEntry,
+  DiagnosticsPayload,
+  GroupDef,
+  LiveSegment,
+  ModelOption,
+  ModelStatus,
+  OwnerVoiceStatus,
+  ProviderInfo,
+  RecordingDetail,
+  RecordingSnapshot,
+  RecordingSummary,
+  ReplacementRule,
+  Settings,
+  SpeakerPanelData,
+  VoiceProfile,
+  WatcherSnapshot,
+} from "./types";
+
+const now = new Date();
+const isoDaysAgo = (days: number, hh = 14, mm = 30) => {
+  const d = new Date(now.getTime() - days * 86_400_000);
+  d.setHours(hh, mm, 0, 0);
+  return d.toISOString();
+};
+
+let settings: Settings = {
+  version: 1,
+  ui: {
+    theme: "dark",
+    aurora: "blue",
+    motion: true,
+    autostart: true,
+    terms_accepted: "2026-12-01",
+    wizard_completed: true,
+  },
+  recording: {
+    out_dir: "/Users/ndrsvh/MeetSync/recordings",
+    voices: "/Users/ndrsvh/MeetSync/voices",
+    models_dir: "/Users/ndrsvh/Library/Application Support/meet/models",
+    mic_device: null,
+    sys_device: null,
+    mac_capture: "process_tap",
+    skip_bluetooth_mic: true,
+    sample_rate: 48000,
+    opus_bitrate_kbps: 64,
+  },
+  auto_record: {
+    enabled: true,
+    grace_minutes: 3,
+    min_call_seconds: 25,
+    processes: ["Zoom", "Teams", "Telegram", "Discord", "Dion"],
+    browser_require_site: true,
+    call_sites: ["meet.google.com", "telemost.yandex.ru", "dion.vc", "ktalk.ru"],
+  },
+  asr: {
+    auto_transcribe: true,
+    preset: "gigaam-v4",
+    language: "ru",
+    accelerator: "auto",
+    voice_threshold: 0.72,
+    mic_dedupe: true,
+    owner_name: "Андрей",
+  },
+  llm: {
+    provider: "agy",
+    model: "sonnet",
+    effort: "medium",
+    openai_base_url: null,
+    auto_summary: true,
+    auto_analysis: true,
+    auto_title: true,
+    auto_improve: false,
+  },
+  assist: {
+    profile: "work",
+    autonomy: "confirm",
+    frequency: "normal",
+    kb_map: true,
+    kb_exclude: ["Personal", "Passwords"],
+    voice_buttons: true,
+  },
+  export: {
+    meetings_dir: "/Users/ndrsvh/Vaults/Work/20 Meetings",
+    folder_template: "{date} - {title}",
+    transcript_name: "Транскрипт",
+    summary_name: "Итоги",
+    auto_export: false,
+    include_srt: false,
+    include_audio: false,
+    jira_base_url: "https://tasks.volgablob.ru",
+    jira_projects: ["SMDEV", "FACTORY", "FEATURES"],
+  },
+  developer: {
+    enabled: true,
+    http_api_enabled: true,
+    http_api_port: 8766,
+    worker_idle_seconds: 600,
+  },
+};
+
+let categories: CategoryDef[] = [
+  { id: "meeting", label: "Встреча", color: "#3b82f6" },
+  { id: "standup", label: "Дейлик", color: "#10b981" },
+  { id: "one_on_one", label: "1-on-1", color: "#8b5cf6" },
+  { id: "demo", label: "Демо", color: "#06b6d4" },
+  { id: "personal", label: "Личное", color: "#ec4899" },
+];
+
+let groups: GroupDef[] = [
+  { id: "meet_v1", name: "Meet 1.0", color: "#3b82f6" },
+  { id: "factory", name: "Фабрика контента", color: "#10b981" },
+];
+
+let recordings: RecordingSummary[] = [
+  {
+    id: "2026-12-15_14-30",
+    path: "/Users/ndrsvh/MeetSync/recordings/2026-12-15_14-30",
+    title: "Дизайн-ревью Meet 1.0 и запуск релизной ветки",
+    title_source: "user",
+    started_at: isoDaysAgo(0, 14, 30),
+    duration_s: 1945,
+    source: "call",
+    category_id: "demo",
+    group_id: "meet_v1",
+    speakers: ["Андрей", "Илья", "Никита", "Валерий", "Елена", "Дмитрий"],
+    has_transcript: true,
+    has_summary: true,
+    has_analysis: true,
+    has_assistant_chat: true,
+    has_audio: true,
+    tracks: { sys: true, mic: true, source: false, playback: true },
+    kb_export_path: "/Users/ndrsvh/Vaults/Work/20 Meetings/2026-12-15 - Дизайн-ревью Meet 1.0",
+    transcript_phase: null,
+    snippet: null,
+  },
+  {
+    id: "2026-12-15_10-00",
+    path: "/Users/ndrsvh/MeetSync/recordings/2026-12-15_10-00",
+    title: "Утренний синк по регрессу 6.3",
+    title_source: "auto",
+    started_at: isoDaysAgo(0, 10, 0),
+    duration_s: 820,
+    source: "call",
+    category_id: "standup",
+    group_id: "factory",
+    speakers: ["Андрей", "Никита", "Илья"],
+    has_transcript: true,
+    has_summary: true,
+    has_analysis: false,
+    has_assistant_chat: false,
+    has_audio: true,
+    tracks: { sys: true, mic: true, source: false, playback: true },
+    kb_export_path: null,
+    transcript_phase: null,
+    snippet: null,
+  },
+  {
+    id: "2026-12-14_16-15",
+    path: "/Users/ndrsvh/MeetSync/recordings/2026-12-14_16-15",
+    title: "1-on-1 по архитектуре ONNX-воркера",
+    title_source: "user",
+    started_at: isoDaysAgo(1, 16, 15),
+    duration_s: 2410,
+    source: "call",
+    category_id: "one_on_one",
+    group_id: "meet_v1",
+    speakers: ["Андрей", "Валерий"],
+    has_transcript: true,
+    has_summary: false,
+    has_analysis: false,
+    has_assistant_chat: false,
+    has_audio: true,
+    tracks: { sys: true, mic: true, source: false, playback: true },
+    kb_export_path: null,
+    transcript_phase: null,
+    snippet: null,
+  },
+  {
+    id: "2026-12-11_12-00",
+    path: "/Users/ndrsvh/MeetSync/recordings/2026-12-11_12-00",
+    title: "Планирование спринта по Smart Monitor",
+    title_source: "user",
+    started_at: isoDaysAgo(4, 12, 0),
+    duration_s: 3180,
+    source: "call",
+    category_id: "meeting",
+    group_id: "factory",
+    speakers: ["Андрей", "Елена", "Дмитрий", "Илья"],
+    has_transcript: true,
+    has_summary: true,
+    has_analysis: true,
+    has_assistant_chat: false,
+    has_audio: true,
+    tracks: { sys: true, mic: true, source: false, playback: true },
+    kb_export_path: null,
+    transcript_phase: null,
+    snippet: null,
+  },
+  {
+    id: "2026-11-22_18-40",
+    path: "/Users/ndrsvh/MeetSync/recordings/2026-11-22_18-40",
+    title: "Обсуждение качества Opus 48 кГц",
+    title_source: "user",
+    started_at: isoDaysAgo(23, 18, 40),
+    duration_s: 1290,
+    source: "manual",
+    category_id: "personal",
+    group_id: null,
+    speakers: ["Андрей"],
+    has_transcript: false,
+    has_summary: false,
+    has_analysis: false,
+    has_assistant_chat: false,
+    has_audio: true,
+    tracks: { sys: false, mic: true, source: false, playback: false },
+    kb_export_path: null,
+    transcript_phase: null,
+    snippet: null,
+  },
+];
+
+let voices: VoiceProfile[] = [
+  { name: "Андрей", role: "Product & Engineering Lead", sample_count: 14, embedding_dim: 256, last_date: "2026-12-15" },
+  { name: "Илья", role: "ML & Rust Core", sample_count: 9, embedding_dim: 256, last_date: "2026-12-15" },
+  { name: "Никита", role: "Frontend & Design Systems", sample_count: 7, embedding_dim: 256, last_date: "2026-12-15" },
+  { name: "Валерий", role: "Platform Architect", sample_count: 5, embedding_dim: 256, last_date: "2026-12-14" },
+  { name: "Елена", role: "Delivery Manager", sample_count: 4, embedding_dim: 256, last_date: "2026-12-11" },
+];
+
+let chatEntries: ChatEntry[] = [
+  {
+    id: "m1",
+    kind: "user",
+    text: "Какие три главных решения мы приняли по интерфейсу 1.0?",
+    at: Math.floor(Date.parse(isoDaysAgo(0, 14, 40)) / 1000),
+    seq: 1,
+    after_meeting: true,
+  },
+  {
+    id: "m2",
+    kind: "assistant",
+    text: "По итогам обсуждения зафиксированы три ключевых решения:\n\n1. **Плеер в нижнем стеклянном доке** [02:14] с сегментами глав и кривой важности при наведении.\n2. **Полный отказ от системных контролов** [08:40] — единые компоненты Radix/shadcn и модалка подтверждения на все удаления.\n3. **Стек аватарок спикеров** [15:20] и сворачиваемые секции дат в списке встреч.",
+    at: Math.floor(Date.parse(isoDaysAgo(0, 14, 41)) / 1000),
+    seq: 2,
+    after_meeting: true,
+  },
+];
+
+let liveSegments: LiveSegment[] = [
+  { id: "ls1", start: 4, end: 11, speaker: "Андрей", text: "Давайте посмотрим новый экран встречи и проверим, как работает живой ассистент.", track: "mic" },
+  { id: "ls2", start: 12, end: 21, speaker: "Никита", text: "Нижний плеер с волной важности смотрится в разы чище, и шапка перестала давить.", track: "sys" },
+  { id: "ls3", start: 23, end: 31, speaker: "Илья", text: "По скорости ONNX-движка на M2 держим стабильные 0.04x RTF на GigaAM-v4.", track: "sys" },
+];
+
+let hotwords = "VolgaBlob\nSmart Monitor\nGigaAM\nWeSpeaker\nProcess Tap\nOpenSearch";
+let replacements: ReplacementRule[] = [
+  { find: "волга блоб", replace: "VolgaBlob", case_sensitive: false },
+  { find: "гига ам", replace: "GigaAM", case_sensitive: false },
+];
+let ownerVoice: OwnerVoiceStatus = {
+  enrolled: true,
+  owner_name: "Андрей",
+  sample_count: 3,
+  updated_at: isoDaysAgo(0, 12, 0),
+};
+let hudPinned = true;
+
+function buildDetail(id: string): RecordingDetail {
+  const summary = recordings.find((r) => r.id === id) ?? recordings[0];
+  return {
+    summary,
+    meta: {
+      title: summary.title,
+      title_source: summary.title_source,
+      source: summary.source,
+      category: summary.category_id
+        ? { id: summary.category_id, source: "user", confidence: 1 }
+        : null,
+      group: summary.group_id,
+      kb_export: summary.kb_export_path
+        ? { path: summary.kb_export_path, at: isoDaysAgo(0, 15, 0), files: {} }
+        : null,
+      system_audio: "ok",
+      system_audio_reason: null,
+      sleep_gaps: [],
+    },
+    transcript: summary.has_transcript
+      ? {
+          version: 1,
+          title: summary.title,
+          source: summary.source,
+          created_at: summary.started_at,
+          phase: null,
+          diarization: "pyannote-3.0",
+          asr_note: null,
+          speakers: {},
+          segments: [
+            {
+              start: 12,
+              end: 26,
+              speaker: "Андрей",
+              text: "Всем привет! Сегодня закрываем визуальную полировку Meet 1.0 и проверяем, чтобы не осталось системных контролов.",
+              uncertain: false,
+              overlap: false,
+              track: "mic",
+            },
+            {
+              start: 28,
+              end: 42,
+              speaker: "Андрей",
+              text: "Хочется, чтобы экран встречи выглядел как флагманский продукт — с воздухом, чёткой иерархией и нижним док-плеером.",
+              uncertain: false,
+              overlap: false,
+              track: "mic",
+            },
+            {
+              start: 134,
+              end: 158,
+              speaker: "Никита",
+              text: "Договорились: выносим плеер в нижний стеклянный док с сегментами глав и кривой важности, а шапку оставляем лёгкой с underline-вкладками.",
+              uncertain: false,
+              overlap: false,
+              track: "sys",
+            },
+            {
+              start: 520,
+              end: 548,
+              speaker: "Илья",
+              text: "На бэкенде уже готовы нативный ONNX-движок, 48 кГц Fullband Opus без ffmpeg и прозрачное окно HUD без внешнего квадрата.",
+              uncertain: false,
+              overlap: false,
+              track: "sys",
+            },
+            {
+              start: 920,
+              end: 944,
+              speaker: "Валерий",
+              text: "Нужно обязательно прогнать весь интерфейс кликами в браузере и проверить, что удаление встречи всегда спрашивает подтверждение в модалке.",
+              uncertain: false,
+              overlap: false,
+              track: "sys",
+            },
+            {
+              start: 1410,
+              end: 1438,
+              speaker: "Елена",
+              text: "Подтверждаю, после проверки можно собирать релизный бинарь и обновлять заметки к версии 1.0.0.",
+              uncertain: false,
+              overlap: false,
+              track: "sys",
+            },
+          ],
+          asr: { backend: "sherpa-onnx", device: "cpu", model: "gigaam-v4" },
+        }
+      : null,
+    words: null,
+    summary_md: summary.has_summary
+      ? `# Итоги встречи\n\n## Принятые решения\n- Перенести аудиоплеер в нижний стеклянный док с сегментами глав и кривой важности [02:14].\n- Заменить все системные контролы на Radix/shadcn и закрыть все удаления модалкой подтверждения [08:40].\n- Сохранить лучшие находки 0.6.8: стек аватарок спикеров и сворачиваемые секции дат [15:20].\n\n## Задачи\n- [x] Убрать внешний полупрозрачный квадрат у окна Live HUD и панели трея\n- [x] Добавить микроанимации переключения вкладок и тактильный отклик кнопок\n- [ ] Провести полный визуальный аудит всех экранов и собрать релизный бандл`
+      : null,
+    analysis: summary.has_analysis
+      ? {
+          version: 1,
+          model: "sonnet",
+          created_at: Math.floor(Date.parse(isoDaysAgo(0, 15, 0)) / 1000),
+          title: summary.title,
+          chapters: [
+            { title: "Цели релиза и аудит UI", short: "Цели релиза", start_i: 0, end_i: 1 },
+            { title: "Нижний плеер и архитектура шапки", short: "Нижний плеер", start_i: 2, end_i: 2 },
+            { title: "Производительность ONNX и Live HUD", short: "ONNX и HUD", start_i: 3, end_i: 3 },
+            { title: "Финальная проверка и выпуск 1.0", short: "Выпуск 1.0", start_i: 4, end_i: 5 },
+          ],
+          importance: { "0": 0.45, "1": 0.6, "2": 0.92, "3": 0.78, "4": 0.88, "5": 0.55 },
+          phrase_types: { "2": "decision", "4": "task", "5": "decision" },
+          insights: [
+            {
+              id: "i1",
+              kind: "decision",
+              text: "Перенос плеера в нижний док освободил ~110 px в шапке и удержал воспроизведение доступным на всех вкладках.",
+              refs: [2],
+              why: null,
+            },
+            {
+              id: "i2",
+              kind: "decision",
+              text: "Полный переход на Radix/shadcn убрал 17 несогласованных системных контролов WKWebView.",
+              refs: [3],
+              why: null,
+            },
+          ],
+        }
+      : null,
+    chat: summary.has_assistant_chat ? chatEntries : [],
+  };
+}
+
+export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  switch (cmd) {
+    case "get_bootstrap":
+      return {
+        version: "1.0.0",
+        platform: "macos",
+        settings,
+        stats: {
+          total_recordings: recordings.length,
+          transcribed_count: recordings.filter((r) => r.has_transcript).length,
+          total_duration_s: recordings.reduce((acc, r) => acc + r.duration_s, 0),
+          voices_count: voices.length,
+          categories: ["demo", "standup", "one_on_one", "meeting", "personal"],
+          speakers: voices.map((v) => v.name),
+          indexed_in_ms: 11,
+        },
+        media_port: 8766,
+        media_token: "dev",
+        recordings_dir: settings.recording.out_dir ?? "",
+        voices_dir: settings.recording.voices ?? "",
+        models_dir: settings.recording.models_dir ?? "",
+        config_path: "/Users/ndrsvh/Library/Application Support/meet/config.json",
+      } as BootstrapPayload as T;
+
+    case "get_settings":
+      return settings as T;
+
+    case "patch_settings": {
+      const p = (args?.patch ?? {}) as Record<string, Record<string, unknown>>;
+      settings = {
+        ...settings,
+        ui: { ...settings.ui, ...(p.ui ?? {}) },
+        recording: { ...settings.recording, ...(p.recording ?? {}) },
+        auto_record: { ...settings.auto_record, ...(p.auto_record ?? {}) },
+        asr: { ...settings.asr, ...(p.asr ?? {}) },
+        llm: { ...settings.llm, ...(p.llm ?? {}) },
+        assist: { ...settings.assist, ...(p.assist ?? {}) },
+        export: { ...settings.export, ...(p.export ?? {}) },
+        developer: { ...settings.developer, ...(p.developer ?? {}) },
+      };
+      return settings as T;
+    }
+
+    case "list_recordings": {
+      const q = (args?.query ?? {}) as {
+        q?: string | null;
+        category_id?: string | null;
+        group_id?: string | null;
+        speaker?: string | null;
+      };
+      let out = [...recordings];
+      if (q.q) {
+        const needle = q.q.toLowerCase();
+        out = out.filter((r) => r.title.toLowerCase().includes(needle));
+      }
+      if (q.category_id) out = out.filter((r) => r.category_id === q.category_id);
+      if (q.group_id) out = out.filter((r) => r.group_id === q.group_id);
+      if (q.speaker) out = out.filter((r) => r.speakers.includes(q.speaker!));
+      return out as T;
+    }
+
+    case "get_recording_detail":
+      return buildDetail(String(args?.id ?? recordings[0].id)) as T;
+
+    case "rename_recording": {
+      const id = String(args?.id ?? "");
+      const title = String(args?.title ?? "");
+      recordings = recordings.map((r) => (r.id === id ? { ...r, title } : r));
+      return recordings.find((r) => r.id === id) as T;
+    }
+
+    case "set_recording_category": {
+      const id = String(args?.id ?? "");
+      const cat = (args?.categoryId as string | null) ?? null;
+      recordings = recordings.map((r) => (r.id === id ? { ...r, category_id: cat } : r));
+      return recordings.find((r) => r.id === id) as T;
+    }
+
+    case "set_recording_group": {
+      const id = String(args?.id ?? "");
+      const grp = (args?.groupId as string | null) ?? null;
+      recordings = recordings.map((r) => (r.id === id ? { ...r, group_id: grp } : r));
+      return recordings.find((r) => r.id === id) as T;
+    }
+
+    case "delete_recording": {
+      const id = String(args?.id ?? "");
+      recordings = recordings.filter((r) => r.id !== id);
+      return undefined as T;
+    }
+
+    case "list_voices":
+      return voices as T;
+
+    case "set_voice_role": {
+      const name = String(args?.name ?? "");
+      const role = (args?.role as string | null) ?? null;
+      voices = voices.map((v) => (v.name === name ? { ...v, role } : v));
+      return undefined as T;
+    }
+
+    case "rename_voice": {
+      const oldName = String(args?.oldName ?? "");
+      const newName = String(args?.newName ?? "").trim();
+      if (newName && oldName !== newName) {
+        voices = voices.map((v) => (v.name === oldName ? { ...v, name: newName } : v));
+      }
+      return undefined as T;
+    }
+
+    case "merge_voices": {
+      const fromName = String(args?.fromName ?? "");
+      const toName = String(args?.toName ?? "");
+      const src = voices.find((v) => v.name === fromName);
+      if (src && fromName !== toName) {
+        voices = voices
+          .filter((v) => v.name !== fromName)
+          .map((v) =>
+            v.name === toName
+              ? {
+                  ...v,
+                  sample_count: v.sample_count + src.sample_count,
+                  role: v.role ?? src.role,
+                }
+              : v,
+          );
+      }
+      return undefined as T;
+    }
+
+    case "delete_voice": {
+      const name = String(args?.name ?? "");
+      voices = voices.filter((v) => v.name !== name);
+      return undefined as T;
+    }
+
+    case "list_recording_speakers":
+      return {
+        can_undo: true,
+        speakers: [
+          {
+            name: "Андрей",
+            segment_count: 18,
+            duration_s: 640,
+            share_pct: 33,
+            sample_quote: "Хочется, чтобы экран встречи выглядел как флагманский продукт.",
+            has_embedding: true,
+            in_voice_db: true,
+            suggestions: [],
+          },
+          {
+            name: "Никита",
+            segment_count: 14,
+            duration_s: 520,
+            share_pct: 27,
+            sample_quote: "Выносим плеер в нижний стеклянный док с сегментами глав.",
+            has_embedding: true,
+            in_voice_db: true,
+            suggestions: [],
+          },
+          {
+            name: "Спикер 3",
+            segment_count: 9,
+            duration_s: 380,
+            share_pct: 20,
+            sample_quote: "На бэкенде уже готовы нативный ONNX-движок и 48 кГц Opus.",
+            has_embedding: true,
+            in_voice_db: false,
+            suggestions: [
+              { name: "Илья", score_pct: 87 },
+              { name: "Валерий", score_pct: 61 },
+            ],
+          },
+        ],
+      } as SpeakerPanelData as T;
+
+    case "list_categories":
+      return categories as T;
+    case "save_categories":
+      categories = (args?.categories as CategoryDef[]) ?? categories;
+      return undefined as T;
+    case "list_groups":
+      return groups as T;
+    case "save_groups":
+      groups = (args?.groups as GroupDef[]) ?? groups;
+      return undefined as T;
+    case "list_jobs":
+      return [] as T;
+
+    case "list_models":
+      return [
+        { id: "silero-vad", title: "Silero VAD v5", group: "vad", description: "Поиск границ речи", size_mb: 2, required: true, installed: true, disk_bytes: 2_100_000 },
+        { id: "gigaam-v4", title: "GigaAM-v4 ONNX", group: "asr", description: "Русский и английский (SOTA)", size_mb: 248, required: true, installed: true, disk_bytes: 259_000_000 },
+        { id: "pyannote-seg", title: "Pyannote Segmentation 3.0", group: "diarization", description: "Разделение спикеров (fp32)", size_mb: 6, required: true, installed: true, disk_bytes: 6_200_000 },
+        { id: "wespeaker-r34", title: "WeSpeaker ResNet34", group: "diarization", description: "Векторы голосов 256-dim", size_mb: 26, required: true, installed: true, disk_bytes: 27_400_000 },
+      ] as ModelStatus[] as T;
+
+    case "list_audio_devices":
+      return {
+        platform: "macos",
+        audiotap_available: true,
+        inputs: [
+          { name: "MacBook Pro Microphone", is_default: true, is_bluetooth: false, sample_rate: 48000, channels: 1 },
+          { name: "AirPods Pro", is_default: false, is_bluetooth: true, sample_rate: 16000, channels: 1 },
+        ],
+        outputs: [
+          { name: "MacBook Pro Speakers", is_default: true, is_bluetooth: false, sample_rate: 48000, channels: 2 },
+        ],
+      } as AudioDevices as T;
+
+    case "check_audio_permissions":
+      return {
+        microphone: "granted",
+        screen_recording: true,
+        process_tap_supported: true,
+        audiotap_available: true,
+      } as AudioPermissions as T;
+
+    case "get_recording_status":
+      return {
+        active: false,
+        id: null,
+        folder: null,
+        title: null,
+        elapsed_s: 0,
+        mic_level: 0.25,
+        sys_level: 0.4,
+        mic_ok: true,
+        sys_ok: true,
+        mic_device: "MacBook Pro Microphone",
+        sys_source: "process_tap",
+        temporary: false,
+        auto_started: false,
+        call_app: null,
+        warnings: [],
+      } as RecordingSnapshot as T;
+
+    case "get_watcher_status":
+      return {
+        enabled: true,
+        in_call: false,
+        active_app: null,
+        grace_remaining_s: null,
+        supported: true,
+      } as WatcherSnapshot as T;
+
+    case "list_llm_providers":
+      return [
+        { id: "agy", name: "Antigravity CLI (agy)", available: true, binary_path: "/usr/local/bin/agy", hint: "Подключён" },
+        { id: "claude", name: "Claude Code", available: true, binary_path: "/usr/local/bin/claude", hint: "Подключён" },
+        { id: "codex", name: "OpenAI Codex", available: false, binary_path: null, hint: "Не найден в PATH" },
+        { id: "openai", name: "OpenAI / Ollama API", available: false, binary_path: null, hint: "Укажите URL" },
+      ] as ProviderInfo[] as T;
+
+    case "list_llm_models":
+      return [
+        { id: "sonnet", label: "Claude Sonnet 4.5" },
+        { id: "gemini-2.5-pro", label: "Gemini 2.5 Pro" },
+        { id: "opus", label: "Claude Opus 4" },
+      ] as ModelOption[] as T;
+
+    case "get_hotwords":
+      return hotwords as T;
+    case "save_hotwords":
+      hotwords = String(args?.text ?? "");
+      return undefined as T;
+    case "get_replacements":
+      return replacements as T;
+    case "save_replacements":
+      replacements = (args?.rules as ReplacementRule[]) ?? replacements;
+      return undefined as T;
+    case "apply_text_fix":
+      return 2 as T;
+    case "get_owner_voice":
+      return ownerVoice as T;
+    case "get_hud_pinned":
+      return hudPinned as T;
+    case "set_hud_pinned":
+      hudPinned = Boolean(args?.pinned);
+      return hudPinned as T;
+    case "get_live_segments":
+      return liveSegments as T;
+    case "get_live_chat":
+      return chatEntries as T;
+    case "ask_live_assistant":
+    case "ask_assistant": {
+      const msg = String(args?.message ?? "");
+      const nowSec = Math.floor(Date.now() / 1000);
+      const nextSeq = chatEntries.length + 1;
+      const userMsg: ChatEntry = {
+        id: `u-${Date.now()}`,
+        kind: "user",
+        text: msg,
+        at: nowSec,
+        seq: nextSeq,
+        after_meeting: true,
+      };
+      const botMsg: ChatEntry = {
+        id: `a-${Date.now() + 1}`,
+        kind: "assistant",
+        text: `Готово! Проверил контекст встречи по запросу «${msg}»: всё зафиксировано в итогах [02:14].`,
+        at: nowSec + 1,
+        seq: nextSeq + 1,
+        after_meeting: true,
+      };
+      chatEntries = [...chatEntries, userMsg, botMsg];
+      return botMsg as T;
+    }
+    case "get_diagnostics":
+      return {
+        version: "1.0.0",
+        platform: "macos",
+        data_dir: "/Users/ndrsvh/Library/Application Support/meet",
+        recordings_dir: settings.recording.out_dir ?? "",
+        voices_dir: settings.recording.voices ?? "",
+        models_dir: settings.recording.models_dir ?? "",
+        recordings_bytes: 1_240_000_000,
+        models_bytes: 295_000_000,
+        cache_bytes: 18_400_000,
+        permissions: {
+          microphone: "granted",
+          screen_recording: true,
+          process_tap_supported: true,
+          audiotap_available: true,
+        },
+        providers: [
+          { id: "agy", name: "Antigravity CLI", available: true, binary_path: "/usr/local/bin/agy", hint: "" },
+          { id: "claude", name: "Claude Code", available: true, binary_path: "/usr/local/bin/claude", hint: "" },
+        ],
+        http_api_enabled: true,
+        http_api_port: 8766,
+        autostart_enabled: true,
+      } as DiagnosticsPayload as T;
+    case "check_for_updates":
+      return {
+        current: "1.0.0",
+        latest: "1.0.0",
+        has_update: false,
+        url: null,
+        notes: null,
+        error: null,
+      } as T;
+    case "set_autostart":
+      settings = { ...settings, ui: { ...settings.ui, autostart: Boolean(args?.enabled) } };
+      return settings as T;
+    default:
+      return undefined as T;
+  }
+}

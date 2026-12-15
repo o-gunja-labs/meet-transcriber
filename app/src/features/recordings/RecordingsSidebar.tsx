@@ -3,30 +3,47 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from "../../components/ui/dropdown-menu";
 import { Kbd } from "../../components/ui/kbd";
 import { SelectField } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
+  BookOpen,
+  Check,
   CheckCircle2,
   CheckSquare,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Combine,
   Filter,
+  FolderOpen,
+  MoreHorizontal,
+  Pencil,
   Plus,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   X,
 } from "lucide-react";
 import { api } from "../../lib/ipc";
 import {
+  CATEGORY_LABELS,
   categoryLabel,
   formatDateTime,
   formatShortDuration,
+  speakerBadgeClass,
 } from "../../lib/format";
 import { useUiStore, type PeriodFilter } from "../../lib/store";
 import type { LibraryStats, RecordingSummary } from "../../lib/types";
@@ -122,8 +139,16 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   const [selectMode, setSelectMode] = useState(false);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<RecordingSummary | null>(null);
+  const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
+  const [menuCategoryMode, setMenuCategoryMode] = useState(false);
+  const [renamingId, setRenamingId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const listRef = useRef<HTMLDivElement>(null);
+  const renameInputRef = useRef<HTMLInputElement>(null);
+  const renameCancelledRef = useRef(false);
+  const focusRenameRef = useRef(false);
 
   const { data: groups = [] } = useQuery({
     queryKey: ["groups"],
@@ -161,6 +186,86 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
     },
   });
+
+  const renameMut = useMutation({
+    mutationFn: ({ id, title }: { id: string; title: string }) =>
+      api.renameRecording(id, title),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recording-detail", vars.id] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+
+  const setCategoryMut = useMutation({
+    mutationFn: ({ id, categoryId }: { id: string; categoryId: string | null }) =>
+      api.setRecordingCategory(id, categoryId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recording-detail", vars.id] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+
+  const exportKbMut = useMutation({
+    mutationFn: (id: string) => api.exportToKb(id, false),
+    onSuccess: (_data, id) => {
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recording-detail", id] });
+    },
+  });
+
+  const deleteOneMut = useMutation({
+    mutationFn: (id: string) => api.deleteRecording(id),
+    onSuccess: (_data, id) => {
+      if (selectedId === id) {
+        selectRecording(null);
+      }
+      setDeleteTarget(null);
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recording-detail", id] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+  });
+
+  const categoryOptions = useMemo(() => {
+    if (categories.length > 0) {
+      return categories.map((c) => ({ id: c.id, label: c.label }));
+    }
+    return Object.entries(CATEGORY_LABELS).map(([id, label]) => ({ id, label }));
+  }, [categories]);
+
+  useEffect(() => {
+    if (!renamingId) return;
+    const raf = requestAnimationFrame(() => {
+      renameInputRef.current?.focus();
+      renameInputRef.current?.select();
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [renamingId]);
+
+  const startRename = (rec: RecordingSummary) => {
+    focusRenameRef.current = true;
+    renameCancelledRef.current = false;
+    setRenamingId(rec.id);
+    setRenameDraft(rec.title);
+    setMenuOpenId(null);
+    setMenuCategoryMode(false);
+  };
+
+  const commitRename = (rec: RecordingSummary) => {
+    if (renamingId !== rec.id) return;
+    if (renameCancelledRef.current) {
+      renameCancelledRef.current = false;
+      setRenamingId(null);
+      return;
+    }
+    const trimmed = renameDraft.trim();
+    setRenamingId(null);
+    if (trimmed && trimmed !== rec.title) {
+      renameMut.mutate({ id: rec.id, title: trimmed });
+    }
+  };
 
   // Перетаскивание правой границы списка встреч (PaneResizer)
   useEffect(() => {
@@ -350,7 +455,16 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       >
         <div className="flex items-center justify-between px-0.5">
           <div className="flex items-baseline gap-2">
-            <h1 className="text-sm font-semibold tracking-tight">Встречи</h1>
+            <h1 className="text-sm font-semibold tracking-tight">
+              <button
+                type="button"
+                onClick={() => selectRecording(null)}
+                title="Вернуться на главную"
+                className="rounded text-left transition-colors hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+              >
+                Встречи
+              </button>
+            </h1>
             {stats && (
               <span className="text-xs text-muted">
                 {recordings.length === stats.total_recordings
@@ -425,6 +539,57 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             <Kbd className="text-[10px]">{isMac ? "⌘K" : "Ctrl+K"}</Kbd>
           )}
         </div>
+
+        {/* Быстрый фильтр по группам в один клик */}
+        {groups.length > 0 && (
+          <div
+            role="tablist"
+            aria-label="Группы встреч"
+            className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={groupFilter === null}
+              onClick={() => setGroupFilter(null)}
+              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                groupFilter === null
+                  ? "bg-accent text-accent-foreground shadow-2xs"
+                  : "bg-surface text-muted ring-1 ring-border/50 hover:bg-surface-secondary hover:text-foreground"
+              }`}
+            >
+              Все
+            </button>
+            {groups.map((g) => {
+              const isSelected = groupFilter === g.id;
+              return (
+                <button
+                  key={g.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setGroupFilter(isSelected ? null : g.id)}
+                  className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                    isSelected
+                      ? "bg-accent text-accent-foreground shadow-2xs"
+                      : "bg-surface text-muted ring-1 ring-border/50 hover:bg-surface-secondary hover:text-foreground"
+                  }`}
+                >
+                  {g.color && (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: isSelected ? "currentColor" : g.color,
+                      }}
+                    />
+                  )}
+                  <span className="max-w-[120px] truncate">{g.name}</span>
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* Панель фильтров (раскрывается по клику, не загромождает экран) */}
         {filtersOpen && stats && (
@@ -629,6 +794,8 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               const rec = row.rec;
               const active = rec.id === selectedId;
               const isChecked = checkedIds.includes(rec.id);
+              const isRenaming = renamingId === rec.id;
+              const menuOpen = menuOpenId === rec.id;
               const cat = catLabel(rec.category_id);
               const grp = groupLabel(rec.group_id);
               return (
@@ -645,90 +812,290 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                   }}
                   className="pb-1"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (selectMode) {
-                        toggleChecked(rec.id);
-                      } else {
-                        selectRecording(rec.id);
-                      }
-                    }}
-                    className={`group relative flex w-full flex-col gap-1 rounded-xl px-3 py-2.5 text-left transition-all ${
-                      selectMode && isChecked
-                        ? "bg-accent/12 text-foreground ring-1 ring-accent/45"
-                        : active
-                          ? "bg-surface text-foreground shadow-xs ring-1 ring-border/70"
-                          : "text-foreground/90 hover:bg-surface/65"
-                    }`}
-                  >
-                    {active && !selectMode && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute bottom-2.5 left-1 top-2.5 w-[2.5px] rounded-full bg-accent"
-                      />
-                    )}
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="flex min-w-0 items-center gap-2">
-                        {selectMode && (
-                          <span
-                            onClick={(e) => e.stopPropagation()}
-                            className="flex shrink-0 items-center"
-                          >
-                            <Checkbox
-                              checked={isChecked}
-                              onCheckedChange={() => toggleChecked(rec.id)}
-                            />
-                          </span>
-                        )}
+                  <div className="group/row relative">
+                    <div
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (isRenaming) return;
+                        if (selectMode) {
+                          toggleChecked(rec.id);
+                        } else {
+                          selectRecording(rec.id);
+                        }
+                      }}
+                      onContextMenu={(e) => {
+                        if (selectMode || isRenaming) return;
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setMenuCategoryMode(false);
+                        setMenuOpenId(rec.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (isRenaming) return;
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          if (selectMode) {
+                            toggleChecked(rec.id);
+                          } else {
+                            selectRecording(rec.id);
+                          }
+                        }
+                      }}
+                      className={`relative flex w-full cursor-pointer flex-col gap-1.5 rounded-xl px-3 py-2.5 text-left outline-none transition-all focus-visible:ring-2 focus-visible:ring-accent/60 ${
+                        selectMode && isChecked
+                          ? "bg-accent/12 text-foreground ring-1 ring-accent/45"
+                          : active
+                            ? "bg-surface text-foreground shadow-xs ring-1 ring-border/70"
+                            : "text-foreground/90 hover:bg-surface/65"
+                      }`}
+                    >
+                      {active && !selectMode && (
                         <span
-                          className={`line-clamp-1 text-[13px] leading-snug ${
-                            active ? "font-semibold" : "font-medium"
-                          }`}
+                          aria-hidden="true"
+                          className="absolute bottom-2.5 left-1 top-2.5 w-[2.5px] rounded-full bg-accent"
+                        />
+                      )}
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="flex min-w-0 flex-1 items-center gap-2">
+                          {selectMode && (
+                            <span
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex shrink-0 items-center"
+                            >
+                              <Checkbox
+                                checked={isChecked}
+                                onCheckedChange={() => toggleChecked(rec.id)}
+                              />
+                            </span>
+                          )}
+                          {isRenaming ? (
+                            <input
+                              ref={renameInputRef}
+                              value={renameDraft}
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onClick={(e) => e.stopPropagation()}
+                              onKeyDown={(e) => {
+                                e.stopPropagation();
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitRename(rec);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  renameCancelledRef.current = true;
+                                  setRenamingId(null);
+                                }
+                              }}
+                              onBlur={() => commitRename(rec)}
+                              aria-label="Новое название встречи"
+                              className="h-6 w-full min-w-0 rounded-md border border-accent/70 bg-surface px-1.5 text-[13px] font-medium text-foreground outline-none ring-2 ring-accent/25"
+                            />
+                          ) : (
+                            <span
+                              className={`line-clamp-1 text-[13px] leading-snug ${
+                                active ? "font-semibold" : "font-medium"
+                              }`}
+                            >
+                              {rec.title}
+                            </span>
+                          )}
+                        </div>
+                        {!isRenaming && (
+                          <span
+                            className={`shrink-0 font-mono text-[11px] tabular-nums text-muted transition-opacity ${
+                              !selectMode
+                                ? menuOpen
+                                  ? "opacity-0"
+                                  : "group-hover/row:opacity-0"
+                                : ""
+                            }`}
+                          >
+                            {formatShortDuration(rec.duration_s)}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
+                        <span className="shrink-0">{formatDateTime(rec.started_at)}</span>
+                        <div className="flex min-w-0 items-center gap-1.5">
+                          {grp && (
+                            <span
+                              title={grp}
+                              className="max-w-[104px] truncate whitespace-nowrap rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent"
+                            >
+                              {grp}
+                            </span>
+                          )}
+                          {cat && (
+                            <span
+                              title={cat}
+                              className="max-w-[92px] truncate whitespace-nowrap rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted"
+                            >
+                              {cat}
+                            </span>
+                          )}
+                          {rec.speakers.length > 0 && (
+                            <span
+                              className="flex shrink-0 items-center -space-x-1"
+                              title={rec.speakers.join(", ")}
+                            >
+                              {rec.speakers.slice(0, 3).map((spk) => (
+                                <span
+                                  key={spk}
+                                  className={`flex h-4 w-4 items-center justify-center rounded-full text-[8.5px] font-semibold ring-1 ring-surface ${speakerBadgeClass(
+                                    spk,
+                                  )}`}
+                                >
+                                  {spk.slice(0, 1).toUpperCase()}
+                                </span>
+                              ))}
+                            </span>
+                          )}
+                          {rec.has_summary && (
+                            <CheckCircle2
+                              className="h-3 w-3 shrink-0 text-emerald-500"
+                              aria-label="Есть итоги"
+                            />
+                          )}
+                          {rec.has_analysis && (
+                            <Sparkles
+                              className="h-3 w-3 shrink-0 text-accent"
+                              aria-label="Есть анализ"
+                            />
+                          )}
+                        </div>
+                      </div>
+
+                      {rec.snippet && (
+                        <p
+                          className="line-clamp-2 text-[11px] leading-relaxed text-muted"
+                          dangerouslySetInnerHTML={{ __html: rec.snippet }}
+                        />
+                      )}
+                    </div>
+
+                    {!selectMode && !isRenaming && (
+                      <DropdownMenu
+                        open={menuOpen}
+                        onOpenChange={(open) => {
+                          setMenuOpenId(open ? rec.id : null);
+                          if (!open) setMenuCategoryMode(false);
+                        }}
+                      >
+                        <DropdownMenuTrigger asChild>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label={`Действия для «${rec.title}»`}
+                            onClick={(e) => e.stopPropagation()}
+                            className={`absolute right-2 top-2 h-6 w-6 rounded-lg text-muted transition-opacity hover:bg-surface-secondary hover:text-foreground ${
+                              menuOpen
+                                ? "opacity-100"
+                                : "opacity-0 group-hover/row:opacity-100 focus-visible:opacity-100"
+                            }`}
+                          >
+                            <MoreHorizontal className="h-3.5 w-3.5" />
+                          </Button>
+                        </DropdownMenuTrigger>
+                        <DropdownMenuContent
+                          align="end"
+                          className="w-48"
+                          onClick={(e) => e.stopPropagation()}
+                          onCloseAutoFocus={(e) => {
+                            if (focusRenameRef.current) {
+                              e.preventDefault();
+                              focusRenameRef.current = false;
+                            }
+                          }}
                         >
-                          {rec.title}
-                        </span>
-                      </div>
-                      <span className="shrink-0 text-[11px] tabular-nums text-muted">
-                        {formatShortDuration(rec.duration_s)}
-                      </span>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
-                      <span>{formatDateTime(rec.started_at)}</span>
-                      <div className="flex items-center gap-1.5">
-                        {grp && (
-                          <span className="rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent">
-                            {grp}
-                          </span>
-                        )}
-                        {cat && (
-                          <span className="rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted">
-                            {cat}
-                          </span>
-                        )}
-                        {rec.has_summary && (
-                          <CheckCircle2
-                            className="h-3 w-3 text-emerald-500"
-                            aria-label="Есть итоги"
-                          />
-                        )}
-                        {rec.has_analysis && (
-                          <Sparkles
-                            className="h-3 w-3 text-accent"
-                            aria-label="Есть анализ"
-                          />
-                        )}
-                      </div>
-                    </div>
-
-                    {rec.snippet && (
-                      <p
-                        className="line-clamp-2 text-[11px] leading-relaxed text-muted"
-                        dangerouslySetInnerHTML={{ __html: rec.snippet }}
-                      />
+                          {!menuCategoryMode ? (
+                            <>
+                              <DropdownMenuItem onSelect={() => startRename(rec)}>
+                                <Pencil className="h-3.5 w-3.5 text-muted" />
+                                Переименовать
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  setMenuCategoryMode(true);
+                                }}
+                              >
+                                <Tag className="h-3.5 w-3.5 text-muted" />
+                                <span className="flex-1">Категория</span>
+                                <ChevronRight className="h-3 w-3 text-muted" />
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={exportKbMut.isPending}
+                                onSelect={() => exportKbMut.mutate(rec.id)}
+                              >
+                                <BookOpen className="h-3.5 w-3.5 text-muted" />
+                                В базу знаний
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={() => {
+                                  api.openInFolder(rec.id).catch(() => {});
+                                }}
+                              >
+                                <FolderOpen className="h-3.5 w-3.5 text-muted" />
+                                Показать в папке
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                destructive
+                                onSelect={() => setDeleteTarget(rec)}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                Удалить…
+                              </DropdownMenuItem>
+                            </>
+                          ) : (
+                            <>
+                              <DropdownMenuItem
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  setMenuCategoryMode(false);
+                                }}
+                              >
+                                <ChevronLeft className="h-3.5 w-3.5 text-muted" />
+                                Назад
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuLabel>Категория</DropdownMenuLabel>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  setCategoryMut.mutate({
+                                    id: rec.id,
+                                    categoryId: null,
+                                  })
+                                }
+                              >
+                                <span className="flex-1">Без категории</span>
+                                {rec.category_id === null && (
+                                  <Check className="h-3.5 w-3.5 text-accent" />
+                                )}
+                              </DropdownMenuItem>
+                              {categoryOptions.map((c) => (
+                                <DropdownMenuItem
+                                  key={c.id}
+                                  onSelect={() =>
+                                    setCategoryMut.mutate({
+                                      id: rec.id,
+                                      categoryId: c.id,
+                                    })
+                                  }
+                                >
+                                  <span className="flex-1 truncate">{c.label}</span>
+                                  {rec.category_id === c.id && (
+                                    <Check className="h-3.5 w-3.5 text-accent" />
+                                  )}
+                                </DropdownMenuItem>
+                              ))}
+                            </>
+                          )}
+                        </DropdownMenuContent>
+                      </DropdownMenu>
                     )}
-                  </button>
+                  </div>
                 </div>
               );
             })}
@@ -776,6 +1143,25 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         destructive
         pending={batchDeleteMut.isPending}
         onConfirm={() => batchDeleteMut.mutate(checkedIds)}
+      />
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+        title="Удалить встречу?"
+        description={
+          deleteTarget
+            ? `Встреча «${deleteTarget.title}», её аудиодорожки и расшифровка будут удалены с диска без возможности восстановления.`
+            : ""
+        }
+        confirmLabel="Удалить"
+        destructive
+        pending={deleteOneMut.isPending}
+        onConfirm={() => {
+          if (deleteTarget) deleteOneMut.mutate(deleteTarget.id);
+        }}
       />
 
       {/* Аккуратный overlay при перетаскивании файла вместо постоянной пунктирной коробки */}

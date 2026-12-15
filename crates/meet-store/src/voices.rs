@@ -110,3 +110,33 @@ pub fn delete_voice(dir: &Path, name: &str) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// Объединить голосовой профиль `from_name` в `to_name`:
+/// переносит образцы-эмбеддинги, сохраняет роль (если у цели её нет) и удаляет исходный файл.
+pub fn merge_voices(dir: &Path, from_name: &str, to_name: &str) -> io::Result<()> {
+    let from_v = validate_voice_name(from_name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let to_v = validate_voice_name(to_name)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    if from_v == to_v {
+        return Ok(());
+    }
+    let src_path = dir.join(format!("{from_v}.json"));
+    let dst_path = dir.join(format!("{to_v}.json"));
+    let src_raw = fs::read_to_string(&src_path)?;
+    let dst_raw = fs::read_to_string(&dst_path)?;
+    let src_vf: VoiceFile = serde_json::from_str(&src_raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let mut dst_vf: VoiceFile = serde_json::from_str(&dst_raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+
+    dst_vf.samples.extend(src_vf.samples);
+    if dst_vf.role.is_none() && src_vf.role.is_some() {
+        dst_vf.role = src_vf.role;
+    }
+    let bytes = serde_json::to_vec_pretty(&dst_vf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(&dst_path, &bytes)?;
+    fs::remove_file(&src_path)?;
+    Ok(())
+}

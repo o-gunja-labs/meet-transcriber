@@ -193,6 +193,18 @@ pub fn delete_voice(state: State<'_, AppState>, name: String) -> Result<(), Stri
 }
 
 #[tauri::command]
+pub fn merge_voices(
+    state: State<'_, AppState>,
+    from_name: String,
+    to_name: String,
+) -> Result<(), String> {
+    state
+        .store
+        .merge_voices(&from_name, &to_name)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 pub fn open_in_folder(state: State<'_, AppState>, id: String) -> Result<(), String> {
     let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     reveal_path(&dir)

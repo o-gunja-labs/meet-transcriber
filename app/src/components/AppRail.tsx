@@ -1,5 +1,5 @@
 import {
-  FileText,
+  AudioLines,
   Mic,
   RefreshCw,
   Search,
@@ -22,19 +22,19 @@ interface Props {
   onToggleRecord: () => void;
 }
 
-const NAV_ITEMS: {
+const TOP_NAV_ITEMS: {
   id: AppSection;
   label: string;
   shortcutMac: string;
   shortcutWin: string;
-  icon: typeof FileText;
+  icon: typeof AudioLines;
 }[] = [
   {
     id: "recordings",
     label: "Записи",
     shortcutMac: "⌘1",
     shortcutWin: "Ctrl+1",
-    icon: FileText,
+    icon: AudioLines,
   },
   {
     id: "voices",
@@ -43,25 +43,24 @@ const NAV_ITEMS: {
     shortcutWin: "Ctrl+2",
     icon: Users,
   },
-  {
-    id: "settings",
-    label: "Настройки",
-    shortcutMac: "⌘,",
-    shortcutWin: "Ctrl+,",
-    icon: SettingsIcon,
-  },
 ];
 
+/**
+ * Левая рейка разделов (структура 0.6.8 на shadcn/ui):
+ * сверху запись, «Записи» и «Голоса», внизу HUD, поиск, синхронизация и «Настройки».
+ */
 export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const recording = useRecordingStore((s) => s.recording);
 
+  const settingsActive = section === "settings";
+
   return (
     <aside
       data-tauri-drag-region
-      className="flex h-full w-14 shrink-0 flex-col items-center justify-between border-r border-separator/70 bg-surface-secondary/60 py-3 select-none"
+      className="flex h-full w-[58px] shrink-0 flex-col items-center justify-between border-r border-separator/70 bg-surface-secondary/55 py-3 select-none"
     >
       <div className={`flex flex-col items-center gap-2 ${isMac ? "pt-7" : "pt-1"}`}>
         <Tooltip>
@@ -70,7 +69,7 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
               size="icon"
               variant={recording.active ? "destructive" : "default"}
               aria-label={recording.active ? "Остановить запись" : "Начать запись"}
-              className={`relative h-9 w-9 rounded-xl shadow-sm ${
+              className={`relative h-9 w-9 rounded-xl shadow-xs ${
                 recording.active ? "animate-pulse" : ""
               }`}
               onClick={onToggleRecord}
@@ -98,7 +97,7 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
         <div className="my-1 h-px w-6 bg-separator/70" />
 
         <nav className="flex flex-col items-center gap-1" aria-label="Разделы">
-          {NAV_ITEMS.map((item) => {
+          {TOP_NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = section === item.id;
             return (
@@ -111,7 +110,7 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
                     aria-current={active ? "page" : undefined}
                     className={`h-9 w-9 rounded-xl transition-colors ${
                       active
-                        ? "bg-surface text-foreground shadow-xs"
+                        ? "border border-border/70 bg-surface text-foreground shadow-2xs"
                         : "text-muted hover:text-foreground"
                     }`}
                     onClick={() => setSection(item.id)}
@@ -176,6 +175,30 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
             </Button>
           </TooltipTrigger>
           <TooltipContent side="right">Обновить индекс библиотеки</TooltipContent>
+        </Tooltip>
+
+        <div className="my-1 h-px w-6 bg-separator/70" />
+
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="icon"
+              variant={settingsActive ? "secondary" : "ghost"}
+              aria-label="Настройки"
+              aria-current={settingsActive ? "page" : undefined}
+              className={`h-9 w-9 rounded-xl transition-colors ${
+                settingsActive
+                  ? "border border-border/70 bg-surface text-foreground shadow-2xs"
+                  : "text-muted hover:text-foreground"
+              }`}
+              onClick={() => setSection("settings")}
+            >
+              <SettingsIcon className="h-[18px] w-[18px]" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="right">
+            Настройки ({isMac ? "⌘," : "Ctrl+,"})
+          </TooltipContent>
         </Tooltip>
       </div>
     </aside>

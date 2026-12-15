@@ -3,13 +3,13 @@ import { Spinner } from "./components/ui/spinner";
 import { TooltipProvider } from "./components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { FileText } from "lucide-react";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FirstRunWizard } from "./components/FirstRunWizard";
 import { RecordingBar } from "./components/RecordingBar";
 import { RecordingCard } from "./features/card/RecordingCard";
+import { LibraryHome } from "./features/recordings/LibraryHome";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
 import { SettingsView } from "./features/settings/SettingsView";
 import { VoicesView } from "./features/voices/VoicesView";
@@ -162,12 +162,16 @@ export function App() {
     };
   }, [qc]);
 
-  // Автовыбор первой встречи при открытии
+  // При открытии показываем LibraryHome (как в 0.6.8), если встреча не выбрана.
+  // Если выбранная встреча была удалена, сбрасываем выбор.
   useEffect(() => {
-    if (!selectedId && recordings.length > 0) {
-      selectRecording(recordings[0].id);
+    if (selectedId && !listLoading && recordings.length > 0 && !recordings.some((r) => r.id === selectedId)) {
+      // Не сбрасываем при активном поиске или фильтрах, чтобы не терять открытую карточку
+      if (!searchQuery && !categoryFilter && !groupFilter && !speakerFilter && periodFilter === "all") {
+        selectRecording(null);
+      }
     }
-  }, [recordings, selectRecording, selectedId]);
+  }, [categoryFilter, groupFilter, listLoading, periodFilter, recordings, searchQuery, selectRecording, selectedId, speakerFilter]);
 
   const patchSettingsMut = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.patchSettings(patch),
@@ -193,15 +197,17 @@ export function App() {
   const theme = settings?.ui.theme ?? "system";
   const isDark = theme === "dark" || (theme === "system" && systemDark);
   const aurora = settings?.ui.aurora ?? "blue";
+  const motionEnabled = settings?.ui.motion ?? true;
   const isMac = bootstrap?.platform === "macos";
 
-  // Применяем тему и акцент на <html> (нативный HeroUI v3)
+  // Применяем тему, акцент и режим анимаций на <html>
   useEffect(() => {
     const root = document.documentElement;
     root.dataset.theme = isDark ? "dark" : "light";
     root.classList.toggle("dark", isDark);
     root.dataset.aurora = aurora;
-  }, [aurora, isDark]);
+    root.dataset.motion = motionEnabled ? "on" : "off";
+  }, [aurora, isDark, motionEnabled]);
 
   // Глобальные горячие клавиши ⌘K, ⌘1, ⌘2, ⌘,
   useEffect(() => {
@@ -310,10 +316,15 @@ export function App() {
                       mediaToken={bootstrap.media_token}
                     />
                   ) : (
-                    <div className="flex h-full flex-1 flex-col items-center justify-center gap-2 text-muted">
-                      <FileText className="h-8 w-8 opacity-40" />
-                      <p className="text-sm">Выберите встречу в списке слева</p>
-                    </div>
+                    <LibraryHome
+                      recordings={recordings}
+                      totalCount={bootstrap.stats.total_recordings}
+                      autoRecordEnabled={bootstrap.settings.auto_record.enabled}
+                      onStartRecord={() => {
+                        handleToggleRecord().catch(() => {});
+                      }}
+                      onSelectRecording={(id) => selectRecording(id)}
+                    />
                   )}
                 </ErrorBoundary>
               </div>

@@ -280,6 +280,11 @@ impl Store {
         Ok(())
     }
 
+    pub fn merge_voices(&self, from_name: &str, to_name: &str) -> StoreResult<()> {
+        voices::merge_voices(&self.voices_dir, from_name, to_name)?;
+        Ok(())
+    }
+
     pub fn list_recording_speakers(&self, id: &str) -> StoreResult<SpeakerPanelData> {
         let dir = self.recording_dir(id)?;
         speakers::list_recording_speakers(&dir, &self.voices_dir)

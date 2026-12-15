@@ -1,11 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button } from "../../components/ui/button";
 import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "../../components/ui/dropdown-menu";
+import { Slider } from "../../components/ui/slider";
+import {
+  ChevronRight,
+  ListVideo,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   Sparkles,
+  Volume1,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -26,6 +36,77 @@ interface Props {
 
 const SPEEDS = [0.75, 1, 1.25, 1.5, 2];
 
+interface ChapterSpan {
+  index: number;
+  title: string;
+  fullTitle: string;
+  start: number;
+  end: number;
+  leftPct: number;
+  widthPct: number;
+}
+
+/**
+ * Построить сглаженный SVG-путь «кривой важности» (как график «самые пересматриваемые» на YouTube).
+ */
+function buildImportanceCurve(
+  analysis: Analysis | null,
+  segments: Segment[],
+  duration: number,
+  bins = 64,
+): { areaPath: string; linePath: string } | null {
+  if (!analysis || segments.length === 0 || duration <= 0) return null;
+  const entries = Object.entries(analysis.importance);
+  if (entries.length === 0) return null;
+
+  const raw = new Float32Array(bins);
+  for (const [idxStr, score] of entries) {
+    const seg = segments[Number(idxStr)];
+    if (!seg || score <= 0) continue;
+    const b0 = Math.max(0, Math.min(bins - 1, Math.floor((seg.start / duration) * bins)));
+    const b1 = Math.max(b0, Math.min(bins - 1, Math.floor((seg.end / duration) * bins)));
+    for (let b = b0; b <= b1; b++) {
+      if (score > raw[b]) raw[b] = score;
+    }
+  }
+
+  // Лёгкое сглаживание ядром [0.25, 0.5, 0.25]
+  const vals = new Float32Array(bins);
+  let peak = 0;
+  for (let i = 0; i < bins; i++) {
+    const l = raw[Math.max(0, i - 1)];
+    const c = raw[i];
+    const r = raw[Math.min(bins - 1, i + 1)];
+    vals[i] = l * 0.25 + c * 0.5 + r * 0.25;
+    if (vals[i] > peak) peak = vals[i];
+  }
+  if (peak < 0.05) return null;
+
+  const W = 1000;
+  const H = 34;
+  const pts: [number, number][] = [];
+  for (let i = 0; i < bins; i++) {
+    const x = (i / (bins - 1)) * W;
+    const norm = Math.min(1, vals[i] / Math.max(peak, 0.8));
+    const y = H - 2 - norm * (H - 6);
+    pts.push([x, y]);
+  }
+
+  let line = `M ${pts[0][0].toFixed(1)} ${pts[0][1].toFixed(1)}`;
+  for (let i = 1; i < pts.length; i++) {
+    const prev = pts[i - 1];
+    const cur = pts[i];
+    const mx = ((prev[0] + cur[0]) * 0.5).toFixed(1);
+    const my = ((prev[1] + cur[1]) * 0.5).toFixed(1);
+    line += ` Q ${prev[0].toFixed(1)} ${prev[1].toFixed(1)} ${mx} ${my}`;
+  }
+  const last = pts[pts.length - 1];
+  line += ` L ${last[0].toFixed(1)} ${last[1].toFixed(1)}`;
+
+  const area = `${line} L ${W} ${H} L 0 ${H} Z`;
+  return { areaPath: area, linePath: line };
+}
+
 export function AudioPlayer({
   recordingId,
   durationFallback,
@@ -44,8 +125,10 @@ export function AudioPlayer({
   const barRef = useRef<HTMLDivElement>(null);
   const pendingRestoreRef = useRef<{ time: number; resume: boolean } | null>(null);
   const currentTime = usePlayTime();
+
   const [playing, setPlaying] = useState(false);
   const [muted, setMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const [duration, setDuration] = useState(durationFallback);
   const [speedIdx, setSpeedIdx] = useState(1); // 1x
   const [scrubbing, setScrubbing] = useState(false);
@@ -89,7 +172,6 @@ export function AudioPlayer({
     [duration],
   );
 
-  // Плавное перетаскивание ползунка мышью (drag scrubbing)
   useEffect(() => {
     if (!scrubbing) return;
     const onMove = (e: MouseEvent) => seekFromClientX(e.clientX);
@@ -102,7 +184,7 @@ export function AudioPlayer({
     };
   }, [scrubbing, seekFromClientX]);
 
-  // Важные интервалы для подсветки на полосе и пропуска неважного (importance >= 0.65)
+  // Важные интервалы для режима «Только важное»
   const importantIntervals = useMemo(() => {
     if (!analysis || segments.length === 0) return [];
     const list: { start: number; end: number }[] = [];
@@ -119,42 +201,73 @@ export function AudioPlayer({
   const importantRanges = useMemo(() => {
     if (duration <= 0) return [];
     return importantIntervals.map((iv) => ({
+      start: iv.start,
       leftPct: Math.max(0, Math.min(100, (iv.start / duration) * 100)),
-      widthPct: Math.max(0.4, ((iv.end - iv.start) / duration) * 100),
+      widthPct: Math.max(0.45, ((iv.end - iv.start) / duration) * 100),
     }));
   }, [duration, importantIntervals]);
 
-  // Границы глав на полосе плеера
-  const chapterMarkers = useMemo(() => {
-    if (!analysis || segments.length === 0 || duration <= 0) return [];
-    return analysis.chapters
-      .map((ch) => {
+  // Сегменты глав (с зазорами как на YouTube)
+  const chapterSpans = useMemo<ChapterSpan[]>(() => {
+    if (!analysis || segments.length === 0 || duration <= 0 || analysis.chapters.length === 0) {
+      return [];
+    }
+    const raw = analysis.chapters
+      .map((ch, idx) => {
         const seg = segments[ch.start_i];
         if (!seg) return null;
         return {
+          index: idx,
           title: ch.short || ch.title,
           fullTitle: ch.title,
-          pct: Math.max(0, Math.min(100, (seg.start / duration) * 100)),
-          start: seg.start,
+          start: Math.max(0, seg.start),
         };
       })
-      .filter(
-        (x): x is { title: string; fullTitle: string; pct: number; start: number } =>
-          x !== null,
-      );
+      .filter((x): x is { index: number; title: string; fullTitle: string; start: number } => x !== null)
+      .sort((a, b) => a.start - b.start);
+
+    if (raw.length === 0) return [];
+
+    return raw.map((ch, i) => {
+      const start = i === 0 ? 0 : ch.start;
+      const end = i < raw.length - 1 ? Math.max(start, raw[i + 1].start) : duration;
+      const leftPct = (start / duration) * 100;
+      const widthPct = Math.max(0.5, ((end - start) / duration) * 100);
+      return { ...ch, start, end, leftPct, widthPct };
+    });
   }, [analysis, duration, segments]);
 
   const activeChapter = useMemo(() => {
-    let current: (typeof chapterMarkers)[number] | null = null;
-    for (const ch of chapterMarkers) {
-      if (ch.start <= currentTime + 0.5) {
-        current = ch;
-      } else {
-        break;
+    for (let i = chapterSpans.length - 1; i >= 0; i--) {
+      if (chapterSpans[i].start <= currentTime + 0.4) {
+        return chapterSpans[i];
       }
     }
-    return current;
-  }, [chapterMarkers, currentTime]);
+    return chapterSpans[0] ?? null;
+  }, [chapterSpans, currentTime]);
+
+  const importanceCurve = useMemo(
+    () => buildImportanceCurve(analysis, segments, duration),
+    [analysis, segments, duration],
+  );
+
+  // Превью главы и реплики под курсором при наведении на полосу
+  const hoverPreview = useMemo(() => {
+    if (!hoverInfo) return null;
+    const t = hoverInfo.time;
+    const ch = chapterSpans.find((c) => t >= c.start && t <= c.end) ?? null;
+    const seg =
+      segments.find((s) => t >= s.start && t <= s.end + 0.5) ??
+      segments.find((s) => s.start >= t) ??
+      null;
+    return {
+      time: t,
+      pct: hoverInfo.pct,
+      chapter: ch?.title ?? null,
+      speaker: seg?.speaker ?? null,
+      text: seg?.text ?? null,
+    };
+  }, [chapterSpans, hoverInfo, segments]);
 
   const togglePlay = useCallback(() => {
     const el = audioRef.current;
@@ -183,7 +296,17 @@ export function AudioPlayer({
     setMuted(el.muted);
   }, []);
 
-  // Горячие клавиши плеера (Space, ←/→, M, 0..9)
+  const applyVolume = useCallback((v: number) => {
+    const clamped = Math.max(0, Math.min(1, v));
+    setVolume(clamped);
+    setMuted(clamped === 0);
+    if (audioRef.current) {
+      audioRef.current.volume = clamped;
+      audioRef.current.muted = clamped === 0;
+    }
+  }, []);
+
+  // Горячие клавиши плеера (Space/K, J/L, ←/→, M, 0..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -251,8 +374,10 @@ export function AudioPlayer({
     { id: "mic", label: "Вы", available: tracks.mic },
   ];
 
+  const VolIcon = muted || volume === 0 ? VolumeX : volume < 0.5 ? Volume1 : Volume2;
+
   return (
-    <div className="flex flex-col gap-2 rounded-2xl border border-border/60 bg-surface-secondary/50 px-3.5 py-2.5 shadow-2xs">
+    <footer className="@container meet-glass-dock relative z-10 shrink-0 border-t border-separator/80 px-4 pb-3 pt-2 @[640px]:px-6">
       <audio
         ref={audioRef}
         src={src}
@@ -266,6 +391,7 @@ export function AudioPlayer({
           if (Number.isFinite(d) && d > 0) setDuration(d);
           el.playbackRate = SPEEDS[speedIdx];
           el.muted = muted;
+          el.volume = volume;
           if (pendingRestoreRef.current) {
             const { time, resume } = pendingRestoreRef.current;
             pendingRestoreRef.current = null;
@@ -293,31 +419,23 @@ export function AudioPlayer({
         }}
       />
 
-      {/* Быстрые главы */}
-      {chapterMarkers.length > 0 && (
-        <div className="flex items-center gap-1 overflow-x-auto pb-0.5">
-          {chapterMarkers.map((ch, i) => {
-            const isCur = activeChapter?.start === ch.start;
-            return (
-              <button
-                key={i}
-                type="button"
-                title={ch.fullTitle}
-                onClick={() => playClock.seek(ch.start)}
-                className={`shrink-0 rounded-lg px-2 py-0.5 text-[11px] transition-colors ${
-                  isCur
-                    ? "bg-accent/15 font-medium text-accent"
-                    : "bg-surface/80 text-muted hover:bg-surface hover:text-foreground"
-                }`}
-              >
-                {ch.title}
-              </button>
-            );
-          })}
+      {/* Метки важных отрезков (когда включён режим «Только важное») */}
+      {onlyImportant && importantRanges.length > 0 && (
+        <div className="relative mb-0.5 h-2 w-full">
+          {importantRanges.map((r, i) => (
+            <button
+              key={i}
+              type="button"
+              onClick={() => playClock.seek(r.start)}
+              title={`Важный момент (${formatDuration(r.start)})`}
+              style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }}
+              className="absolute inset-y-0 min-w-[4px] rounded-full bg-amber-400/80 transition-opacity hover:bg-amber-400"
+            />
+          ))}
         </div>
       )}
 
-      {/* Интерактивный таймлайн с ползунком и превью времени */}
+      {/* Интерактивный таймлайн с SVG-волной важности, сегментами глав и пузырём-превью */}
       <div
         ref={barRef}
         role="slider"
@@ -342,56 +460,136 @@ export function AudioPlayer({
         }}
         className="group relative flex h-5 cursor-pointer select-none items-center"
       >
-        {hoverInfo && (
-          <div
-            style={{ left: `${Math.min(96, Math.max(4, hoverInfo.pct))}%` }}
-            className="pointer-events-none absolute -top-6 -translate-x-1/2 rounded-md border border-border/70 bg-surface px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-foreground shadow-sm"
+        {/* SVG-кривая важности («самые пересматриваемые»), появляется при наведении */}
+        {importanceCurve && (
+          <svg
+            viewBox="0 0 1000 34"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+            className={`pointer-events-none absolute bottom-3 left-0 h-8 w-full transition-opacity duration-200 ${
+              hoverInfo || scrubbing || onlyImportant
+                ? "opacity-100"
+                : "opacity-0 group-hover:opacity-100"
+            }`}
           >
-            {formatDuration(hoverInfo.time)}
+            <path d={importanceCurve.areaPath} fill="var(--accent)" fillOpacity="0.14" />
+            <path
+              d={importanceCurve.linePath}
+              fill="none"
+              stroke="var(--accent)"
+              strokeOpacity="0.55"
+              strokeWidth="2"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+        )}
+
+        {/* Пузырь-превью (время, глава и реплика в этой точке) */}
+        {hoverPreview && (
+          <div
+            style={{ left: `${Math.min(86, Math.max(14, hoverPreview.pct))}%` }}
+            className="pointer-events-none absolute bottom-full mb-3 w-max max-w-[260px] -translate-x-1/2 rounded-xl border border-border/80 bg-surface/98 px-2.5 py-1.5 shadow-xl backdrop-blur-md"
+          >
+            <div className="flex items-center gap-1.5 text-[11px]">
+              <span className="font-mono font-semibold tabular-nums text-foreground">
+                {formatDuration(hoverPreview.time)}
+              </span>
+              {hoverPreview.chapter && (
+                <span className="truncate font-medium text-accent">
+                  {hoverPreview.chapter}
+                </span>
+              )}
+            </div>
+            {hoverPreview.text && (
+              <p className="mt-0.5 line-clamp-2 text-[11px] leading-snug text-muted">
+                {hoverPreview.speaker ? `${hoverPreview.speaker}: ` : ""}
+                {hoverPreview.text}
+              </p>
+            )}
           </div>
         )}
 
-        <div className="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-tertiary transition-all group-hover:h-2">
-          {importantRanges.map((r, i) => (
+        {/* Сама полоса: сегменты глав с зазорами или цельная дорожка */}
+        {chapterSpans.length > 1 ? (
+          <div className="relative h-1 w-full transition-all group-hover:h-1.5">
+            {chapterSpans.map((ch) => {
+              const segFill =
+                progressPct <= ch.leftPct
+                  ? 0
+                  : progressPct >= ch.leftPct + ch.widthPct
+                    ? 100
+                    : ((progressPct - ch.leftPct) / ch.widthPct) * 100;
+              const segHover =
+                hoverInfo && hoverInfo.pct > ch.leftPct
+                  ? Math.min(100, ((hoverInfo.pct - ch.leftPct) / ch.widthPct) * 100)
+                  : 0;
+              return (
+                <div
+                  key={ch.index}
+                  style={{
+                    left: `${ch.leftPct}%`,
+                    width: `calc(${ch.widthPct}% - 2px)`,
+                  }}
+                  className="absolute inset-y-0 overflow-hidden rounded-full bg-surface-tertiary"
+                >
+                  {segHover > 0 && (
+                    <div
+                      style={{ width: `${segHover}%` }}
+                      className="absolute inset-y-0 left-0 bg-muted/35"
+                    />
+                  )}
+                  {segFill > 0 && (
+                    <div
+                      style={{ width: `${segFill}%` }}
+                      className="absolute inset-y-0 left-0 bg-accent"
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="relative h-1 w-full overflow-hidden rounded-full bg-surface-tertiary transition-all group-hover:h-1.5">
+            {importantRanges.map((r, i) => (
+              <div
+                key={i}
+                style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }}
+                className="absolute inset-y-0 bg-amber-400/65"
+              />
+            ))}
+            {hoverInfo && (
+              <div
+                style={{ width: `${hoverInfo.pct}%` }}
+                className="absolute inset-y-0 left-0 bg-muted/30"
+              />
+            )}
             <div
-              key={i}
-              style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }}
-              className="absolute inset-y-0 bg-amber-400/75"
+              style={{ width: `${progressPct}%` }}
+              className="absolute inset-y-0 left-0 rounded-full bg-accent"
             />
-          ))}
-          <div
-            style={{ width: `${progressPct}%` }}
-            className="absolute inset-y-0 left-0 rounded-full bg-accent"
-          />
-          {chapterMarkers.map((m, i) => (
-            <div
-              key={i}
-              title={m.fullTitle}
-              style={{ left: `${m.pct}%` }}
-              className="absolute inset-y-0 w-0.5 bg-background/85"
-            />
-          ))}
-        </div>
+          </div>
+        )}
 
-        {/* Тактильный ползунок (thumb) */}
+        {/* Бегунок (thumb) */}
         <div
           style={{ left: `${progressPct}%` }}
-          className={`pointer-events-none absolute top-1/2 h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-accent bg-surface shadow-sm transition-transform ${
+          className={`pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow-sm ring-2 ring-surface transition-transform ${
             scrubbing
-              ? "scale-115 opacity-100"
-              : "scale-75 opacity-0 group-hover:scale-100 group-hover:opacity-100"
+              ? "scale-125 opacity-100"
+              : "scale-75 opacity-0 group-hover:scale-110 group-hover:opacity-100"
           }`}
         />
       </div>
 
-      {/* Нижняя строка управления */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-1">
+      {/* Нижняя строка управления (как у YouTube / Spotify / 0.6.8) */}
+      <div className="mt-1 flex items-center justify-between gap-2 @[640px]:gap-3">
+        {/* Левая группа: транспорт, громкость, время, текущая глава */}
+        <div className="flex min-w-0 flex-1 items-center gap-1">
           <Button
             size="icon"
             variant="default"
             aria-label={playing ? "Пауза (Пробел)" : "Воспроизвести (Пробел)"}
-            className="h-8 w-8 rounded-full shadow-xs"
+            className="h-8 w-8 shrink-0 rounded-full shadow-xs"
             onClick={togglePlay}
           >
             {playing ? (
@@ -400,11 +598,13 @@ export function AudioPlayer({
               <Play className="h-3.5 w-3.5 translate-x-[1px]" />
             )}
           </Button>
+
           <Button
             size="icon-sm"
             variant="ghost"
             aria-label="Назад на 10 секунд"
-            className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            title="Назад 10 с"
+            className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
             onClick={() => skip(-10)}
           >
             <RotateCcw className="h-3.5 w-3.5" />
@@ -413,57 +613,116 @@ export function AudioPlayer({
             size="icon-sm"
             variant="ghost"
             aria-label="Вперёд на 10 секунд"
-            className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+            title="Вперёд 10 с"
+            className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
             onClick={() => skip(10)}
           >
             <RotateCw className="h-3.5 w-3.5" />
           </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label={muted ? "Включить звук (M)" : "Выключить звук (M)"}
-            className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-            onClick={toggleMute}
-          >
-            {muted ? (
-              <VolumeX className="h-3.5 w-3.5 text-danger" />
-            ) : (
-              <Volume2 className="h-3.5 w-3.5" />
-            )}
-          </Button>
-          <button
-            type="button"
-            onClick={cycleSpeed}
-            title="Скорость воспроизведения"
-            className="ml-1 rounded-lg border border-border/60 bg-surface px-2 py-0.5 text-[11px] font-medium tabular-nums text-foreground/85 transition-colors hover:bg-surface-tertiary"
-          >
-            {SPEEDS[speedIdx]}×
-          </button>
-          <span className="ml-1.5 font-mono text-[11.5px] tabular-nums text-muted">
+
+          {/* Громкость с плавно раскрывающимся слайдером */}
+          <div className="group/vol flex shrink-0 items-center">
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label={muted ? "Включить звук (M)" : "Выключить звук (M)"}
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              onClick={toggleMute}
+            >
+              <VolIcon className={`h-3.5 w-3.5 ${muted ? "text-danger" : ""}`} />
+            </Button>
+            <div className="hidden w-0 overflow-hidden transition-[width,margin] duration-150 @[600px]:block group-hover/vol:ml-1 group-hover/vol:w-16">
+              <Slider
+                aria-label="Громкость"
+                min={0}
+                max={1}
+                step={0.05}
+                value={[muted ? 0 : volume]}
+                onValueChange={([v]) => {
+                  if (typeof v === "number") applyVolume(v);
+                }}
+              />
+            </div>
+          </div>
+
+          <span className="ml-1 shrink-0 font-mono text-[11.5px] tabular-nums text-muted">
             <span className="text-foreground/90">{formatDuration(currentTime)}</span>
-            <span className="mx-1 opacity-50">/</span>
+            <span className="mx-1 opacity-45">/</span>
             <span>{formatDuration(duration)}</span>
           </span>
+
+          {/* Текущая глава + выпадающий список всех глав */}
+          {chapterSpans.length > 0 && activeChapter && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button
+                  type="button"
+                  title={`Глава: ${activeChapter.fullTitle}`}
+                  aria-label="Перейти к главе"
+                  className="ml-1 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-foreground/85 transition-colors hover:bg-surface-secondary"
+                >
+                  <ListVideo className="h-3.5 w-3.5 shrink-0 text-muted" />
+                  <span className="hidden max-w-[160px] truncate @[700px]:inline @[860px]:max-w-[240px]">
+                    {activeChapter.title}
+                  </span>
+                  <ChevronRight className="hidden h-3 w-3 shrink-0 text-muted @[700px]:inline" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent side="top" align="start" className="w-72 max-h-72 overflow-y-auto">
+                {chapterSpans.map((ch) => (
+                  <DropdownMenuItem
+                    key={ch.index}
+                    onSelect={() => playClock.seek(ch.start)}
+                    className="justify-between gap-2"
+                  >
+                    <span
+                      className={`truncate ${
+                        ch.index === activeChapter.index
+                          ? "font-semibold text-accent"
+                          : ""
+                      }`}
+                    >
+                      {ch.index + 1}. {ch.fullTitle}
+                    </span>
+                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">
+                      {formatDuration(ch.start)}
+                    </span>
+                  </DropdownMenuItem>
+                ))}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5">
+        {/* Правая группа: Только важное, скорость, дорожки */}
+        <div className="flex shrink-0 items-center gap-1.5">
           {importantRanges.length > 0 && (
             <button
               type="button"
               onClick={() => setOnlyImportant(!onlyImportant)}
-              className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+              title="Воспроизводить только важные моменты"
+              className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition-colors @[780px]:px-2.5 ${
                 onlyImportant
-                  ? "border-amber-500/35 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                  : "border-border/60 bg-surface text-muted hover:text-foreground"
+                  ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                  : "border-border/60 bg-surface-secondary/60 text-muted hover:text-foreground"
               }`}
             >
-              <Sparkles className="h-3 w-3" />
-              Только важное
+              <Sparkles className="h-3 w-3 shrink-0" />
+              <span className="hidden @[780px]:inline">Только важное</span>
             </button>
           )}
 
+          <button
+            type="button"
+            onClick={cycleSpeed}
+            title="Скорость воспроизведения"
+            className="rounded-lg border border-border/60 bg-surface-secondary/60 px-2 py-1 text-[11.5px] font-medium tabular-nums text-foreground/85 transition-colors hover:bg-surface-secondary"
+          >
+            {SPEEDS[speedIdx]}×
+          </button>
+
           {tracks.sys && tracks.mic && (
-            <div className="flex items-center gap-0.5 rounded-lg border border-border/60 bg-surface p-0.5 text-[11.5px]">
+            <div className="hidden items-center gap-0.5 rounded-lg border border-border/60 bg-surface-secondary/60 p-0.5 text-[11px] @[540px]:flex">
               {trackButtons
                 .filter((b) => b.available)
                 .map((b) => (
@@ -471,9 +730,9 @@ export function AudioPlayer({
                     key={b.id}
                     type="button"
                     onClick={() => handleTrackSwitch(b.id)}
-                    className={`rounded-md px-2 py-0.5 transition-colors ${
+                    className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
                       trackMode === b.id
-                        ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                        ? "bg-surface font-medium text-foreground shadow-2xs"
                         : "text-muted hover:text-foreground"
                     }`}
                   >
@@ -484,6 +743,6 @@ export function AudioPlayer({
           )}
         </div>
       </div>
-    </div>
+    </footer>
   );
 }

@@ -36,11 +36,13 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   });
 
   const voiceMatches = useMemo(() => {
-    const q = draftName.trim().toLowerCase();
+    const trimmed = draftName.trim();
+    const isInitial = editing !== null && trimmed === editing.trim();
+    const q = isInitial ? "" : trimmed.toLowerCase();
     return voices
       .filter((v) => !q || v.name.toLowerCase().includes(q))
       .slice(0, 6);
-  }, [draftName, voices]);
+  }, [draftName, editing, voices]);
 
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["recording-speakers", recordingId] });
@@ -92,24 +94,13 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   const speakers = data?.speakers ?? [];
 
   return (
-    <aside className="flex h-full w-84 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/35">
-      <div className="flex items-center justify-between border-b border-separator/70 px-4 py-3">
-        <div className="flex items-center gap-2">
-          <Users className="h-4 w-4 text-accent" />
-          <h3 className="text-xs font-semibold">Спикеры встречи</h3>
+    <aside className="meet-drawer-enter absolute inset-y-0 right-0 z-20 flex h-full w-80 max-w-[85vw] shrink-0 flex-col border-l border-separator/80 bg-surface shadow-2xl xl:static xl:z-auto xl:bg-surface-secondary/35 xl:shadow-none">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-separator/70 px-4 py-3">
+        <div className="flex min-w-0 items-center gap-2">
+          <Users className="h-4 w-4 shrink-0 text-accent" />
+          <h3 className="whitespace-nowrap text-xs font-semibold">Спикеры</h3>
         </div>
-        <div className="flex items-center gap-1">
-          <Button
-            size="sm"
-            variant="ghost"
-            title="Переразделить спикеров и переузнать голоса без повторного ASR"
-            disabled={rediarizeMut.isPending || isJobRunning}
-            onClick={() => rediarizeMut.mutate()}
-            className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
-          >
-            <RefreshCw className={`h-3 w-3 ${isJobRunning ? "animate-spin" : ""}`} />
-            Переразделить
-          </Button>
+        <div className="flex shrink-0 items-center gap-1">
           {data?.can_undo && (
             <Button
               size="sm"
@@ -126,7 +117,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
             type="button"
             onClick={onClose}
             aria-label="Закрыть панель спикеров"
-            className="rounded-lg p-1 text-muted hover:bg-surface hover:text-foreground"
+            className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
           >
             <X className="h-4 w-4" />
           </button>
@@ -332,6 +323,20 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
             );
           })
         )}
+      </div>
+
+      <div className="shrink-0 border-t border-separator/70 bg-surface px-3 py-2.5">
+        <Button
+          size="sm"
+          variant="outline"
+          title="Переразделить спикеров и переузнать голоса без повторного ASR"
+          disabled={rediarizeMut.isPending || isJobRunning}
+          onClick={() => rediarizeMut.mutate()}
+          className="h-8 w-full gap-1.5 rounded-xl text-xs"
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
+          Переразделить спикеров
+        </Button>
       </div>
     </aside>
   );

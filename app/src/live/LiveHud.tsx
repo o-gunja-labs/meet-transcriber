@@ -13,7 +13,7 @@ import {
   Mic,
   Minimize2,
   MoreHorizontal,
-  PanelRight,
+  PanelLeft,
   Paperclip,
   Pin,
   PinOff,
@@ -123,6 +123,7 @@ export function LiveHud() {
       document.documentElement.dataset.theme = isDark ? "dark" : "light";
       document.documentElement.classList.toggle("dark", isDark);
       document.documentElement.dataset.aurora = s.ui.aurora;
+      document.documentElement.dataset.motion = s.ui.motion ? "on" : "off";
     };
 
     api.getSettings().then((s) => {
@@ -279,13 +280,13 @@ export function LiveHud() {
     return null;
   }, [chat]);
 
-  // Компактный режим пилюли (чистая капсула без внешнего квадрата)
+  // Компактный режим пилюли (чистая капсула без внешнего квадрата и обрезки тени)
   if (mode === "pill") {
     return (
-      <div className="h-full w-full p-1 select-none">
+      <div className="h-full w-full p-1.5 select-none">
         <div
           data-tauri-drag-region
-          className="flex h-full w-full items-center justify-between gap-2 rounded-full border border-border/80 bg-surface/96 px-3.5 shadow-lg backdrop-blur-md"
+          className="flex h-full w-full items-center justify-between gap-2 rounded-full border border-border/80 bg-surface/96 px-3.5 shadow-sm backdrop-blur-md"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
             <span
@@ -344,17 +345,17 @@ export function LiveHud() {
   }
 
   return (
-    <div className="h-full w-full p-1.5">
-      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/80 bg-background/98 text-foreground shadow-[0_14px_38px_rgba(0,0,0,0.28)]">
+    <div className="h-full w-full p-2">
+      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/85 bg-background/98 text-foreground shadow-md">
         {/* Шапка HUD (перетаскивание + двойной клик для разворота на весь экран) */}
         <header
           data-tauri-drag-region
           onDoubleClick={() => api.toggleHudMaximize().catch(() => {})}
-          className="flex shrink-0 items-center justify-between gap-2 border-b border-separator/70 bg-surface-secondary/55 px-3.5 py-2.5 select-none"
+          className="@container flex shrink-0 items-center justify-between gap-1.5 border-b border-separator/70 bg-surface-secondary/55 px-3 py-2 select-none"
         >
-          <div className="flex min-w-0 items-center gap-2">
+          <div className="flex min-w-0 items-center gap-1.5">
             <span
-              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+              className={`h-2 w-2 shrink-0 rounded-full ${
                 isRecording
                   ? dnd
                     ? "bg-rose-500"
@@ -362,16 +363,20 @@ export function LiveHud() {
                   : "bg-emerald-500"
               }`}
             />
-            <span className="font-mono text-xs font-semibold tabular-nums">
+            <span
+              className={`shrink-0 whitespace-nowrap text-xs font-semibold ${
+                isRecording ? "font-mono tabular-nums" : ""
+              }`}
+            >
               {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Ассистент"}
             </span>
 
             {isRecording && (
               <div
-                className="flex items-center gap-1"
+                className="hidden shrink-0 items-center gap-1 @[380px]:flex"
                 title="Уровни микрофона и собеседников"
               >
-                <div className="h-1.5 w-6 overflow-hidden rounded-full bg-surface-tertiary">
+                <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
                   <div
                     className="h-full rounded-full bg-emerald-500 transition-[width] duration-75"
                     style={{
@@ -379,7 +384,7 @@ export function LiveHud() {
                     }}
                   />
                 </div>
-                <div className="h-1.5 w-6 overflow-hidden rounded-full bg-surface-tertiary">
+                <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
                   <div
                     className="h-full rounded-full bg-accent transition-[width] duration-75"
                     style={{
@@ -390,7 +395,7 @@ export function LiveHud() {
               </div>
             )}
 
-            <span className="truncate rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted">
+            <span className="hidden shrink-0 whitespace-nowrap rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted @[360px]:inline-flex">
               {thinking
                 ? "Думает…"
                 : isRecording
@@ -406,7 +411,7 @@ export function LiveHud() {
               <Button
                 size="sm"
                 variant="default"
-                className="mr-1 h-7 rounded-lg px-2.5 text-[11px]"
+                className="mr-0.5 h-6.5 rounded-lg px-2 text-[11px]"
                 onClick={() =>
                   api.startRecording(null, false).catch((e) => setErr(String(e)))
                 }
@@ -418,7 +423,7 @@ export function LiveHud() {
               <Button
                 size="sm"
                 variant="destructive"
-                className="mr-1 h-7 rounded-lg px-2.5 text-[11px]"
+                className="mr-0.5 h-6.5 rounded-lg px-2 text-[11px]"
                 onClick={() =>
                   api.stopRecording(false).catch((e) => setErr(String(e)))
                 }
@@ -434,7 +439,7 @@ export function LiveHud() {
               aria-label={pinned ? "Открепить поверх окон" : "Закрепить поверх окон"}
               title={pinned ? "Закреплено поверх всех окон" : "Закрепить поверх всех окон"}
               onClick={togglePin}
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
             >
               {pinned ? (
                 <Pin className="h-3.5 w-3.5 text-accent" />
@@ -449,7 +454,7 @@ export function LiveHud() {
               aria-label={dnd ? "Выключить режим «Не отвлекать»" : "Не отвлекать"}
               title={dnd ? "Режим «Не отвлекать» включён" : "Не отвлекать"}
               onClick={() => setDnd((v) => !v)}
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
             >
               {dnd ? (
                 <BellOff className="h-3.5 w-3.5 text-amber-500" />
@@ -461,12 +466,12 @@ export function LiveHud() {
             <Button
               size="icon-sm"
               variant={mode === "wide" ? "secondary" : "ghost"}
-              aria-label="Две колонки (чат + расшифровка)"
-              title="Две колонки (чат + расшифровка)"
+              aria-label="Две колонки (расшифровка + чат)"
+              title="Две колонки (расшифровка + чат)"
               onClick={() => switchMode(mode === "wide" ? "chat" : "wide")}
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
             >
-              <PanelRight className="h-3.5 w-3.5" />
+              <PanelLeft className="h-3.5 w-3.5" />
             </Button>
 
             <Button
@@ -475,7 +480,7 @@ export function LiveHud() {
               aria-label="Параметры сессии"
               title="Профиль, права и частота"
               onClick={() => setPrefsOpen((v) => !v)}
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
             >
               <SlidersHorizontal className="h-3.5 w-3.5" />
             </Button>
@@ -486,7 +491,7 @@ export function LiveHud() {
                   size="icon-sm"
                   variant="ghost"
                   aria-label="Ещё действия HUD"
-                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
                 >
                   <MoreHorizontal className="h-3.5 w-3.5" />
                 </Button>
@@ -539,7 +544,7 @@ export function LiveHud() {
               aria-label="Скрыть окно HUD"
               title="Скрыть окно (запись продолжится)"
               onClick={() => api.closeLiveHud()}
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
             >
               <X className="h-3.5 w-3.5" />
             </Button>
@@ -665,11 +670,27 @@ export function LiveHud() {
           </div>
         )}
 
+        {/* Живая строка последней распознанной фразы в компактном режиме чата */}
+        {mode !== "wide" && tab === "chat" && isRecording && lastSeg && (
+          <button
+            type="button"
+            onClick={() => setTab("transcript")}
+            title="Открыть полную живую расшифровку"
+            className="flex shrink-0 items-center gap-2 border-b border-separator/60 bg-surface-secondary/40 px-3.5 py-1.5 text-left text-[11px] text-muted transition-colors hover:bg-surface-secondary/70 hover:text-foreground"
+          >
+            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
+            <span className="shrink-0 font-medium text-foreground/80">
+              {lastSeg.speaker}:
+            </span>
+            <span className="min-w-0 flex-1 truncate">{lastSeg.text}</span>
+          </button>
+        )}
+
         {/* Основная область */}
-        <div className="flex min-h-0 flex-1 overflow-hidden">
+        <div className="@container flex min-h-0 flex-1 overflow-hidden">
           {/* Вкладка «Сводка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "summary" && (
-            <div className="flex-1 overflow-y-auto px-4 py-4">
+            <div className="meet-panel-enter flex-1 overflow-y-auto px-4 py-4">
               {summaryBusy && !liveSummary ? (
                 <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
                   <Spinner size="sm" />
@@ -704,7 +725,7 @@ export function LiveHud() {
 
           {/* Вкладка «Расшифровка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "transcript" && (
-            <div className="flex-1 space-y-2 overflow-y-auto px-3.5 py-3">
+            <div className="meet-panel-enter flex-1 space-y-2 overflow-y-auto px-3.5 py-3">
               {segments.length === 0 ? (
                 <p className="py-12 text-center text-xs text-muted">
                   {isRecording
@@ -749,7 +770,57 @@ export function LiveHud() {
             </div>
           )}
 
-          {/* Живой чат (всегда в wide и на вкладке chat) */}
+          {/* Левая колонка живой расшифровки в широком режиме (адаптивная ширина без сжатия чата) */}
+          {mode === "wide" && (
+            <aside className="hidden w-[42%] min-w-[220px] max-w-[330px] shrink-0 flex-col border-r border-separator/70 bg-surface-secondary/30 @[540px]:flex">
+              <div className="flex items-center justify-between border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
+                <span>Живая расшифровка</span>
+                <span className="tabular-nums">{segments.length}</span>
+              </div>
+              <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+                {segments.length === 0 ? (
+                  <p className="py-10 text-center text-[11px] text-muted">
+                    {isRecording
+                      ? "Реплики появятся через несколько секунд после начала речи…"
+                      : "Начните запись, чтобы видеть речь в реальном времени"}
+                  </p>
+                ) : (
+                  segments.map((s) => (
+                    <div
+                      key={s.id}
+                      className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
+                    >
+                      <div className="mb-0.5 flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5">
+                          <span
+                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                              s.speaker,
+                            )}`}
+                          >
+                            {s.speaker}
+                          </span>
+                          <span className="font-mono text-[10px] tabular-nums text-muted">
+                            {formatDuration(s.start)}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setInput(`По реплике «${s.text}»: `)}
+                          className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                        >
+                          Спросить
+                        </button>
+                      </div>
+                      <p className="leading-relaxed text-foreground/95">{s.text}</p>
+                    </div>
+                  ))
+                )}
+                <div ref={feedEndRef} />
+              </div>
+            </aside>
+          )}
+
+          {/* Живой чат (справа в wide и на вкладке chat) */}
           {(mode === "wide" || tab === "chat") && (
             <div className="flex min-w-0 flex-1 flex-col">
               <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
@@ -991,56 +1062,6 @@ export function LiveHud() {
                 </div>
               </div>
             </div>
-          )}
-
-          {/* Правая колонка живой расшифровки в широком режиме */}
-          {mode === "wide" && (
-            <aside className="flex w-80 shrink-0 flex-col border-l border-separator/70 bg-surface-secondary/30">
-              <div className="flex items-center justify-between border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
-                <span>Живая расшифровка</span>
-                <span className="tabular-nums">{segments.length}</span>
-              </div>
-              <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
-                {segments.length === 0 ? (
-                  <p className="py-10 text-center text-[11px] text-muted">
-                    {isRecording
-                      ? "Реплики появятся через несколько секунд после начала речи…"
-                      : "Начните запись, чтобы видеть речь в реальном времени"}
-                  </p>
-                ) : (
-                  segments.map((s) => (
-                    <div
-                      key={s.id}
-                      className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
-                    >
-                      <div className="mb-0.5 flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
-                              s.speaker,
-                            )}`}
-                          >
-                            {s.speaker}
-                          </span>
-                          <span className="font-mono text-[10px] tabular-nums text-muted">
-                            {formatDuration(s.start)}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setInput(`По реплике «${s.text}»: `)}
-                          className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
-                        >
-                          Спросить
-                        </button>
-                      </div>
-                      <p className="leading-relaxed text-foreground/95">{s.text}</p>
-                    </div>
-                  ))
-                )}
-                <div ref={feedEndRef} />
-              </div>
-            </aside>
           )}
         </div>
       </div>

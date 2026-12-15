@@ -1,4 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
+/// <reference types="vite/client" />
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type {
   Analysis,
   AudioDevices,
@@ -31,6 +32,14 @@ import type {
   WatcherSnapshot,
 } from "./types";
 
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (import.meta.env.DEV && typeof window !== "undefined" && !("__TAURI_INTERNALS__" in window)) {
+    const { devInvoke } = await import("./devMock");
+    return devInvoke<T>(cmd, args);
+  }
+  return tauriInvoke<T>(cmd, args);
+}
+
 export const api = {
   getBootstrap: () => invoke<BootstrapPayload>("get_bootstrap"),
   getSettings: () => invoke<Settings>("get_settings"),
@@ -54,6 +63,8 @@ export const api = {
   renameVoice: (oldName: string, newName: string) =>
     invoke<void>("rename_voice", { oldName, newName }),
   deleteVoice: (name: string) => invoke<void>("delete_voice", { name }),
+  mergeVoices: (fromName: string, toName: string) =>
+    invoke<void>("merge_voices", { fromName, toName }),
   openInFolder: (id: string) => invoke<void>("open_in_folder", { id }),
   openInTerminal: (id: string) => invoke<void>("open_in_terminal", { id }),
   openConfigFile: () => invoke<void>("open_config_file"),
