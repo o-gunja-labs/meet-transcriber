@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
-import { Spinner } from "@heroui/react";
+import { Spinner } from "./components/ui/spinner";
+import { TooltipProvider } from "./components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { FileText } from "lucide-react";
@@ -39,6 +40,7 @@ export function App() {
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
+  const [toastError, setToastError] = useState<string | null>(null);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -209,16 +211,21 @@ export function App() {
   }, [isDark, patchSettingsMut]);
 
   const handleToggleRecord = useCallback(async () => {
-    const active = useRecordingStore.getState().recording.active;
-    if (active) {
-      const fin = await api.stopRecording(false);
-      if (!fin.discarded) {
-        qc.invalidateQueries({ queryKey: ["recordings"] });
-        selectRecording(fin.id);
-        setSection("recordings");
+    try {
+      const active = useRecordingStore.getState().recording.active;
+      if (active) {
+        const fin = await api.stopRecording(false);
+        if (!fin.discarded) {
+          qc.invalidateQueries({ queryKey: ["recordings"] });
+          selectRecording(fin.id);
+          setSection("recordings");
+        }
+      } else {
+        await api.startRecording(null, false);
       }
-    } else {
-      await api.startRecording(null, false);
+      setToastError(null);
+    } catch (err) {
+      setToastError(String(err));
     }
   }, [qc, selectRecording, setSection]);
 
@@ -244,6 +251,7 @@ export function App() {
 
   return (
     <ErrorBoundary scope="root">
+      <TooltipProvider delayDuration={300}>
       <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
         <AppRail
           isMac={isMac}
@@ -339,7 +347,21 @@ export function App() {
             });
           }}
         />
+
+        {toastError && (
+          <div className="fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-3 rounded-2xl border border-rose-500/35 bg-surface px-4 py-2.5 text-xs text-rose-600 shadow-xl dark:text-rose-300">
+            <span className="flex-1">{toastError}</span>
+            <button
+              type="button"
+              onClick={() => setToastError(null)}
+              className="shrink-0 font-medium text-muted hover:text-foreground"
+            >
+              Закрыть
+            </button>
+          </div>
+        )}
       </div>
+      </TooltipProvider>
     </ErrorBoundary>
   );
 }

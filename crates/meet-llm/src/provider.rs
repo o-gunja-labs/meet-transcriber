@@ -211,15 +211,46 @@ fn run_agy(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
         provider: "agy".into(),
         message: "Бинарник agy не найден в PATH".into(),
     })?;
+    let prompt = combine_prompt(req);
     let mut cmd = Command::new(bin);
-    cmd.args(["-p", "--output-format", "text", "--disable-slash-commands"]);
+    cmd.args([
+        "--output-format",
+        "text",
+        "--disable-slash-commands",
+        "--settings",
+        r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)"]}}"#,
+    ]);
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
     if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--effort", e]);
     }
-    run_cli_with_stdin("agy", cmd, &combine_prompt(req))
+    cmd.arg(format!("--print={prompt}"));
+    // У agy --print промпт передаётся аргументом, stdin закрываем сразу
+    let output = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| LlmError::Exec {
+            provider: "agy".into(),
+            message: e.to_string(),
+        })?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        let msg = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(LlmError::Exec {
+            provider: "agy".into(),
+            message: if msg.is_empty() {
+                format!("Код выхода {}", output.status)
+            } else {
+                msg
+            },
+        });
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 fn run_claude(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {

@@ -1,4 +1,5 @@
-import { Button, Spinner } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Spinner } from "../../components/ui/spinner";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, Download } from "lucide-react";
 import { api } from "../../lib/ipc";
@@ -36,9 +37,9 @@ export function ModelsCatalog() {
         {missingRequired.length > 0 && (
           <Button
             size="sm"
-            variant="primary"
+            variant="default"
             className="h-7 gap-1.5 rounded-lg px-3 text-xs"
-            onPress={() => api.downloadDefaultModels()}
+            onClick={() => api.downloadDefaultModels()}
           >
             <Download className="h-3.5 w-3.5" />
             Скачать базовый комплект (
@@ -85,7 +86,7 @@ export function ModelsCatalog() {
                       size="sm"
                       variant="secondary"
                       className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
-                      onPress={() => api.downloadModel(m.id)}
+                      onClick={() => api.downloadModel(m.id)}
                     >
                       <Download className="h-3.5 w-3.5" />
                       Скачать

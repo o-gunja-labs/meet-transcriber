@@ -504,6 +504,24 @@ pub fn undo_speaker_edit(
 }
 
 #[tauri::command]
+pub fn edit_segment_text(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    index: usize,
+    text: String,
+) -> Result<bool, String> {
+    let ok = state
+        .store
+        .edit_segment_text(&id, index, &text)
+        .map_err(|e| e.to_string())?;
+    if ok {
+        let _ = app.emit("library:updated", &id);
+    }
+    Ok(ok)
+}
+
+#[tauri::command]
 pub fn export_to_kb(
     app: AppHandle,
     state: State<'_, AppState>,

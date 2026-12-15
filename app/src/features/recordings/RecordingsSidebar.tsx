@@ -1,5 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Kbd, Spinner } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Kbd } from "../../components/ui/kbd";
+import { Spinner } from "../../components/ui/spinner";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   CheckCircle2,
@@ -39,6 +42,46 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
   const listRef = useRef<HTMLDivElement>(null);
+
+  // Нативный Drag & Drop аудиофайлов из Finder / Проводника (Tauri 2)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const supported = /\.(opus|wav|mp3|m4a|ogg|flac|webm)$/i;
+
+    const attach = async () => {
+      try {
+        const fn = await getCurrentWebview().onDragDropEvent(async (event) => {
+          const t = event.payload.type;
+          if (t === "enter" || t === "over") {
+            setDragging(true);
+          } else if (t === "leave") {
+            setDragging(false);
+          } else if (t === "drop") {
+            setDragging(false);
+            const paths = event.payload.paths.filter((p) => supported.test(p));
+            for (const p of paths) {
+              try {
+                const imported = await api.importAudioFile(p, true);
+                selectRecording(imported.id);
+              } catch {
+                // Игнорируем неподдерживаемый файл
+              }
+            }
+          }
+        });
+        if (cancelled) fn();
+        else unlisten = fn;
+      } catch {
+        // Вне Tauri webview
+      }
+    };
+    attach();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [selectRecording]);
 
   const rowVirtualizer = useVirtualizer({
     count: recordings.length,
@@ -117,12 +160,11 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
           </div>
           <div className="flex items-center gap-1">
             <Button
-              isIconOnly
-              size="sm"
+              size="icon-sm"
               variant="ghost"
               aria-label="Импортировать аудиофайл"
               className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-              onPress={async () => {
+              onClick={async () => {
                 const imported = await api.pickAndImportAudio();
                 if (imported) selectRecording(imported.id);
               }}
@@ -133,7 +175,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               size="sm"
               variant={filtersOpen || activeFiltersCount > 0 ? "secondary" : "ghost"}
               className="h-7 gap-1.5 rounded-lg px-2 text-xs"
-              onPress={() => setFiltersOpen((v) => !v)}
+              onClick={() => setFiltersOpen((v) => !v)}
             >
               <Filter className="h-3.5 w-3.5" />
               Фильтры
@@ -332,7 +374,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl bg-surface/95 text-center ring-2 ring-accent">
           <Upload className="h-6 w-6 text-accent" />
           <p className="text-xs font-medium">
-            Импорт аудио и видео появится на Этапе 2
+            Отпустите аудиофайл для импорта и расшифровки
           </p>
         </div>
       )}

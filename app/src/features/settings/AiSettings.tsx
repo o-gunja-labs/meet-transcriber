@@ -1,4 +1,4 @@
-import { Switch } from "@heroui/react";
+import { Switch } from "../../components/ui/switch";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, CircleDashed, RefreshCw } from "lucide-react";
 import { api } from "../../lib/ipc";
@@ -134,8 +134,8 @@ export function AiSettings({ settings, onPatch }: Props) {
               <div className="text-[11px] text-muted">Решения, задачи и открытые вопросы</div>
             </div>
             <Switch
-              isSelected={settings.llm.auto_summary}
-              onChange={(v) => onPatch({ llm: { auto_summary: v } })}
+              checked={settings.llm.auto_summary}
+              onCheckedChange={(v) => onPatch({ llm: { auto_summary: v } })}
             />
           </div>
           <div className="flex items-center justify-between gap-4 py-3">
@@ -144,8 +144,8 @@ export function AiSettings({ settings, onPatch }: Props) {
               <div className="text-[11px] text-muted">Заполняет полосу глав и фильтр «Только важное»</div>
             </div>
             <Switch
-              isSelected={settings.llm.auto_analysis}
-              onChange={(v) => onPatch({ llm: { auto_analysis: v } })}
+              checked={settings.llm.auto_analysis}
+              onCheckedChange={(v) => onPatch({ llm: { auto_analysis: v } })}
             />
           </div>
           <div className="flex items-center justify-between gap-4 py-3">
@@ -154,8 +154,8 @@ export function AiSettings({ settings, onPatch }: Props) {
               <div className="text-[11px] text-muted">Если вы не указали название вручную</div>
             </div>
             <Switch
-              isSelected={settings.llm.auto_title}
-              onChange={(v) => onPatch({ llm: { auto_title: v } })}
+              checked={settings.llm.auto_title}
+              onCheckedChange={(v) => onPatch({ llm: { auto_title: v } })}
             />
           </div>
         </div>

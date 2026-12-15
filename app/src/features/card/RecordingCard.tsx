@@ -1,10 +1,12 @@
 import { useMemo, useRef, useState } from "react";
-import { Button, Spinner } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Spinner } from "../../components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   BookUp,
   Check,
+  Copy,
   FileText,
   FolderOpen,
   Layers,
@@ -13,9 +15,11 @@ import {
   RefreshCw,
   Sparkles,
   Terminal,
+  Trash2,
   Users,
   Wand2,
 } from "lucide-react";
+import { MarkdownView } from "../../components/MarkdownView";
 import {
   CATEGORY_LABELS,
   PHRASE_TYPE_LABELS,
@@ -51,10 +55,14 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
+  const [editingSegIdx, setEditingSegIdx] = useState<number | null>(null);
+  const [segDraft, setSegDraft] = useState("");
+  const [copiedSegIdx, setCopiedSegIdx] = useState<number | null>(null);
   const [assistantQuote, setAssistantQuote] = useState<string | null>(null);
   const [aiMessage, setAiMessage] = useState<string | null>(null);
   const [speakersOpen, setSpeakersOpen] = useState(false);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const selectRecording = useUiStore((s) => s.selectRecording);
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
@@ -120,6 +128,24 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       refreshCard();
     },
     onError: (e) => setExportNotice(String(e)),
+  });
+
+  const editSegMut = useMutation({
+    mutationFn: (p: { index: number; text: string }) =>
+      api.editSegmentText(recordingId, p.index, p.text),
+    onSuccess: () => {
+      setEditingSegIdx(null);
+      refreshCard();
+    },
+  });
+
+  const deleteRecMut = useMutation({
+    mutationFn: () => api.deleteRecording(recordingId),
+    onSuccess: () => {
+      selectRecording(null);
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
   });
 
   const aiBusy =
@@ -267,7 +293,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                   }}
                   className="w-full max-w-lg rounded-lg bg-surface-secondary px-2.5 py-1 text-lg font-semibold text-foreground outline-none ring-2 ring-accent/60"
                 />
-                <Button size="sm" variant="primary" type="submit">
+                <Button size="icon-sm" variant="default" type="submit">
                   <Check className="h-4 w-4" />
                 </Button>
               </form>
@@ -340,10 +366,10 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             {summary.has_transcript && (
               <Button
                 size="sm"
-                variant={summary.kb_export_path ? "secondary" : "primary"}
-                isDisabled={exportKbMut.isPending}
+                variant={summary.kb_export_path ? "secondary" : "default"}
+                disabled={exportKbMut.isPending}
                 className="h-8 gap-1.5 rounded-xl px-3 text-xs"
-                onPress={() => exportKbMut.mutate()}
+                onClick={() => exportKbMut.mutate()}
               >
                 <BookUp className="h-3.5 w-3.5" />
                 {exportKbMut.isPending
@@ -358,7 +384,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 size="sm"
                 variant={speakersOpen ? "secondary" : "ghost"}
                 className="h-8 gap-1.5 rounded-xl px-2.5 text-xs"
-                onPress={() => setSpeakersOpen((v) => !v)}
+                onClick={() => setSpeakersOpen((v) => !v)}
               >
                 <Users className="h-3.5 w-3.5" />
                 Спикеры
@@ -367,10 +393,10 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
             {summary.has_audio && (
               <Button
                 size="sm"
-                variant={summary.has_transcript ? "ghost" : "primary"}
-                isDisabled={isJobRunning || transcribeMut.isPending}
+                variant={summary.has_transcript ? "ghost" : "default"}
+                disabled={isJobRunning || transcribeMut.isPending}
                 className="h-8 gap-1.5 rounded-xl px-3 text-xs"
-                onPress={() => transcribeMut.mutate()}
+                onClick={() => transcribeMut.mutate()}
               >
                 <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
                 {summary.has_transcript ? "Перерасшифровать" : "Расшифровать"}
@@ -380,7 +406,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
               size="sm"
               variant="secondary"
               className="h-8 gap-1.5 rounded-xl px-2.5 text-xs"
-              onPress={() => api.openInFolder(recordingId)}
+              onClick={() => api.openInFolder(recordingId)}
             >
               <FolderOpen className="h-3.5 w-3.5" />
               Папка
@@ -389,10 +415,24 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
               size="sm"
               variant="ghost"
               className="h-8 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
-              onPress={() => api.openInTerminal(recordingId)}
+              onClick={() => api.openInTerminal(recordingId)}
             >
               <Terminal className="h-3.5 w-3.5" />
               Терминал
+            </Button>
+            <Button
+              size="icon"
+              variant="ghost"
+              aria-label="Удалить запись"
+              disabled={deleteRecMut.isPending}
+              className="h-8 w-8 rounded-xl text-muted hover:text-rose-500"
+              onClick={() => {
+                if (window.confirm(`Удалить встречу «${summary.title}» с диска?`)) {
+                  deleteRecMut.mutate();
+                }
+              }}
+            >
+              <Trash2 className="h-3.5 w-3.5" />
             </Button>
           </div>
         </div>
@@ -534,6 +574,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 const pt = analysis?.phrase_types[String(idx)];
                 const ptMeta = pt ? PHRASE_TYPE_LABELS[pt] : undefined;
                 const importance = analysis?.importance[String(idx)] ?? 0;
+                const segWords = detail.words?.[idx];
+                const isEditingSeg = editingSegIdx === idx;
 
                 return (
                   <div
@@ -558,7 +600,9 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                     )}
 
                     <div
-                      onClick={() => playClock.seek(seg.start)}
+                      onClick={() => {
+                        if (!isEditingSeg) playClock.seek(seg.start);
+                      }}
                       className={`group cursor-pointer rounded-xl px-3.5 py-2.5 transition-colors ${
                         isPlayingNow
                           ? "bg-accent/10"
@@ -566,13 +610,19 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                       }`}
                     >
                       <div className="mb-1 flex items-center gap-2">
-                        <span
-                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${speakerBadgeClass(
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSpeakersOpen(true);
+                          }}
+                          title="Открыть панель спикеров"
+                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-80 ${speakerBadgeClass(
                             seg.speaker || "Собеседник",
                           )}`}
                         >
                           {seg.speaker || "Собеседник"}
-                        </span>
+                        </button>
                         <span className="font-mono text-[11px] tabular-nums text-muted">
                           {formatDuration(seg.start)}
                         </span>
@@ -586,24 +636,123 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                         {importance >= 0.7 && (
                           <span className="h-1.5 w-1.5 rounded-full bg-amber-400" title="Важная реплика" />
                         )}
-                        <button
-                          type="button"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setAssistantQuote(
-                              `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
-                            );
-                            setCardTab("assistant");
-                          }}
-                          className="ml-auto flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted opacity-0 transition-opacity hover:bg-surface hover:text-accent group-hover:opacity-100"
-                        >
-                          <Sparkles className="h-3 w-3" />
-                          Спросить
-                        </button>
+                        <div className="ml-auto flex items-center gap-1 opacity-0 transition-opacity group-hover:opacity-100">
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigator.clipboard?.writeText(seg.text).catch(() => {});
+                              setCopiedSegIdx(idx);
+                              setTimeout(() => setCopiedSegIdx((cur) => (cur === idx ? null : cur)), 1200);
+                            }}
+                            title="Копировать реплику"
+                            className="rounded-md p-1 text-muted hover:bg-surface hover:text-foreground"
+                          >
+                            {copiedSegIdx === idx ? (
+                              <Check className="h-3 w-3 text-emerald-500" />
+                            ) : (
+                              <Copy className="h-3 w-3" />
+                            )}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSegDraft(seg.text);
+                              setEditingSegIdx(idx);
+                            }}
+                            title="Править текст реплики"
+                            className="rounded-md p-1 text-muted hover:bg-surface hover:text-foreground"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setAssistantQuote(
+                                `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
+                              );
+                              setCardTab("assistant");
+                            }}
+                            className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted hover:bg-surface hover:text-accent"
+                          >
+                            <Sparkles className="h-3 w-3" />
+                            Спросить
+                          </button>
+                        </div>
                       </div>
-                      <p className="text-[13.5px] leading-relaxed text-foreground/95">
-                        {seg.text}
-                      </p>
+
+                      {isEditingSeg ? (
+                        <form
+                          onClick={(e) => e.stopPropagation()}
+                          onSubmit={(e) => {
+                            e.preventDefault();
+                            editSegMut.mutate({ index: idx, text: segDraft });
+                          }}
+                          className="mt-1 space-y-1.5"
+                        >
+                          <textarea
+                            autoFocus
+                            rows={2}
+                            value={segDraft}
+                            onChange={(e) => setSegDraft(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Escape") setEditingSegIdx(null);
+                              if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                                editSegMut.mutate({ index: idx, text: segDraft });
+                              }
+                            }}
+                            className="w-full resize-none rounded-lg bg-surface px-2.5 py-1.5 text-[13.5px] leading-relaxed text-foreground outline-none ring-2 ring-accent/50"
+                          />
+                          <div className="flex items-center gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="default"
+                              type="submit"
+                              disabled={editSegMut.isPending}
+                              className="h-6 rounded-lg px-2.5 text-[11px]"
+                            >
+                              Сохранить
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              onClick={() => setEditingSegIdx(null)}
+                              className="h-6 rounded-lg px-2 text-[11px]"
+                            >
+                              Отмена
+                            </Button>
+                          </div>
+                        </form>
+                      ) : segWords && segWords.length > 0 ? (
+                        <p className="text-[13.5px] leading-relaxed text-foreground/95">
+                          {segWords.map((w, wi) => {
+                            const activeWord =
+                              isPlayingNow &&
+                              playTime >= w.start - 0.04 &&
+                              playTime <= w.end + 0.08;
+                            return (
+                              <span
+                                key={wi}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  playClock.seek(w.start);
+                                }}
+                                className={`rounded-xs transition-colors hover:bg-accent/15 ${
+                                  activeWord ? "bg-accent/25 text-foreground font-medium" : ""
+                                }`}
+                              >
+                                {w.text}
+                              </span>
+                            );
+                          })}
+                        </p>
+                      ) : (
+                        <p className="text-[13.5px] leading-relaxed text-foreground/95">
+                          {seg.text}
+                        </p>
+                      )}
                     </div>
                   </div>
                 );
@@ -620,9 +769,9 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
               <div className="flex flex-wrap items-center gap-2 rounded-2xl bg-surface-secondary/50 p-2.5">
                 <Button
                   size="sm"
-                  variant={detail.summary_md ? "secondary" : "primary"}
-                  isDisabled={aiBusy}
-                  onPress={() => summaryMut.mutate()}
+                  variant={detail.summary_md ? "secondary" : "default"}
+                  disabled={aiBusy}
+                  onClick={() => summaryMut.mutate()}
                   className="h-7 gap-1.5 rounded-xl px-3 text-xs"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
@@ -635,8 +784,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  isDisabled={aiBusy}
-                  onPress={() => analysisMut.mutate()}
+                  disabled={aiBusy}
+                  onClick={() => analysisMut.mutate()}
                   className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
                 >
                   <Layers className="h-3.5 w-3.5" />
@@ -645,8 +794,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  isDisabled={aiBusy}
-                  onPress={() => improveMut.mutate()}
+                  disabled={aiBusy}
+                  onClick={() => improveMut.mutate()}
                   className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
                 >
                   <Wand2 className="h-3.5 w-3.5" />
@@ -655,8 +804,8 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 <Button
                   size="sm"
                   variant="ghost"
-                  isDisabled={aiBusy}
-                  onPress={() => titleMut.mutate()}
+                  disabled={aiBusy}
+                  onClick={() => titleMut.mutate()}
                   className="h-7 gap-1.5 rounded-xl px-2.5 text-xs text-muted hover:text-foreground"
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -687,9 +836,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                     </ul>
                   </div>
                 )}
-                <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-foreground/95">
-                  {detail.summary_md}
-                </pre>
+                <MarkdownView content={detail.summary_md} />
               </article>
             ) : (
               <div className="py-12 text-center text-sm text-muted">

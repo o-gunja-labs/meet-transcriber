@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
-import { Button } from "@heroui/react";
+import { Button } from "./ui/button";
 import { AlertTriangle, RotateCcw } from "lucide-react";
 
 interface Props {
@@ -40,7 +40,7 @@ export class ErrorBoundary extends Component<Props, State> {
           <Button
             size="sm"
             variant="secondary"
-            onPress={() => this.setState({ error: null })}
+            onClick={() => this.setState({ error: null })}
           >
             <RotateCcw className="h-4 w-4" />
             Попробовать снова

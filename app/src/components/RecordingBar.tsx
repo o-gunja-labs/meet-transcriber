@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Button } from "@heroui/react";
+import { Button } from "./ui/button";
 import { AlertTriangle, Mic, Square, Trash2, Volume2 } from "lucide-react";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
@@ -93,21 +93,20 @@ export function RecordingBar({ onStopped }: Props) {
         <div className="flex items-center gap-1.5">
           <Button
             size="sm"
-            variant="danger"
-            isDisabled={busy}
-            onPress={() => handleStop(false)}
+            variant="destructive"
+            disabled={busy}
+            onClick={() => handleStop(false)}
             className="h-7 rounded-lg px-3 text-xs font-medium"
           >
             <Square className="h-3 w-3 fill-current" />
             Остановить
           </Button>
           <Button
-            isIconOnly
-            size="sm"
+            size="icon-sm"
             variant="ghost"
-            isDisabled={busy}
+            disabled={busy}
             aria-label="Удалить без сохранения"
-            onPress={() => handleStop(true)}
+            onClick={() => handleStop(true)}
             className="h-7 w-7 rounded-lg text-muted hover:text-rose-500"
           >
             <Trash2 className="h-3.5 w-3.5" />

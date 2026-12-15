@@ -2685,11 +2685,13 @@ name = "meet-app"
 version = "1.0.0"
 dependencies = [
  "axum",
+ "hound",
  "meet-audio",
  "meet-core",
  "meet-llm",
  "meet-ml",
  "meet-store",
+ "opus-pure",
  "serde",
  "serde_json",
  "tauri",

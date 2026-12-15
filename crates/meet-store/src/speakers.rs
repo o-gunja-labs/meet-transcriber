@@ -157,6 +157,25 @@ pub fn undo_speaker_edit(folder: &Path) -> Result<bool, StoreError> {
     Ok(true)
 }
 
+/// Отредактировать текст одной реплики в `transcript.json` с сохранением резервной копии для Undo.
+pub fn edit_segment_text(folder: &Path, index: usize, new_text: &str) -> Result<bool, StoreError> {
+    let tr_path = folder.join("transcript.json");
+    let raw = fs::read_to_string(&tr_path)?;
+    let mut tr: Transcript = serde_json::from_str(&raw)?;
+    let Some(seg) = tr.segments.get_mut(index) else {
+        return Ok(false);
+    };
+    let clean = new_text.trim();
+    if clean.is_empty() || seg.text == clean {
+        return Ok(false);
+    }
+    write_atomic(&folder.join("transcript.json.bak"), raw.as_bytes())?;
+    seg.text = clean.to_string();
+    let out = serde_json::to_string_pretty(&tr)?;
+    write_atomic(&tr_path, out.as_bytes())?;
+    Ok(true)
+}
+
 fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
     let mut map = HashMap::new();
     let Ok(entries) = fs::read_dir(folder) else {

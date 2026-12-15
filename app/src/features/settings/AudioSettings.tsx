@@ -1,4 +1,5 @@
-import { Button, Switch } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Switch } from "../../components/ui/switch";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, RefreshCw, ShieldAlert } from "lucide-react";
 import { api } from "../../lib/ipc";
@@ -76,8 +77,8 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                 <Button
                   size="sm"
                   variant="secondary"
-                  isDisabled={reqPermMut.isPending}
-                  onPress={() => reqPermMut.mutate("microphone")}
+                  disabled={reqPermMut.isPending}
+                  onClick={() => reqPermMut.mutate("microphone")}
                   className="h-7 rounded-lg text-xs"
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
@@ -104,8 +105,8 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                 <Button
                   size="sm"
                   variant="secondary"
-                  isDisabled={reqPermMut.isPending}
-                  onPress={() => reqPermMut.mutate("screen")}
+                  disabled={reqPermMut.isPending}
+                  onClick={() => reqPermMut.mutate("screen")}
                   className="h-7 rounded-lg text-xs"
                 >
                   <ShieldAlert className="h-3.5 w-3.5" />
@@ -229,8 +230,8 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               </div>
             </div>
             <Switch
-              isSelected={settings.recording.skip_bluetooth_mic}
-              onChange={(v) => onPatch({ recording: { skip_bluetooth_mic: v } })}
+              checked={settings.recording.skip_bluetooth_mic}
+              onCheckedChange={(v) => onPatch({ recording: { skip_bluetooth_mic: v } })}
             />
           </div>
         </div>
@@ -299,8 +300,8 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               </div>
             </div>
             <Switch
-              isSelected={settings.auto_record.enabled}
-              onChange={(v) => onPatch({ auto_record: { enabled: v } })}
+              checked={settings.auto_record.enabled}
+              onCheckedChange={(v) => onPatch({ auto_record: { enabled: v } })}
             />
           </div>
 
@@ -337,8 +338,8 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               </div>
             </div>
             <Switch
-              isSelected={settings.auto_record.browser_require_site}
-              onChange={(v) =>
+              checked={settings.auto_record.browser_require_site}
+              onCheckedChange={(v) =>
                 onPatch({ auto_record: { browser_require_site: v } })
               }
             />

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button } from "@heroui/react";
+import { Button } from "../../components/ui/button";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Check, Undo2, UserCheck, Users, X } from "lucide-react";
 import { formatShortDuration, speakerBadgeClass } from "../../lib/format";
@@ -66,8 +66,8 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
             <Button
               size="sm"
               variant="ghost"
-              isDisabled={undoMut.isPending}
-              onPress={() => undoMut.mutate()}
+              disabled={undoMut.isPending}
+              onClick={() => undoMut.mutate()}
               className="h-7 gap-1 rounded-lg px-2 text-[11px] text-muted hover:text-foreground"
             >
               <Undo2 className="h-3.5 w-3.5" />
@@ -180,9 +180,9 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                     <div className="flex items-center gap-1.5">
                       <Button
                         size="sm"
-                        variant="primary"
+                        variant="default"
                         type="submit"
-                        isDisabled={renameMut.isPending}
+                        disabled={renameMut.isPending}
                         className="h-7 flex-1 gap-1 rounded-lg text-xs"
                       >
                         <Check className="h-3.5 w-3.5" />
@@ -191,7 +191,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                       <Button
                         size="sm"
                         variant="ghost"
-                        onPress={() => setEditing(null)}
+                        onClick={() => setEditing(null)}
                         className="h-7 rounded-lg text-xs"
                       >
                         Отмена

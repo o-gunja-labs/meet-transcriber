@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Kbd } from "@heroui/react";
+import { Kbd } from "./ui/kbd";
 import { useQuery } from "@tanstack/react-query";
 import {
   FileText,

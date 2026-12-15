@@ -303,6 +303,15 @@ impl Store {
         Ok(ok)
     }
 
+    pub fn edit_segment_text(&self, id: &str, index: usize, text: &str) -> StoreResult<bool> {
+        let dir = self.recording_dir(id)?;
+        let ok = speakers::edit_segment_text(&dir, index, text)?;
+        if ok {
+            self.reindex_id(id)?;
+        }
+        Ok(ok)
+    }
+
     pub fn export_to_kb(
         &self,
         id: &str,

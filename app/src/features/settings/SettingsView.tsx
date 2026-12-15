@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { Button, Switch } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Switch } from "../../components/ui/switch";
 import {
   AudioLines,
   Bot,
@@ -214,8 +215,8 @@ export function SettingsView({
                   hint="Отключите для мгновенного отклика без переходов"
                 >
                   <Switch
-                    isSelected={settings.ui.motion}
-                    onChange={(v) => onPatch({ ui: { motion: v } })}
+                    checked={settings.ui.motion}
+                    onCheckedChange={(v) => onPatch({ ui: { motion: v } })}
                   />
                 </SettingRow>
               </SettingCard>
@@ -275,8 +276,8 @@ export function SettingsView({
                   hint="Запускать локальный ONNX-воркер автоматически"
                 >
                   <Switch
-                    isSelected={settings.asr.auto_transcribe}
-                    onChange={(v) => onPatch({ asr: { auto_transcribe: v } })}
+                    checked={settings.asr.auto_transcribe}
+                    onCheckedChange={(v) => onPatch({ asr: { auto_transcribe: v } })}
                   />
                 </SettingRow>
                 <SettingRow
@@ -300,8 +301,8 @@ export function SettingsView({
                   hint="Очищает повторы собеседников, попавшие в микрофон ноутбука"
                 >
                   <Switch
-                    isSelected={settings.asr.mic_dedupe}
-                    onChange={(v) => onPatch({ asr: { mic_dedupe: v } })}
+                    checked={settings.asr.mic_dedupe}
+                    onCheckedChange={(v) => onPatch({ asr: { mic_dedupe: v } })}
                   />
                 </SettingRow>
               </SettingCard>
@@ -359,14 +360,14 @@ export function SettingsView({
                 </SettingRow>
                 <SettingRow label="Выгружать автоматически после расшифровки">
                   <Switch
-                    isSelected={settings.export.auto_export}
-                    onChange={(v) => onPatch({ export: { auto_export: v } })}
+                    checked={settings.export.auto_export}
+                    onCheckedChange={(v) => onPatch({ export: { auto_export: v } })}
                   />
                 </SettingRow>
                 <SettingRow label="Добавлять субтитры (Транскрипт.srt)">
                   <Switch
-                    isSelected={settings.export.include_srt}
-                    onChange={(v) => onPatch({ export: { include_srt: v } })}
+                    checked={settings.export.include_srt}
+                    onCheckedChange={(v) => onPatch({ export: { include_srt: v } })}
                   />
                 </SettingRow>
               </SettingCard>
@@ -434,7 +435,7 @@ export function SettingsView({
                     size="sm"
                     variant="secondary"
                     className="h-7 rounded-lg px-3 text-xs"
-                    onPress={onOpenWizard}
+                    onClick={onOpenWizard}
                   >
                     Открыть мастер
                   </Button>
@@ -447,16 +448,16 @@ export function SettingsView({
                   hint="Локальный HTTP API, TTL ML-воркера и прямой доступ к config.json"
                 >
                   <Switch
-                    isSelected={settings.developer.enabled}
-                    onChange={(v) => onPatch({ developer: { enabled: v } })}
+                    checked={settings.developer.enabled}
+                    onCheckedChange={(v) => onPatch({ developer: { enabled: v } })}
                   />
                 </SettingRow>
                 {settings.developer.enabled && (
                   <>
                     <SettingRow label="Локальный HTTP API (127.0.0.1)">
                       <Switch
-                        isSelected={settings.developer.http_api_enabled}
-                        onChange={(v) =>
+                        checked={settings.developer.http_api_enabled}
+                        onCheckedChange={(v) =>
                           onPatch({ developer: { http_api_enabled: v } })
                         }
                       />
@@ -466,7 +467,7 @@ export function SettingsView({
                         size="sm"
                         variant="secondary"
                         className="h-7 rounded-lg px-3 text-xs"
-                        onPress={() => api.openConfigFile()}
+                        onClick={() => api.openConfigFile()}
                       >
                         Открыть config.json
                       </Button>

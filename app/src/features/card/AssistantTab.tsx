@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, Spinner } from "@heroui/react";
+import { Button } from "../../components/ui/button";
+import { Spinner } from "../../components/ui/spinner";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Bot, Send, Sparkles, Trash2, X } from "lucide-react";
+import { MarkdownView } from "../../components/MarkdownView";
 import { api } from "../../lib/ipc";
 import type { ChatEntry } from "../../lib/types";
 
@@ -122,7 +124,11 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                       {msgQuote}
                     </blockquote>
                   )}
-                  <p className="whitespace-pre-wrap">{m.text}</p>
+                  {isUser ? (
+                    <p className="whitespace-pre-wrap">{m.text}</p>
+                  ) : (
+                    <MarkdownView content={m.text ?? ""} />
+                  )}
                   {!isUser && provider && (
                     <div className="mt-1.5 text-[10px] text-muted">
                       Ответ через {provider}
@@ -192,24 +198,22 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             <div className="flex items-center gap-1.5 pb-0.5">
               {visibleMessages.length > 0 && (
                 <Button
-                  isIconOnly
-                  size="sm"
+                  size="icon"
                   variant="ghost"
                   aria-label="Очистить историю чата"
-                  isDisabled={clearMut.isPending || askMut.isPending}
-                  onPress={() => clearMut.mutate()}
+                  disabled={clearMut.isPending || askMut.isPending}
+                  onClick={() => clearMut.mutate()}
                   className="h-9 w-9 rounded-xl text-muted hover:text-rose-500"
                 >
                   <Trash2 className="h-4 w-4" />
                 </Button>
               )}
               <Button
-                isIconOnly
-                size="sm"
-                variant="primary"
+                size="icon"
+                variant="default"
                 aria-label="Отправить"
-                isDisabled={!input.trim() || askMut.isPending}
-                onPress={() => send()}
+                disabled={!input.trim() || askMut.isPending}
+                onClick={() => send()}
                 className="h-9 w-9 rounded-xl"
               >
                 <Send className="h-4 w-4" />

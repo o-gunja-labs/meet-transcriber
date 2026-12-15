@@ -120,9 +120,10 @@ pub fn export_to_kb(
             build_frontmatter(date_part, title, &meta, &participants, duration_s, "summary"),
             linked
         );
+        let summary_file = ensure_md_ext(&settings.summary_name);
         write_protected(
             &target_dir,
-            &settings.summary_name,
+            &summary_file,
             content.as_bytes(),
             &prev_hashes,
             &mut new_hashes,
@@ -141,9 +142,10 @@ pub fn export_to_kb(
             build_frontmatter(date_part, title, &meta, &participants, duration_s, "transcript"),
             linked
         );
+        let transcript_file = ensure_md_ext(&settings.transcript_name);
         write_protected(
             &target_dir,
-            &settings.transcript_name,
+            &transcript_file,
             content.as_bytes(),
             &prev_hashes,
             &mut new_hashes,
@@ -349,6 +351,15 @@ pub fn link_jira_keys(text: &str, base_url: Option<&str>, projects: &[String]) -
     result
 }
 
+fn ensure_md_ext(name: &str) -> String {
+    let trimmed = name.trim();
+    if trimmed.to_ascii_lowercase().ends_with(".md") {
+        trimmed.to_string()
+    } else {
+        format!("{trimmed}.md")
+    }
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -407,7 +418,8 @@ mod tests {
 
         let res1 = export_to_kb(rec.path(), "2026-12-15_10-00", &settings, false).unwrap();
         assert_eq!(res1.written_files.len(), 2);
-        let sum_path = PathBuf::from(&res1.export_dir).join(&settings.summary_name);
+        let sum_name = ensure_md_ext(&settings.summary_name);
+        let sum_path = PathBuf::from(&res1.export_dir).join(&sum_name);
         let sum_text = fs::read_to_string(&sum_path).unwrap();
         assert!(sum_text.contains("[SMDEV-42](https://tasks.example.ru/browse/SMDEV-42)"));
 
@@ -415,7 +427,7 @@ mod tests {
         fs::write(&sum_path, "Мои ручные заметки").unwrap();
 
         let res2 = export_to_kb(rec.path(), "2026-12-15_10-00", &settings, false).unwrap();
-        assert_eq!(res2.skipped_modified, vec![settings.summary_name.clone()]);
+        assert_eq!(res2.skipped_modified, vec![sum_name]);
         assert_eq!(fs::read_to_string(&sum_path).unwrap(), "Мои ручные заметки");
     }
 }

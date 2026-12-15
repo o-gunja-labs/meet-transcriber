@@ -1,7 +1,8 @@
-import { useState } from "react";
-import { Button, Spinner } from "@heroui/react";
+import { useMemo, useState } from "react";
+import { Button } from "../../components/ui/button";
+import { Spinner } from "../../components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Pencil, Trash2, Users } from "lucide-react";
+import { Check, Pencil, Search, Trash2, Users } from "lucide-react";
 import { speakerBadgeClass } from "../../lib/format";
 import { api } from "../../lib/ipc";
 
@@ -18,6 +19,17 @@ export function VoicesView({ isMac }: Props) {
 
   const [editingName, setEditingName] = useState<string | null>(null);
   const [nameDraft, setNameDraft] = useState("");
+  const [filter, setFilter] = useState("");
+
+  const visibleVoices = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    if (!q) return voices;
+    return voices.filter(
+      (v) =>
+        v.name.toLowerCase().includes(q) ||
+        (v.role ?? "").toLowerCase().includes(q),
+    );
+  }, [filter, voices]);
 
   const roleMut = useMutation({
     mutationFn: ({ name, role }: { name: string; role: string }) =>
@@ -52,9 +64,20 @@ export function VoicesView({ isMac }: Props) {
               Совместима с векторами WeSpeaker (256-dim) из 0.6.x. Все правки сохраняются сразу.
             </p>
           </div>
-          <span className="rounded-xl bg-surface-secondary px-3 py-1.5 text-xs font-medium text-muted">
-            Профилей: {voices.length}
-          </span>
+          <div className="flex items-center gap-3">
+            <div className="flex items-center gap-2 rounded-xl bg-surface-secondary/70 px-2.5 py-1.5 ring-1 ring-border/40 focus-within:ring-2 focus-within:ring-accent/50">
+              <Search className="h-3.5 w-3.5 text-muted" />
+              <input
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder="Найти коллегу или роль…"
+                className="w-44 bg-transparent text-xs outline-none placeholder:text-muted"
+              />
+            </div>
+            <span className="rounded-xl bg-surface-secondary px-3 py-1.5 text-xs font-medium text-muted">
+              Профилей: {visibleVoices.length}
+            </span>
+          </div>
         </div>
       </header>
 
@@ -73,7 +96,7 @@ export function VoicesView({ isMac }: Props) {
           </div>
         ) : (
           <div className="mx-auto grid max-w-4xl grid-cols-1 gap-3 md:grid-cols-2">
-            {voices.map((v) => (
+            {visibleVoices.map((v) => (
               <div
                 key={v.name}
                 className="flex flex-col gap-2.5 rounded-2xl bg-surface-secondary/60 p-4"
@@ -96,7 +119,7 @@ export function VoicesView({ isMac }: Props) {
                         }}
                         className="w-full rounded-lg bg-surface px-2 py-1 text-sm font-semibold outline-none ring-2 ring-accent/60"
                       />
-                      <Button isIconOnly size="sm" variant="primary" type="submit">
+                      <Button size="icon-sm" variant="default" type="submit">
                         <Check className="h-3.5 w-3.5" />
                       </Button>
                     </form>
@@ -117,12 +140,11 @@ export function VoicesView({ isMac }: Props) {
 
                   <div className="flex items-center gap-1">
                     <Button
-                      isIconOnly
-                      size="sm"
+                      size="icon-sm"
                       variant="ghost"
                       aria-label="Переименовать"
                       className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-                      onPress={() => {
+                      onClick={() => {
                         setNameDraft(v.name);
                         setEditingName(v.name);
                       }}
@@ -130,12 +152,11 @@ export function VoicesView({ isMac }: Props) {
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
                     <Button
-                      isIconOnly
-                      size="sm"
+                      size="icon-sm"
                       variant="ghost"
                       aria-label="Удалить голос"
                       className="h-7 w-7 rounded-lg text-muted hover:text-danger"
-                      onPress={() => {
+                      onClick={() => {
                         if (window.confirm(`Удалить голос «${v.name}»?`)) {
                           deleteMut.mutate(v.name);
                         }

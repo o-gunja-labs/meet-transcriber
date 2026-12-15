@@ -11,7 +11,7 @@ Meet 1.0 — флагманское кроссплатформенное при�
 - **Аудиозахват (`meet-audio`):** `cpal` (микрофон + WASAPI loopback на Windows) + нативный Swift-помощник `mac/audiotap/main.swift` (CoreAudio Process Tap / ScreenCaptureKit / детектор звонков) + потоковый кодек `opus-pure` (48 кГц Fullband моно, 64 кбит/с по умолчанию).
 - **Хранилище (`meet-store`):** SQLite FTS5 (`index.sqlite`) поверх папок записей формата 0.6.x (`YYYY-MM-DD_HH-MM/`) и базы голосов `voices/*.json` (WeSpeaker 256-dim). NFC-нормализация имён спикеров и голосов обязательна для совместимости macOS и Windows (Syncthing).
 - **ИИ и ассистент (`meet-llm`):** единый слой провайдеров (`agy`, `claude`, `codex`, `openai`-совместимый API), 3-режимный `ConsentGate`, пост-обработка (`summary.md`, `analysis.json`, название, улучшение терминов) и единый чат `assistant/chat.jsonl`.
-- **Оболочка и UI (`meet-app` + `app/`):** Tauri 2 + React 19 + TypeScript + HeroUI v3 + Tailwind CSS v4 + TanStack Query + TanStack Virtual + Zustand.
+- **Оболочка и UI (`meet-app` + `app/`):** Tauri 2 + React 19 + TypeScript + shadcn/ui (Radix UI) + Tailwind CSS v4 + TanStack Query + TanStack Virtual + Zustand.
 
 ## Структура workspace
 
@@ -22,7 +22,7 @@ Meet 1.0 — флагманское кроссплатформенное при�
 - `crates/meet-llm` — провайдеры ИИ, `ConsentGate`, пост-обработка встреч и чат ассистента.
 - `crates/meet-cli` — бинарник `meet` (`status`, `index`, `search`, `voices`, `models`, `download`, `transcribe`, `devices`, `record`, `providers`, `summary`, `analyze`, `title`, `improve`, `ask`, `kb-export`, `ml-worker`).
 - `crates/meet-app` — настольное приложение Tauri 2 (трей, локальный медиа-сервер, локальный HTTP API `axum`, очередь задач, рекордер).
-- `app/` — фронтенд на React 19 + HeroUI v3 + Tailwind CSS v4.
+- `app/` — фронтенд на React 19 + shadcn/ui + Tailwind CSS v4.
 - `mac/audiotap/main.swift` — нативный macOS-помощник захвата системного звука и событий CoreAudio.
 
 ## Команды разработки и проверки

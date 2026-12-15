@@ -123,6 +123,7 @@ fn main() {
             commands::list_recording_speakers,
             commands::rename_recording_speaker,
             commands::undo_speaker_edit,
+            commands::edit_segment_text,
             commands::export_to_kb,
             commands::delete_recording,
         ])

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Button } from "@heroui/react";
+import { Button } from "./ui/button";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowLeft,
@@ -135,7 +135,7 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
                       <Button
                         size="sm"
                         variant="secondary"
-                        onPress={() => reqPermMut.mutate("microphone")}
+                        onClick={() => reqPermMut.mutate("microphone")}
                         className="h-7 rounded-lg text-xs"
                       >
                         Разрешить
@@ -158,7 +158,7 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
                       <Button
                         size="sm"
                         variant="secondary"
-                        onPress={() => reqPermMut.mutate("screen")}
+                        onClick={() => reqPermMut.mutate("screen")}
                         className="h-7 rounded-lg text-xs"
                       >
                         Разрешить
@@ -199,9 +199,9 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
                 <div className="space-y-3 rounded-2xl border border-border/60 bg-surface-secondary/40 p-4">
                   <Button
                     size="sm"
-                    variant="primary"
-                    isDisabled={dlMut.isPending || activeDownloads.length > 0}
-                    onPress={() => dlMut.mutate()}
+                    variant="default"
+                    disabled={dlMut.isPending || activeDownloads.length > 0}
+                    onClick={() => dlMut.mutate()}
                     className="h-8 gap-1.5 rounded-xl px-4 text-xs"
                   >
                     <Download className="h-3.5 w-3.5" />
@@ -242,7 +242,7 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
               <Button
                 size="sm"
                 variant="ghost"
-                onPress={() => setStep((s) => (s === 3 ? 2 : 1))}
+                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
                 className="h-8 gap-1 rounded-xl text-xs text-muted hover:text-foreground"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
@@ -252,7 +252,7 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
               <Button
                 size="sm"
                 variant="ghost"
-                onPress={onFinish}
+                onClick={onFinish}
                 className="h-8 rounded-xl text-xs text-muted hover:text-foreground"
               >
                 Пропустить
@@ -263,8 +263,8 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
           {step < 3 ? (
             <Button
               size="sm"
-              variant="primary"
-              onPress={() => setStep((s) => (s === 1 ? 2 : 3))}
+              variant="default"
+              onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
               className="h-8 gap-1.5 rounded-xl px-4 text-xs"
             >
               {step === 1 ? "Принять и продолжить" : "Далее"}
@@ -273,8 +273,8 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
           ) : (
             <Button
               size="sm"
-              variant="primary"
-              onPress={onFinish}
+              variant="default"
+              onClick={onFinish}
               className="h-8 rounded-xl px-4 text-xs"
             >
               Открыть Meet

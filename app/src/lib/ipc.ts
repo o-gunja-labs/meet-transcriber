@@ -100,6 +100,8 @@ export const api = {
       saveToVoiceDb,
     }),
   undoSpeakerEdit: (id: string) => invoke<boolean>("undo_speaker_edit", { id }),
+  editSegmentText: (id: string, index: number, text: string) =>
+    invoke<boolean>("edit_segment_text", { id, index, text }),
   exportToKb: (id: string, force = false) =>
     invoke<ExportResult>("export_to_kb", { id, force }),
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
