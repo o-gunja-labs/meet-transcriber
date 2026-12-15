@@ -56,13 +56,17 @@ impl StreamResampler {
             self.has_last = true;
             return;
         }
+        let n = input.len();
         if !self.has_last {
             self.last_sample = input[0];
             self.has_last = true;
         }
-        let n = input.len();
-        let mut pos = self.phase;
-        while pos < n as f64 {
+        // Интерполируем только там, где доступны оба соседа (idx и idx + 1),
+        // а граничный интервал [n - 1, n) переносим через отрицательную фазу [-1.0, 0.0)
+        // в следующий чанк (s0 = last_sample, s1 = next_chunk[0]) без микрощелчков.
+        let limit = (n - 1) as f64;
+        let mut pos = self.phase.max(-1.0);
+        while pos < limit {
             let idx = pos.floor() as isize;
             let frac = (pos - idx as f64) as f32;
             let s0 = if idx < 0 {
@@ -70,11 +74,8 @@ impl StreamResampler {
             } else {
                 input[idx as usize]
             };
-            let s1 = if (idx + 1) < n as isize {
-                input[(idx + 1) as usize]
-            } else {
-                input[n - 1]
-            };
+            let s1_idx = (idx + 1).clamp(0, (n - 1) as isize) as usize;
+            let s1 = input[s1_idx];
             out.push(s0 + (s1 - s0) * frac);
             pos += self.step;
         }
@@ -83,17 +84,152 @@ impl StreamResampler {
     }
 }
 
-/// Даунмикс произвольного числа каналов в моно.
+/// Число отводов ФНЧ-фильтра антиалиасинга 48 кГц -> 16 кГц.
+const FIR_TAPS: usize = 15;
+/// Частота среза ФНЧ (7.2 кГц при Найквисте 8.0 кГц для 16 кГц).
+const FIR_CUTOFF_HZ: f64 = 7_200.0;
+
+/// Быстрый 15-tap windowed-sinc (Hamming) ФНЧ-дециматор 48 кГц -> 16 кГц (фактор 3).
+/// Подавляет частоты выше 8 кГц до децимации, убирая алиасинг в живой ASR и профиле «Мой голос».
+#[derive(Debug, Clone)]
+pub struct Decimator48To16 {
+    coeffs: [f32; FIR_TAPS],
+    ring: [f32; FIR_TAPS],
+    write_idx: usize,
+    phase: usize,
+}
+
+impl Default for Decimator48To16 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Decimator48To16 {
+    pub fn new() -> Self {
+        let mut coeffs = [0.0f64; FIR_TAPS];
+        let fc = FIR_CUTOFF_HZ / OPUS_SAMPLE_RATE as f64;
+        let mid = (FIR_TAPS - 1) as f64 / 2.0;
+        let denom = (FIR_TAPS - 1) as f64;
+        let mut sum = 0.0f64;
+
+        for (k, c) in coeffs.iter_mut().enumerate() {
+            let n = k as f64 - mid;
+            let sinc = if n.abs() < 1e-12 {
+                2.0 * fc
+            } else {
+                (2.0 * std::f64::consts::PI * fc * n).sin() / (std::f64::consts::PI * n)
+            };
+            let window = 0.54 - 0.46 * (2.0 * std::f64::consts::PI * k as f64 / denom).cos();
+            let val = sinc * window;
+            *c = val;
+            sum += val;
+        }
+
+        let mut norm = [0.0f32; FIR_TAPS];
+        for (dst, &src) in norm.iter_mut().zip(coeffs.iter()) {
+            *dst = (src / sum) as f32;
+        }
+
+        Self {
+            coeffs: norm,
+            ring: [0.0f32; FIR_TAPS],
+            write_idx: 0,
+            phase: 0,
+        }
+    }
+
+    pub fn push_48k(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        out.reserve((input.len() + self.phase) / 3);
+        for &x in input {
+            self.ring[self.write_idx] = x;
+            self.write_idx = (self.write_idx + 1) % FIR_TAPS;
+            self.phase += 1;
+            if self.phase == 3 {
+                self.phase = 0;
+                let mut acc = 0.0f32;
+                let mut idx = self.write_idx;
+                for &c in &self.coeffs {
+                    acc += self.ring[idx] * c;
+                    idx += 1;
+                    if idx == FIR_TAPS {
+                        idx = 0;
+                    }
+                }
+                out.push(acc);
+            }
+        }
+    }
+}
+
+/// Потоковый даунсемплер произвольной входной частоты в чистые 16 кГц моно с FIR-антиалиасингом.
+#[derive(Debug, Clone)]
+pub struct DownsamplerTo16k {
+    in_rate: u32,
+    to_48k: Option<StreamResampler>,
+    decimator: Decimator48To16,
+    tmp_48k: Vec<f32>,
+}
+
+impl DownsamplerTo16k {
+    pub fn new(in_rate: u32) -> Self {
+        let in_rate = in_rate.max(8_000);
+        let to_48k = if in_rate == OPUS_SAMPLE_RATE || in_rate == 16_000 {
+            None
+        } else {
+            Some(StreamResampler::new(in_rate, OPUS_SAMPLE_RATE))
+        };
+        Self {
+            in_rate,
+            to_48k,
+            decimator: Decimator48To16::new(),
+            tmp_48k: Vec::new(),
+        }
+    }
+
+    pub fn push_mono(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        if input.is_empty() {
+            return;
+        }
+        if self.in_rate == 16_000 {
+            out.extend_from_slice(input);
+        } else if self.in_rate == OPUS_SAMPLE_RATE {
+            self.decimator.push_48k(input, out);
+        } else if let Some(ref mut rs) = self.to_48k {
+            self.tmp_48k.clear();
+            rs.push_mono(input, &mut self.tmp_48k);
+            self.decimator.push_48k(&self.tmp_48k, out);
+        }
+    }
+}
+
+/// Даунмикс произвольного числа каналов в моно с защитным ограничением `[-1.0, 1.0]`.
 pub fn downmix_to_mono(interleaved: &[f32], channels: usize, out: &mut Vec<f32>) {
     out.clear();
     if channels <= 1 {
-        out.extend_from_slice(interleaved);
+        out.reserve(interleaved.len());
+        for &s in interleaved {
+            out.push(if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            });
+        }
         return;
     }
     let scale = 1.0 / channels as f32;
+    out.reserve(interleaved.len() / channels);
     for frame in interleaved.chunks_exact(channels) {
         let sum: f32 = frame.iter().copied().sum();
-        out.push((sum * scale).clamp(-1.0, 1.0));
+        let v = sum * scale;
+        out.push(if v.is_finite() {
+            v.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        });
     }
 }
 
@@ -113,6 +249,8 @@ impl OpusTrackWriter {
         let mut encoder = OpusEncoder::new(OPUS_SAMPLE_RATE as i32, 1, Application::Audio)
             .map_err(|e| EncoderError::Opus(format!("{e:?}")))?;
         encoder.bitrate_bps = bitrate_bps;
+        // Снижаем сложность с 9 до 6: значительно меньше нагрузка CPU при том же качестве речи на 64 кбит/с.
+        encoder.complexity = 6;
 
         let head = OpusHead::for_encoder(&encoder, OPUS_SAMPLE_RATE);
         let mut tags = OpusTags::new();
@@ -266,5 +404,96 @@ mod tests {
         rs.push_mono(&input, &mut out);
         assert!((out.len() as i64 - 48_000).abs() <= 2);
         assert!((out[24_000] - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn stream_resampler_is_continuous_across_chunk_boundaries() {
+        let total = 4410usize;
+        let input: Vec<f32> = (0..total)
+            .map(|i| (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin())
+            .collect();
+
+        let mut single = StreamResampler::new(44_100, 48_000);
+        let mut expected = Vec::new();
+        single.push_mono(&input, &mut expected);
+
+        let mut chunked = StreamResampler::new(44_100, 48_000);
+        let mut actual = Vec::new();
+        let chunk_sizes = [1usize, 2, 7, 13, 64, 127, 256, 333];
+        let mut pos = 0usize;
+        let mut step_idx = 0usize;
+        while pos < input.len() {
+            let len = chunk_sizes[step_idx % chunk_sizes.len()].min(input.len() - pos);
+            chunked.push_mono(&input[pos..pos + len], &mut actual);
+            pos += len;
+            step_idx += 1;
+        }
+
+        assert_eq!(actual.len(), expected.len());
+        let max_err = actual
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 1e-4,
+            "Chunked resampling diverged from single-pass: max_err={max_err}"
+        );
+    }
+
+    #[test]
+    fn decimator_48_to_16_passes_speech_and_attenuates_aliasing() {
+        let n = 48_000usize;
+        // 1 кГц — речевой диапазон, должен пройти почти без ослабления
+        let speech: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 1000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut dec = Decimator48To16::new();
+        let mut out_speech = Vec::new();
+        dec.push_48k(&speech, &mut out_speech);
+        assert_eq!(out_speech.len(), n / 3);
+        let speech_rms = (out_speech[100..].iter().map(|x| x * x).sum::<f32>()
+            / (out_speech.len() - 100) as f32)
+            .sqrt();
+        let in_rms = 0.5f32.sqrt();
+        assert!(
+            (speech_rms / in_rms - 1.0).abs() < 0.05,
+            "Unexpected 1 kHz gain: {}",
+            speech_rms / in_rms
+        );
+
+        // 14 кГц — выше Найквиста 8 кГц, должен быть сильно подавлен (> 40 дБ)
+        let alias_tone: Vec<f32> = (0..n)
+            .map(|i| (2.0 * std::f32::consts::PI * 14_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let mut dec_hi = Decimator48To16::new();
+        let mut out_hi = Vec::new();
+        dec_hi.push_48k(&alias_tone, &mut out_hi);
+        let hi_rms = (out_hi[100..].iter().map(|x| x * x).sum::<f32>()
+            / (out_hi.len() - 100) as f32)
+            .sqrt();
+        assert!(
+            hi_rms / in_rms < 0.01,
+            "Expected >40 dB attenuation at 14 kHz, got ratio {}",
+            hi_rms / in_rms
+        );
+
+        // Проверяем побитовую непрерывность на произвольных границах чанков
+        let mut dec_chunked = Decimator48To16::new();
+        let mut out_chunked = Vec::new();
+        for chunk in speech.chunks(137) {
+            dec_chunked.push_48k(chunk, &mut out_chunked);
+        }
+        assert_eq!(out_chunked, out_speech);
+    }
+
+    #[test]
+    fn downmix_to_mono_clamps_mono_and_multichannel() {
+        let mut out = Vec::new();
+        downmix_to_mono(&[-2.5, -1.0, 0.25, 1.8, f32::NAN, f32::INFINITY], 1, &mut out);
+        assert_eq!(out, vec![-1.0, -1.0, 0.25, 1.0, 0.0, 0.0]);
+
+        downmix_to_mono(&[2.0, 2.0, -3.0, -1.0, 0.5, -0.5], 2, &mut out);
+        assert_eq!(out, vec![1.0, -1.0, 0.0]);
     }
 }

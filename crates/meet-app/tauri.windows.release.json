@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": [
+      "sherpa-onnx-c-api.dll",
+      "onnxruntime.dll"
+    ]
+  }
+}

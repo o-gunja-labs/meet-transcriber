@@ -1,7 +1,9 @@
 {
   "bundle": {
     "resources": [
-      "meet-audiotap"
+      "meet-audiotap",
+      "libsherpa-onnx-c-api.dylib",
+      "libonnxruntime.dylib"
     ]
   }
 }

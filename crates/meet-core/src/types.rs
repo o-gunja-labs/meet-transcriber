@@ -74,21 +74,53 @@ pub struct RecordingMeta {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CategoryRef {
     pub id: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub confidence: Option<f32>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Десериализатор `kb_export.files`, совместимый со всеми форматами 0.6.x и 1.0:
+/// - `{"Итоги.md": "sha256...", "Запись.opus": null}` (0.6.8)
+/// - `["Транскрипт.md", "Итоги.md"]` (ранние 0.6.x)
+fn deserialize_kb_files<'de, D>(
+    deserializer: D,
+) -> Result<HashMap<String, Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    let mut out = HashMap::new();
+    match val {
+        Some(Value::Object(map)) => {
+            for (k, v) in map {
+                let hash = v.as_str().map(String::from);
+                out.insert(k, hash);
+            }
+        }
+        Some(Value::Array(arr)) => {
+            for item in arr {
+                if let Some(name) = item.as_str() {
+                    out.insert(name.to_string(), None);
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KbExportMeta {
     pub path: Option<String>,
     pub at: Option<Value>,
-    #[serde(default)]
-    pub files: HashMap<String, String>,
+    #[serde(default, deserialize_with = "deserialize_kb_files")]
+    pub files: HashMap<String, Option<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -120,14 +152,16 @@ pub struct Transcript {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AsrInfo {
     pub backend: Option<String>,
     pub device: Option<String>,
     pub model: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Segment {
     pub start: f64,
     pub end: f64,
@@ -141,6 +175,8 @@ pub struct Segment {
     pub overlap: bool,
     #[serde(default)]
     pub track: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Одно слово с таймкодом (читается из компактного формата `words.json` 0.6.x).
@@ -176,16 +212,18 @@ pub struct Analysis {
     pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Chapter {
     pub start_i: usize,
     pub end_i: usize,
     pub title: String,
     #[serde(default)]
     pub short: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Insight {
     #[serde(default)]
     pub id: Option<String>,
@@ -197,6 +235,8 @@ pub struct Insight {
     pub refs: Vec<usize>,
     #[serde(default)]
     pub why: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
 }
 
 /// Сообщение журнала ассистента (`assistant/chat.jsonl`).

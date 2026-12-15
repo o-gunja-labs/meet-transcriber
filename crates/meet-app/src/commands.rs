@@ -98,6 +98,14 @@ pub fn patch_settings(
         guard.save(&state.paths).map_err(|e| e.to_string())?;
         guard.clone()
     };
+    let dirs_changed = state.store.update_dirs(
+        updated.recordings_dir(&state.paths),
+        updated.voices_dir(&state.paths),
+    );
+    if dirs_changed {
+        let _ = state.store.sync();
+        let _ = app.emit("library:updated", "");
+    }
     let _ = app.emit("settings:updated", &updated);
     state.recorder.reload_watcher_config();
     Ok(updated)
@@ -874,7 +882,8 @@ pub fn save_categories(
 
 #[tauri::command]
 pub fn list_groups(state: State<'_, AppState>) -> Vec<GroupDef> {
-    system::list_groups(&state.paths)
+    let rec_dir = state.store.recordings_dir();
+    system::list_groups(&state.paths, &rec_dir)
 }
 
 #[tauri::command]
@@ -883,7 +892,8 @@ pub fn save_groups(
     state: State<'_, AppState>,
     groups: Vec<GroupDef>,
 ) -> Result<(), String> {
-    system::save_groups(&state.paths, &groups)?;
+    let rec_dir = state.store.recordings_dir();
+    system::save_groups(&state.paths, &rec_dir, &groups)?;
     let _ = app.emit("library:updated", "");
     Ok(())
 }

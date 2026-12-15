@@ -11,6 +11,7 @@ use meet_store::Store;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
@@ -22,8 +23,8 @@ use uuid::Uuid;
 pub struct JobInfo {
     pub id: String,
     pub recording_id: String,
-    pub kind: String,   // "transcribe"
-    pub status: String, // "queued" | "running" | "done" | "failed"
+    pub kind: String,   // "transcribe" | "rediarize"
+    pub status: String, // "queued" | "running" | "done" | "failed" | "cancelled"
     pub stage: String,
     pub percent: u8,
     pub message: String,
@@ -39,8 +40,10 @@ struct QueuedTask {
     job_id: String,
     recording_id: String,
     recording_dir: PathBuf,
+    data_dir: PathBuf,
     voices_dir: PathBuf,
     models_dir: PathBuf,
+    cancelled: Arc<AtomicBool>,
     kind: QueuedTaskKind,
 }
 
@@ -48,6 +51,7 @@ struct QueuedTask {
 pub struct JobManager {
     tx: Sender<QueuedTask>,
     jobs: Arc<Mutex<HashMap<String, JobInfo>>>,
+    cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     app: Arc<Mutex<Option<AppHandle>>>,
     downloading: Arc<Mutex<HashMap<String, DownloadProgress>>>,
 }
@@ -59,11 +63,14 @@ impl JobManager {
     ) -> Self {
         let (tx, rx) = mpsc::channel::<QueuedTask>();
         let jobs: Arc<Mutex<HashMap<String, JobInfo>>> = Arc::new(Mutex::new(HashMap::new()));
+        let cancel_flags: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
         let app_slot: Arc<Mutex<Option<AppHandle>>> = Arc::new(Mutex::new(None));
         let downloading: Arc<Mutex<HashMap<String, DownloadProgress>>> =
             Arc::new(Mutex::new(HashMap::new()));
 
         let jobs_bg = jobs.clone();
+        let cancel_flags_bg = cancel_flags.clone();
         let app_bg = app_slot.clone();
 
         thread::Builder::new()
@@ -87,6 +94,16 @@ impl JobManager {
                         Err(RecvTimeoutError::Disconnected) => break,
                     };
 
+                    if task.cancelled.load(Ordering::SeqCst) {
+                        cancel_flags_bg.lock().unwrap().remove(&task.job_id);
+                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                            j.status = "cancelled".into();
+                            j.stage = "cancelled".into();
+                            j.message = "Задача отменена".into();
+                        });
+                        continue;
+                    }
+
                     // Пересоздаём MlEngine только если сменилась папка моделей
                     let need_new = cached_engine
                         .as_ref()
@@ -96,6 +113,11 @@ impl JobManager {
                         cached_engine = Some(MlEngine::new(&task.models_dir));
                     }
                     let engine = cached_engine.as_mut().unwrap();
+                    let accelerator = settings
+                        .read()
+                        .map(|s| s.asr.accelerator.clone())
+                        .unwrap_or_else(|_| "auto".to_string());
+                    engine.configure_accelerator(&accelerator);
 
                     let is_rediarize = matches!(task.kind, QueuedTaskKind::Rediarize { .. });
                     update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
@@ -110,35 +132,26 @@ impl JobManager {
                     });
 
                     let res = match &task.kind {
-                        QueuedTaskKind::Transcribe(opts) => engine.transcribe_recording(
+                        QueuedTaskKind::Transcribe(opts) => engine.transcribe_recording_cancellable(
                             &task.recording_dir,
                             &task.voices_dir,
                             opts,
+                            Some(task.cancelled.clone()),
                             |p| {
                                 update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
                                     j.stage = p.stage.clone();
                                     j.percent = p.percent;
                                     j.message = p.message.clone();
                                 });
-                                if p.text_ready {
-                                    if let Ok(rules) = std::fs::read_to_string(
-                                        task.models_dir
-                                            .parent()
-                                            .unwrap_or(&task.models_dir)
-                                            .join("replacements.json"),
-                                    )
-                                    .and_then(|s| {
-                                        serde_json::from_str::<Vec<crate::system::ReplacementRule>>(
-                                            &s,
-                                        )
-                                        .map_err(std::io::Error::other)
-                                    }) {
-                                        crate::system::apply_replacements_to_folder(
-                                            &task.recording_dir,
-                                            &rules,
+                                // Промежуточный показ текста во время диаризации (финальные автозамены и reindex — один раз в Ok(stats))
+                                if p.text_ready && p.stage != "done" && !task.cancelled.load(Ordering::SeqCst) {
+                                    if let Err(e) = store.reindex_id(&task.recording_id) {
+                                        tracing::warn!(
+                                            recording_id = %task.recording_id,
+                                            error = %e,
+                                            "Ошибка промежуточной переиндексации"
                                         );
                                     }
-                                    let _ = store.reindex_id(&task.recording_id);
                                     emit_event(&app_bg, "library:updated", &task.recording_id);
                                 }
                             },
@@ -157,26 +170,36 @@ impl JobManager {
                         ),
                     };
 
+                    cancel_flags_bg.lock().unwrap().remove(&task.job_id);
+
+                    if task.cancelled.load(Ordering::SeqCst) {
+                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                            j.status = "cancelled".into();
+                            j.stage = "cancelled".into();
+                            j.message = "Задача отменена".into();
+                        });
+                        continue;
+                    }
+
                     match res {
                         Ok(stats) => {
                             if !is_rediarize {
-                                if let Ok(rules) = std::fs::read_to_string(
-                                    task.models_dir
-                                        .parent()
-                                        .unwrap_or(&task.models_dir)
-                                        .join("replacements.json"),
-                                )
-                                .and_then(|s| {
-                                    serde_json::from_str::<Vec<crate::system::ReplacementRule>>(&s)
-                                        .map_err(std::io::Error::other)
-                                }) {
+                                let paths = AppPaths::from_data_dir(&task.data_dir);
+                                let rules = crate::system::read_replacements(&paths);
+                                if !rules.is_empty() {
                                     crate::system::apply_replacements_to_folder(
                                         &task.recording_dir,
                                         &rules,
                                     );
                                 }
                             }
-                            let _ = store.reindex_id(&task.recording_id);
+                            if let Err(e) = store.reindex_id(&task.recording_id) {
+                                tracing::warn!(
+                                    recording_id = %task.recording_id,
+                                    error = %e,
+                                    "Ошибка переиндексации после завершения задачи"
+                                );
+                            }
                             update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
                                 j.status = "done".into();
                                 j.stage = "done".into();
@@ -196,13 +219,17 @@ impl JobManager {
                             });
                             emit_event(&app_bg, "library:updated", &task.recording_id);
 
-                            // Пост-обработка через ИИ в фоновом потоке (только после полной расшифровки)
-                            let llm_settings = settings.read().unwrap().llm.clone();
-                            if !is_rediarize
+                            let (llm_settings, export_settings) = {
+                                let s = settings.read().unwrap();
+                                (s.llm.clone(), s.export.clone())
+                            };
+                            let run_auto_llm = !is_rediarize
                                 && (llm_settings.auto_summary
                                     || llm_settings.auto_analysis
-                                    || llm_settings.auto_title)
-                            {
+                                    || llm_settings.auto_title);
+
+                            if run_auto_llm {
+                                // Пост-обработка через ИИ в фоновом потоке (+ автоэкспорт после готовности итогов)
                                 let folder = task.recording_dir.clone();
                                 let rec_id = task.recording_id.clone();
                                 let store_ai = store.clone();
@@ -210,16 +237,63 @@ impl JobManager {
                                 thread::spawn(move || {
                                     let cfg = meet_llm::LlmConfig::from(&llm_settings);
                                     if llm_settings.auto_analysis {
-                                        let _ = meet_llm::generate_analysis(&folder, &cfg);
+                                        if let Err(e) = meet_llm::generate_analysis(&folder, &cfg) {
+                                            tracing::warn!(
+                                                recording_id = %rec_id,
+                                                error = %e,
+                                                "Фоновый авто-анализ встречи завершился ошибкой"
+                                            );
+                                        }
                                     } else if llm_settings.auto_title {
-                                        let _ = meet_llm::generate_title(&folder, &cfg);
+                                        if let Err(e) = meet_llm::generate_title(&folder, &cfg) {
+                                            tracing::warn!(
+                                                recording_id = %rec_id,
+                                                error = %e,
+                                                "Фоновая генерация названия встречи завершилась ошибкой"
+                                            );
+                                        }
                                     }
                                     if llm_settings.auto_summary {
-                                        let _ = meet_llm::generate_summary(&folder, &cfg);
+                                        if let Err(e) = meet_llm::generate_summary(&folder, &cfg) {
+                                            tracing::warn!(
+                                                recording_id = %rec_id,
+                                                error = %e,
+                                                "Фоновая генерация итогов встречи завершилась ошибкой"
+                                            );
+                                        }
                                     }
-                                    let _ = store_ai.reindex_id(&rec_id);
+                                    if let Err(e) = store_ai.reindex_id(&rec_id) {
+                                        tracing::warn!(
+                                            recording_id = %rec_id,
+                                            error = %e,
+                                            "Ошибка переиндексации после фоновой ИИ-обработки"
+                                        );
+                                    }
+                                    if export_settings.auto_export {
+                                        if let Err(e) =
+                                            store_ai.export_to_kb(&rec_id, &export_settings, false)
+                                        {
+                                            tracing::warn!(
+                                                recording_id = %rec_id,
+                                                error = %e,
+                                                "Автоэкспорт в базу знаний не выполнен"
+                                            );
+                                        }
+                                    }
                                     emit_event(&app_ai, "library:updated", &rec_id);
                                 });
+                            } else if !is_rediarize && export_settings.auto_export {
+                                if let Err(e) =
+                                    store.export_to_kb(&task.recording_id, &export_settings, false)
+                                {
+                                    tracing::warn!(
+                                        recording_id = %task.recording_id,
+                                        error = %e,
+                                        "Автоэкспорт в базу знаний не выполнен"
+                                    );
+                                } else {
+                                    emit_event(&app_bg, "library:updated", &task.recording_id);
+                                }
                             }
                         }
                         Err(e) => {
@@ -240,6 +314,7 @@ impl JobManager {
         Self {
             tx,
             jobs,
+            cancel_flags,
             app: app_slot,
             downloading,
         }
@@ -251,6 +326,46 @@ impl JobManager {
 
     pub fn list_jobs(&self) -> Vec<JobInfo> {
         self.jobs.lock().unwrap().values().cloned().collect()
+    }
+
+    /// Отменить задачу в очереди или пометить выполняющуюся задачу к отмене по `recording_id`.
+    #[allow(dead_code)]
+    pub fn cancel_job(&self, recording_id: &str) -> bool {
+        let mut target_id: Option<(String, bool)> = None;
+        let updated_info = {
+            let mut guard = self.jobs.lock().unwrap();
+            for j in guard.values_mut() {
+                if j.recording_id == recording_id
+                    && (j.status == "queued" || j.status == "running")
+                {
+                    let was_queued = j.status == "queued";
+                    target_id = Some((j.id.clone(), was_queued));
+                    if was_queued {
+                        j.status = "cancelled".into();
+                        j.stage = "cancelled".into();
+                        j.message = "Задача отменена".into();
+                    } else {
+                        j.message = "Отменяю задачу…".into();
+                    }
+                    break;
+                }
+            }
+            target_id
+                .as_ref()
+                .and_then(|(id, _)| guard.get(id).cloned())
+        };
+
+        let Some((job_id, _)) = target_id else {
+            return false;
+        };
+
+        if let Some(flag) = self.cancel_flags.lock().unwrap().get(&job_id) {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(info) = updated_info {
+            emit_event(&self.app, "job:updated", &info);
+        }
+        true
     }
 
     pub fn list_models(&self, paths: &AppPaths, settings: &Settings) -> Vec<ModelStatus> {
@@ -277,6 +392,7 @@ impl JobManager {
         }
 
         let job_id = Uuid::new_v4().simple().to_string();
+        let cancelled = Arc::new(AtomicBool::new(false));
         let info = JobInfo {
             id: job_id.clone(),
             recording_id: recording_id.clone(),
@@ -288,6 +404,10 @@ impl JobManager {
             error: None,
         };
         self.jobs.lock().unwrap().insert(job_id.clone(), info.clone());
+        self.cancel_flags
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), cancelled.clone());
         emit_event(&self.app, "job:updated", &info);
 
         let hotwords = {
@@ -310,8 +430,10 @@ impl JobManager {
                 job_id,
                 recording_id,
                 recording_dir,
+                data_dir: paths.data_dir.clone(),
                 voices_dir: settings.voices_dir(paths),
                 models_dir: settings.models_dir(paths),
+                cancelled,
                 kind: QueuedTaskKind::Transcribe(options),
             })
             .map_err(|e| format!("Очередь ML недоступна: {e}"))?;
@@ -337,6 +459,7 @@ impl JobManager {
         }
 
         let job_id = Uuid::new_v4().simple().to_string();
+        let cancelled = Arc::new(AtomicBool::new(false));
         let info = JobInfo {
             id: job_id.clone(),
             recording_id: recording_id.clone(),
@@ -348,6 +471,10 @@ impl JobManager {
             error: None,
         };
         self.jobs.lock().unwrap().insert(job_id.clone(), info.clone());
+        self.cancel_flags
+            .lock()
+            .unwrap()
+            .insert(job_id.clone(), cancelled.clone());
         emit_event(&self.app, "job:updated", &info);
 
         self.tx
@@ -355,8 +482,10 @@ impl JobManager {
                 job_id,
                 recording_id,
                 recording_dir,
+                data_dir: paths.data_dir.clone(),
                 voices_dir: settings.voices_dir(paths),
                 models_dir: settings.models_dir(paths),
+                cancelled,
                 kind: QueuedTaskKind::Rediarize {
                     voice_threshold: settings.asr.voice_threshold,
                 },

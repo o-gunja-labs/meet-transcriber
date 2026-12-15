@@ -170,10 +170,64 @@ pub fn replacements_path(paths: &AppPaths) -> PathBuf {
 }
 
 pub fn read_replacements(paths: &AppPaths) -> Vec<ReplacementRule> {
-    fs::read_to_string(replacements_path(paths))
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    let mut out: Vec<ReplacementRule> = Vec::new();
+    let mut seen = std::collections::HashSet::<String>::new();
+
+    // 1. Читаем `replacements.json` (1.0)
+    if let Ok(raw) = fs::read_to_string(replacements_path(paths)) {
+        if let Ok(list) = serde_json::from_str::<Vec<ReplacementRule>>(&raw) {
+            for r in list {
+                let key = fold_yo(&r.find.trim().to_lowercase());
+                if !key.is_empty() && seen.insert(key) {
+                    out.push(r);
+                }
+            }
+        }
+    }
+
+    // 2. Подтягиваем `asr.replacements` из `config.json` (формат 0.6.8: [{"from", "to"}])
+    if let Ok(raw) = fs::read_to_string(paths.config_path()) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(arr) = val
+                .get("asr")
+                .and_then(|a| a.get("replacements"))
+                .and_then(|r| r.as_array())
+            {
+                for item in arr {
+                    let find = item
+                        .get("from")
+                        .or_else(|| item.get("find"))
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .unwrap_or("");
+                    let replace = item
+                        .get("to")
+                        .or_else(|| item.get("replace"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if find.is_empty() {
+                        continue;
+                    }
+                    let key = fold_yo(&find.to_lowercase());
+                    if seen.insert(key) {
+                        out.push(ReplacementRule {
+                            find: find.to_string(),
+                            replace: replace.to_string(),
+                            case_sensitive: item
+                                .get("case_sensitive")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn fold_yo(s: &str) -> String {
+    s.replace('ё', "е")
 }
 
 pub fn save_replacements(paths: &AppPaths, rules: &[ReplacementRule]) -> Result<(), String> {
@@ -224,7 +278,7 @@ pub fn apply_replacements_to_folder(folder: &Path, rules: &[ReplacementRule]) ->
 }
 
 pub fn replace_case_insensitive(text: &str, find: &str, replace: &str) -> String {
-    let needle = find.to_lowercase();
+    let needle = fold_yo(&find.to_lowercase());
     if needle.is_empty() {
         return text.to_string();
     }
@@ -232,17 +286,27 @@ pub fn replace_case_insensitive(text: &str, find: &str, replace: &str) -> String
     let chars: Vec<char> = text.chars().collect();
     let needle_chars: Vec<char> = needle.chars().collect();
     let nlen = needle_chars.len();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let check_left_boundary = needle_chars.first().copied().map(is_word).unwrap_or(false);
+    let check_right_boundary = needle_chars.last().copied().map(is_word).unwrap_or(false);
+
     let mut i = 0usize;
     while i < chars.len() {
         if i + nlen <= chars.len() {
-            let slice_matches = chars[i..i + nlen]
-                .iter()
-                .zip(&needle_chars)
-                .all(|(c, nc)| c.to_lowercase().next() == Some(*nc));
-            if slice_matches {
-                result.push_str(replace);
-                i += nlen;
-                continue;
+            let left_ok = !check_left_boundary || i == 0 || !is_word(chars[i - 1]);
+            let right_ok =
+                !check_right_boundary || i + nlen == chars.len() || !is_word(chars[i + nlen]);
+            if left_ok && right_ok {
+                let slice_matches = chars[i..i + nlen].iter().zip(&needle_chars).all(|(c, nc)| {
+                    let lc = c.to_lowercase().next().unwrap_or(*c);
+                    let folded = if lc == 'ё' { 'е' } else { lc };
+                    folded == *nc
+                });
+                if slice_matches {
+                    result.push_str(replace);
+                    i += nlen;
+                    continue;
+                }
             }
         }
         result.push(chars[i]);
@@ -251,14 +315,22 @@ pub fn replace_case_insensitive(text: &str, find: &str, replace: &str) -> String
     result
 }
 
-/// Профиль «Мой голос» (`owner_voice.json` + синхронизация с `voices/<owner_name>.json`).
-pub fn owner_voice_path(paths: &AppPaths) -> PathBuf {
-    paths.data_dir.join("owner_voice.json")
+/// Профиль «Мой голос» — совместим с 0.6.8 (`<voices_dir>/_owner/owner.json`) и 1.0 (`data_dir/owner_voice.json`).
+pub fn owner_voice_path(paths: &AppPaths, settings: &Settings) -> PathBuf {
+    let v06 = settings.voices_dir(paths).join("_owner").join("owner.json");
+    if v06.is_file() {
+        return v06;
+    }
+    let legacy = paths.data_dir.join("owner_voice.json");
+    if legacy.is_file() {
+        return legacy;
+    }
+    v06
 }
 
 pub fn get_owner_voice(paths: &AppPaths, settings: &Settings) -> OwnerVoiceStatus {
     let owner_name = settings.asr.owner_name.clone();
-    let path = owner_voice_path(paths);
+    let path = owner_voice_path(paths, settings);
     if let Ok(raw) = fs::read_to_string(&path) {
         if let Ok(vf) = serde_json::from_str::<VoiceFile>(&raw) {
             if !vf.samples.is_empty() {
@@ -294,8 +366,12 @@ pub fn enroll_owner_voice(
     let emb = extract_voice_embedding(&models_dir, &pcm)
         .map_err(|e| format!("Не удалось извлечь вектор голоса (убедитесь, что модели ONNX скачаны): {e}"))?;
 
-    let path = owner_voice_path(paths);
+    let path = settings.voices_dir(paths).join("_owner").join("owner.json");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
     let mut vf: VoiceFile = fs::read_to_string(&path)
+        .or_else(|_| fs::read_to_string(paths.data_dir.join("owner_voice.json")))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
@@ -303,7 +379,7 @@ pub fn enroll_owner_voice(
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     vf.samples.push(VoiceSample {
         embedding: emb,
-        source: Some("owner-mic".into()),
+        source: Some("enroll".into()),
         label: Some(settings.asr.owner_name.clone()),
         date: Some(today.clone()),
         recording: None,
@@ -322,9 +398,13 @@ pub fn enroll_owner_voice(
 }
 
 pub fn delete_owner_voice(paths: &AppPaths, settings: &Settings) -> Result<OwnerVoiceStatus, String> {
-    let path = owner_voice_path(paths);
-    if path.is_file() {
-        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    for p in [
+        settings.voices_dir(paths).join("_owner").join("owner.json"),
+        paths.data_dir.join("owner_voice.json"),
+    ] {
+        if p.is_file() {
+            fs::remove_file(&p).map_err(|e| e.to_string())?;
+        }
     }
     Ok(get_owner_voice(paths, settings))
 }
@@ -471,16 +551,28 @@ fn default_categories() -> Vec<CategoryDef> {
 }
 
 pub fn list_categories(paths: &AppPaths) -> Vec<CategoryDef> {
-    let p = paths.data_dir.join("categories.json");
-    let Ok(raw) = fs::read_to_string(&p) else {
-        return default_categories();
-    };
-    if let Ok(list) = serde_json::from_str::<Vec<CategoryDef>>(&raw) {
-        if !list.is_empty() {
-            return list;
+    // 1. Пользовательские категории 1.0 (`categories.json`)
+    if let Ok(raw) = fs::read_to_string(paths.data_dir.join("categories.json")) {
+        if let Some(parsed) = parse_categories_json(&raw) {
+            return parsed;
         }
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    // 2. Категории из `config.json` 0.6.8 (`categories: [{id, name, color, description}]`)
+    if let Ok(raw) = fs::read_to_string(paths.config_path()) {
+        if let Some(parsed) = parse_categories_json(&raw) {
+            return parsed;
+        }
+    }
+    default_categories()
+}
+
+fn parse_categories_json(raw: &str) -> Option<Vec<CategoryDef>> {
+    if let Ok(list) = serde_json::from_str::<Vec<CategoryDef>>(raw) {
+        if !list.is_empty() {
+            return Some(list);
+        }
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
         if let Some(arr) = v.get("categories").and_then(|x| x.as_array()) {
             let parsed: Vec<CategoryDef> = arr
                 .iter()
@@ -497,11 +589,11 @@ pub fn list_categories(paths: &AppPaths) -> Vec<CategoryDef> {
                 })
                 .collect();
             if !parsed.is_empty() {
-                return parsed;
+                return Some(parsed);
             }
         }
     }
-    default_categories()
+    None
 }
 
 pub fn save_categories(paths: &AppPaths, categories: &[CategoryDef]) -> Result<(), String> {
@@ -518,17 +610,30 @@ pub fn save_categories(paths: &AppPaths, categories: &[CategoryDef]) -> Result<(
     write_atomic(&paths.data_dir.join("categories.json"), &bytes).map_err(|e| e.to_string())
 }
 
-pub fn list_groups(paths: &AppPaths) -> Vec<GroupDef> {
-    let p = paths.data_dir.join("groups.json");
-    let Ok(raw) = fs::read_to_string(&p) else {
-        return Vec::new();
-    };
-    if let Ok(list) = serde_json::from_str::<Vec<GroupDef>>(&raw) {
-        return list;
+pub fn list_groups(paths: &AppPaths, recordings_dir: &Path) -> Vec<GroupDef> {
+    // Приоритет 1: `<recordings_dir>/.meet-groups.json` (0.6.8, синхронизируется Syncthing)
+    let sync_path = recordings_dir.join(".meet-groups.json");
+    if let Ok(raw) = fs::read_to_string(&sync_path) {
+        if let Some(parsed) = parse_groups_json(&raw) {
+            return parsed;
+        }
     }
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+    // Приоритет 2: `<data_dir>/groups.json`
+    if let Ok(raw) = fs::read_to_string(paths.data_dir.join("groups.json")) {
+        if let Some(parsed) = parse_groups_json(&raw) {
+            return parsed;
+        }
+    }
+    Vec::new()
+}
+
+fn parse_groups_json(raw: &str) -> Option<Vec<GroupDef>> {
+    if let Ok(list) = serde_json::from_str::<Vec<GroupDef>>(raw) {
+        return Some(list);
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) {
         if let Some(arr) = v.get("groups").and_then(|x| x.as_array()) {
-            return arr
+            let parsed: Vec<GroupDef> = arr
                 .iter()
                 .filter_map(|item| {
                     let id = item.get("id").and_then(|s| s.as_str())?.to_string();
@@ -542,12 +647,17 @@ pub fn list_groups(paths: &AppPaths) -> Vec<GroupDef> {
                     Some(GroupDef { id, name, color })
                 })
                 .collect();
+            return Some(parsed);
         }
     }
-    Vec::new()
+    None
 }
 
-pub fn save_groups(paths: &AppPaths, groups: &[GroupDef]) -> Result<(), String> {
+pub fn save_groups(
+    paths: &AppPaths,
+    recordings_dir: &Path,
+    groups: &[GroupDef],
+) -> Result<(), String> {
     let clean: Vec<GroupDef> = groups
         .iter()
         .filter(|g| !g.id.trim().is_empty() && !g.name.trim().is_empty())
@@ -557,8 +667,20 @@ pub fn save_groups(paths: &AppPaths, groups: &[GroupDef]) -> Result<(), String> 
             color: g.color.clone(),
         })
         .collect();
-    let bytes = serde_json::to_vec_pretty(&clean).map_err(|e| e.to_string())?;
-    write_atomic(&paths.data_dir.join("groups.json"), &bytes).map_err(|e| e.to_string())
+
+    // Пишем в формате 0.6.8 `{"version": 1, "groups": [...]}` в `<recordings_dir>/.meet-groups.json`
+    let sync_path = recordings_dir.join(".meet-groups.json");
+    let wrapper = serde_json::json!({
+        "version": 1,
+        "groups": clean,
+    });
+    let bytes = serde_json::to_vec_pretty(&wrapper).map_err(|e| e.to_string())?;
+    if recordings_dir.is_dir() {
+        write_atomic(&sync_path, &bytes).map_err(|e| e.to_string())?;
+    } else {
+        write_atomic(&paths.data_dir.join("groups.json"), &bytes).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 // ── Объединение нескольких записей в одну (аудио + транскрипт + слова) ───────
@@ -586,7 +708,7 @@ pub fn merge_recordings(
         .unwrap_or(&details[0].summary.id);
     let base_id = format!("{first_prefix}_merged");
     let rec_root = store.recordings_dir();
-    fs::create_dir_all(rec_root).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&rec_root).map_err(|e| e.to_string())?;
 
     let mut new_id = base_id.clone();
     let mut suffix = 2usize;

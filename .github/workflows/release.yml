@@ -50,7 +50,13 @@ jobs:
           cargo build --release -p meet-cli --target ${{ matrix.target }}
           EXTRA_CONF=""
           if [ "${{ runner.os }}" = "macOS" ]; then
+            cp target/${{ matrix.target }}/release/libsherpa-onnx-c-api.dylib crates/meet-app/
+            cp target/${{ matrix.target }}/release/libonnxruntime.dylib crates/meet-app/
             EXTRA_CONF="--config crates/meet-app/tauri.macos.release.json"
+          elif [ "${{ runner.os }}" = "Windows" ]; then
+            cp target/${{ matrix.target }}/release/sherpa-onnx-c-api.dll crates/meet-app/
+            cp target/${{ matrix.target }}/release/onnxruntime.dll crates/meet-app/
+            EXTRA_CONF="--config crates/meet-app/tauri.windows.release.json"
           fi
           npx --prefix app tauri build --config crates/meet-app/tauri.conf.json $EXTRA_CONF --target ${{ matrix.target }}
 
@@ -63,3 +69,7 @@ jobs:
             target/${{ matrix.target }}/release/bundle/nsis/*.exe
             target/${{ matrix.target }}/release/meet
             target/${{ matrix.target }}/release/meet.exe
+            target/${{ matrix.target }}/release/libsherpa-onnx-c-api.dylib
+            target/${{ matrix.target }}/release/libonnxruntime.dylib
+            target/${{ matrix.target }}/release/sherpa-onnx-c-api.dll
+            target/${{ matrix.target }}/release/onnxruntime.dll

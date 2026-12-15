@@ -166,7 +166,7 @@ pub fn capture_mic_sample_16k(
     skip_bluetooth: bool,
     seconds: u32,
 ) -> Result<Vec<f32>, String> {
-    use crate::encoder::{downmix_to_mono, StreamResampler};
+    use crate::encoder::{downmix_to_mono, DownsamplerTo16k};
     use cpal::traits::StreamTrait;
     use cpal::{SampleFormat, StreamConfig};
     use std::sync::{Arc, Mutex};
@@ -183,10 +183,10 @@ pub fn capture_mic_sample_16k(
     let ch = cfg.channels as usize;
 
     let out = Arc::new(Mutex::new(Vec::<f32>::new()));
-    let resampler = Arc::new(Mutex::new(StreamResampler::new(in_rate, 16_000)));
+    let downsampler = Arc::new(Mutex::new(DownsamplerTo16k::new(in_rate)));
 
     let out_cb = Arc::clone(&out);
-    let rs_cb = Arc::clone(&resampler);
+    let ds_cb = Arc::clone(&downsampler);
 
     let err_fn = |err| tracing::warn!("Ошибка захвата образца голоса: {err}");
     let stream = match fmt {
@@ -198,8 +198,8 @@ pub fn capture_mic_sample_16k(
                 move |data: &[f32], _| {
                     downmix_to_mono(data, ch, &mut mono);
                     rs_buf.clear();
-                    if let Ok(mut rs) = rs_cb.lock() {
-                        rs.push_mono(&mono, &mut rs_buf);
+                    if let Ok(mut ds) = ds_cb.lock() {
+                        ds.push_mono(&mono, &mut rs_buf);
                     }
                     if let Ok(mut dst) = out_cb.lock() {
                         dst.extend_from_slice(&rs_buf);
@@ -220,8 +220,30 @@ pub fn capture_mic_sample_16k(
                     conv.extend(data.iter().map(|&v| v as f32 / 32768.0));
                     downmix_to_mono(&conv, ch, &mut mono);
                     rs_buf.clear();
-                    if let Ok(mut rs) = rs_cb.lock() {
-                        rs.push_mono(&mono, &mut rs_buf);
+                    if let Ok(mut ds) = ds_cb.lock() {
+                        ds.push_mono(&mono, &mut rs_buf);
+                    }
+                    if let Ok(mut dst) = out_cb.lock() {
+                        dst.extend_from_slice(&rs_buf);
+                    }
+                },
+                err_fn,
+                None,
+            )
+        }
+        SampleFormat::U16 => {
+            let mut conv = Vec::new();
+            let mut mono = Vec::new();
+            let mut rs_buf = Vec::new();
+            device.build_input_stream(
+                &cfg,
+                move |data: &[u16], _| {
+                    conv.clear();
+                    conv.extend(data.iter().map(|&v| (v as f32 / 32768.0) - 1.0));
+                    downmix_to_mono(&conv, ch, &mut mono);
+                    rs_buf.clear();
+                    if let Ok(mut ds) = ds_cb.lock() {
+                        ds.push_mono(&mono, &mut rs_buf);
                     }
                     if let Ok(mut dst) = out_cb.lock() {
                         dst.extend_from_slice(&rs_buf);

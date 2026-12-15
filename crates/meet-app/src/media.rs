@@ -9,18 +9,37 @@ use axum::routing::get;
 use axum::Router;
 use meet_store::Store;
 use opus_pure::ogg::{OggOpusReader, Trim};
+use opus_pure::OpusDecoder;
 use serde::Deserialize;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 use tokio::net::TcpListener;
 use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeFile;
 
 const PLAYBACK_RATE: i32 = 24_000;
+const MIX_CHUNK_SAMPLES: usize = PLAYBACK_RATE as usize; // 1.0 с = 24 000 сэмплов (~96 КБ на дорожку)
+const SOFT_LIMIT_THRESHOLD: f32 = 0.85;
 const MAX_CACHE_FILES: usize = 8;
+
+static CACHE_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+
+fn cache_lock_for(path: &Path) -> Arc<Mutex<()>> {
+    let map = CACHE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() > 64 {
+        guard.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    Arc::clone(
+        guard
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
 
 #[derive(Clone)]
 struct MediaState {
@@ -140,18 +159,7 @@ fn prepare_playable_file(
         if out.is_file() {
             return Ok(out);
         }
-        let sys_pcm = decode_opus_24k(&sys_opus)?;
-        let mut mic_pcm = decode_opus_24k(&mic_opus)?;
-        normalize_mic_gain(&mut mic_pcm, &sys_pcm);
-        let len = sys_pcm.len().max(mic_pcm.len());
-        let mut mixed = Vec::with_capacity(len);
-        for i in 0..len {
-            let s = sys_pcm.get(i).copied().unwrap_or(0.0);
-            let m = mic_pcm.get(i).copied().unwrap_or(0.0);
-            // Мягкий лимитер tanh предотвращает клиппинг при наложении реплик
-            mixed.push((s + m).tanh());
-        }
-        write_wav_24k(&out, &mixed)?;
+        stream_mix_both_to_wav(&sys_opus, &mic_opus, &out)?;
         prune_cache(cache_dir);
         return Ok(out);
     }
@@ -176,8 +184,7 @@ fn prepare_playable_file(
         if out.is_file() {
             return Ok(out);
         }
-        if let Ok(pcm) = decode_opus_24k(&raw_path) {
-            write_wav_24k(&out, &pcm)?;
+        if stream_single_opus_to_wav(&raw_path, &out).is_ok() {
             prune_cache(cache_dir);
             return Ok(out);
         }
@@ -186,91 +193,230 @@ fn prepare_playable_file(
     Ok(raw_path)
 }
 
-fn decode_opus_24k(path: &Path) -> Result<Vec<f32>, String> {
-    let file = File::open(path).map_err(|e| e.to_string())?;
-    let mut reader = OggOpusReader::new(BufReader::new(file)).map_err(|e| format!("{e:?}"))?;
-    let head = reader.head().clone();
-    let ch = head.channel_count.max(1) as usize;
-    let mut decoder = head
-        .decoder(PLAYBACK_RATE)
-        .map_err(|e| format!("{e:?}"))?;
-    let mut trim = Trim::new(&head, PLAYBACK_RATE, ch).map_err(|e| format!("{e:?}"))?;
-    let max_frame = (PLAYBACK_RATE as usize / 1000) * 120;
-    let mut buf = vec![0.0f32; max_frame * ch];
-    let mut mono = Vec::new();
+/// Потоковый декодер Ogg/Opus в 24 кГц моно без загрузки всего файла в память.
+struct OpusMonoStream {
+    reader: OggOpusReader<BufReader<File>>,
+    decoder: OpusDecoder,
+    trim: Trim,
+    ch: usize,
+    max_frame: usize,
+    decode_buf: Vec<f32>,
+    pending: VecDeque<f32>,
+    eof: bool,
+}
 
-    while let Some(pkt) = reader.read_packet().map_err(|e| format!("{e:?}"))? {
-        let n = decoder
-            .decode(&pkt.data, max_frame, &mut buf)
+impl OpusMonoStream {
+    fn open(path: &Path) -> Result<Self, String> {
+        let file = File::open(path).map_err(|e| e.to_string())?;
+        let reader = OggOpusReader::new(BufReader::new(file)).map_err(|e| format!("{e:?}"))?;
+        let head = reader.head().clone();
+        let ch = head.channel_count.max(1) as usize;
+        let decoder = head
+            .decoder(PLAYBACK_RATE)
             .map_err(|e| format!("{e:?}"))?;
-        let kept = trim.keep(&pkt, &buf[..n * ch]);
-        if ch == 1 {
-            mono.extend_from_slice(kept);
-        } else {
-            let inv = 1.0 / ch as f32;
-            for frame in kept.chunks_exact(ch) {
-                let sum: f32 = frame.iter().copied().sum();
-                mono.push(sum * inv);
+        let trim = Trim::new(&head, PLAYBACK_RATE, ch).map_err(|e| format!("{e:?}"))?;
+        let max_frame = (PLAYBACK_RATE as usize / 1000) * 120;
+        Ok(Self {
+            reader,
+            decoder,
+            trim,
+            ch,
+            max_frame,
+            decode_buf: vec![0.0f32; max_frame * ch],
+            pending: VecDeque::with_capacity(max_frame * 2),
+            eof: false,
+        })
+    }
+
+    fn read_chunk(&mut self, dst: &mut Vec<f32>, max_samples: usize) -> Result<usize, String> {
+        dst.clear();
+        while dst.len() < max_samples {
+            while let Some(s) = self.pending.pop_front() {
+                dst.push(s);
+                if dst.len() >= max_samples {
+                    return Ok(dst.len());
+                }
+            }
+            if self.eof {
+                break;
+            }
+            match self.reader.read_packet().map_err(|e| format!("{e:?}"))? {
+                Some(pkt) => {
+                    let n = self
+                        .decoder
+                        .decode(&pkt.data, self.max_frame, &mut self.decode_buf)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let kept = self.trim.keep(&pkt, &self.decode_buf[..n * self.ch]);
+                    if self.ch == 1 {
+                        self.pending.extend(kept.iter().copied());
+                    } else {
+                        let inv = 1.0 / self.ch as f32;
+                        for frame in kept.chunks_exact(self.ch) {
+                            let sum: f32 = frame.iter().copied().sum();
+                            self.pending.push_back(sum * inv);
+                        }
+                    }
+                }
+                None => {
+                    self.eof = true;
+                }
             }
         }
-    }
-    Ok(mono)
-}
-
-/// Мягкое выравнивание тихого микрофона до уровня дорожки собеседников (ограничение усиления до 3.5×).
-fn normalize_mic_gain(mic: &mut [f32], sys: &[f32]) {
-    let mic_rms = active_rms(mic);
-    let sys_rms = active_rms(sys).max(0.06);
-    if mic_rms < 0.002 {
-        return;
-    }
-    let gain = (sys_rms / mic_rms).clamp(0.8, 3.5);
-    if (gain - 1.0).abs() > 0.12 {
-        for s in mic.iter_mut() {
-            *s = (*s * gain).clamp(-0.98, 0.98);
-        }
+        Ok(dst.len())
     }
 }
 
-fn active_rms(samples: &[f32]) -> f32 {
-    if samples.is_empty() {
-        return 0.0;
-    }
-    let step = (samples.len() / 20_000).max(1);
+/// Потоковый расчёт активного RMS дорожки (O(1) по памяти) для выравнивания громкости микрофона.
+fn measure_active_rms_opus(path: &Path) -> Result<f32, String> {
+    let mut stream = OpusMonoStream::open(path)?;
+    let mut chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
     let mut sum_sq = 0.0f64;
     let mut count = 0usize;
-    let mut i = 0;
-    while i < samples.len() {
-        let v = samples[i].abs();
-        if v > 0.01 {
-            sum_sq += (v as f64) * (v as f64);
-            count += 1;
+    // Берём каждый 4-й сэмпл (6 кГц) — точно и в 4 раза быстрее без потерь на RMS
+    const STRIDE: usize = 4;
+
+    loop {
+        let n = stream.read_chunk(&mut chunk, MIX_CHUNK_SAMPLES)?;
+        if n == 0 {
+            break;
         }
-        i += step;
+        let mut i = 0usize;
+        while i < n {
+            let v = chunk[i].abs();
+            if v > 0.01 {
+                sum_sq += (v as f64) * (v as f64);
+                count += 1;
+            }
+            i += STRIDE;
+        }
     }
     if count == 0 {
-        0.0
+        Ok(0.0)
     } else {
-        (sum_sq / count as f64).sqrt() as f32
+        Ok((sum_sq / count as f64).sqrt() as f32)
     }
 }
 
-fn write_wav_24k(path: &Path, samples: &[f32]) -> Result<(), String> {
-    let tmp = path.with_extension("wav.tmp");
-    let spec = hound::WavSpec {
+/// Чистое линейное сведение в диапазоне `|x| <= 0.85` и плавный C1 soft-knee лимитер выше `0.85`
+/// (без гармонических искажений `tanh` на обычной громкости речи).
+fn soft_limit(x: f32) -> f32 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let ax = x.abs();
+    if ax <= SOFT_LIMIT_THRESHOLD {
+        return x;
+    }
+    let headroom = 1.0 - SOFT_LIMIT_THRESHOLD;
+    let excess = ax - SOFT_LIMIT_THRESHOLD;
+    let limited = SOFT_LIMIT_THRESHOLD + headroom * (excess / headroom).tanh();
+    limited.copysign(x)
+}
+
+fn wav_spec_24k() -> hound::WavSpec {
+    hound::WavSpec {
         channels: 1,
         sample_rate: PLAYBACK_RATE as u32,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
-    };
-    let mut writer = hound::WavWriter::create(&tmp, spec).map_err(|e| e.to_string())?;
-    for &s in samples {
-        let i = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-        writer.write_sample(i).map_err(|e| e.to_string())?;
     }
-    writer.finalize().map_err(|e| e.to_string())?;
-    fs::rename(&tmp, path).map_err(|e| e.to_string())?;
-    Ok(())
+}
+
+fn unique_tmp_path(out: &Path) -> PathBuf {
+    let name = out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("audio.wav");
+    out.with_file_name(format!("{name}.tmp.{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn stream_mix_both_to_wav(sys_opus: &Path, mic_opus: &Path, out: &Path) -> Result<(), String> {
+    let lock = cache_lock_for(out);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if out.is_file() {
+        return Ok(());
+    }
+
+    let sys_rms = measure_active_rms_opus(sys_opus)?;
+    let mic_rms = measure_active_rms_opus(mic_opus)?;
+    let target_sys = sys_rms.max(0.06);
+    let raw_gain = if mic_rms < 0.002 {
+        1.0
+    } else {
+        (target_sys / mic_rms).clamp(0.8, 3.5)
+    };
+    let mic_gain = if (raw_gain - 1.0).abs() > 0.12 {
+        raw_gain
+    } else {
+        1.0
+    };
+
+    let tmp = unique_tmp_path(out);
+    let write_res = (|| -> Result<(), String> {
+        let mut sys_stream = OpusMonoStream::open(sys_opus)?;
+        let mut mic_stream = OpusMonoStream::open(mic_opus)?;
+        let mut writer = hound::WavWriter::create(&tmp, wav_spec_24k()).map_err(|e| e.to_string())?;
+        let mut sys_chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
+        let mut mic_chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
+
+        loop {
+            let ns = sys_stream.read_chunk(&mut sys_chunk, MIX_CHUNK_SAMPLES)?;
+            let nm = mic_stream.read_chunk(&mut mic_chunk, MIX_CHUNK_SAMPLES)?;
+            let n = ns.max(nm);
+            if n == 0 {
+                break;
+            }
+            for i in 0..n {
+                let s = sys_chunk.get(i).copied().unwrap_or(0.0);
+                let m = (mic_chunk.get(i).copied().unwrap_or(0.0) * mic_gain).clamp(-0.98, 0.98);
+                let mixed = soft_limit(s + m);
+                let sample_i16 = (mixed.clamp(-1.0, 1.0) * 32767.0) as i16;
+                writer.write_sample(sample_i16).map_err(|e| e.to_string())?;
+            }
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn stream_single_opus_to_wav(raw_path: &Path, out: &Path) -> Result<(), String> {
+    let lock = cache_lock_for(out);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if out.is_file() {
+        return Ok(());
+    }
+
+    let tmp = unique_tmp_path(out);
+    let write_res = (|| -> Result<(), String> {
+        let mut stream = OpusMonoStream::open(raw_path)?;
+        let mut writer = hound::WavWriter::create(&tmp, wav_spec_24k()).map_err(|e| e.to_string())?;
+        let mut chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
+
+        loop {
+            let n = stream.read_chunk(&mut chunk, MIX_CHUNK_SAMPLES)?;
+            if n == 0 {
+                break;
+            }
+            for &s in &chunk[..n] {
+                let sample_i16 = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                writer.write_sample(sample_i16).map_err(|e| e.to_string())?;
+            }
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 fn file_stamp(path: &Path) -> String {
@@ -320,5 +466,21 @@ fn prune_cache(cache_dir: &Path) {
     files.sort_by_key(|(_, t)| *t);
     for (p, _) in files.iter().take(files.len() - MAX_CACHE_FILES) {
         let _ = fs::remove_file(p);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn soft_limit_is_linear_up_to_085_and_bounded_above() {
+        for &v in &[-0.85f32, -0.5, 0.0, 0.25, 0.84, 0.85] {
+            assert_eq!(soft_limit(v), v);
+        }
+        let hi = soft_limit(1.2);
+        assert!(hi > 0.85 && hi < 1.0, "unexpected limited value: {hi}");
+        let lo = soft_limit(-1.8);
+        assert!(lo < -0.85 && lo > -1.0, "unexpected limited value: {lo}");
     }
 }

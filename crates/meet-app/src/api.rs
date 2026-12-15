@@ -1,11 +1,13 @@
-//! Локальный HTTP API (127.0.0.1:8765) для автоматизаций, CLI и интеграций.
+//! Локальный HTTP API (127.0.0.1:8765/8766) для автоматизаций, CLI и интеграций.
 
 use crate::recorder::RecorderManager;
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{Path as AxumPath, Query, Request, State};
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use meet_core::{LibraryQuery, Settings};
+use meet_core::{AppPaths, LibraryQuery, Settings};
 use meet_store::Store;
 use serde::Deserialize;
 use std::net::SocketAddr;
@@ -14,6 +16,7 @@ use tracing::{info, warn};
 
 #[derive(Clone)]
 struct ApiState {
+    paths: AppPaths,
     store: Arc<Store>,
     settings: Arc<RwLock<Settings>>,
     recorder: Arc<RecorderManager>,
@@ -33,6 +36,7 @@ pub async fn spawn_http_api(
     recorder: Arc<RecorderManager>,
 ) {
     let state = ApiState {
+        paths: AppPaths::discover(),
         store,
         settings,
         recorder,
@@ -46,6 +50,10 @@ pub async fn spawn_http_api(
         .route("/api/recording/status", get(rec_status))
         .route("/api/recording/start", post(rec_start))
         .route("/api/recording/stop", post(rec_stop))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ))
         .with_state(state);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
@@ -60,6 +68,56 @@ pub async fn spawn_http_api(
             warn!(%addr, error = %e, "Не удалось занять порт для локального HTTP API");
         }
     }
+}
+
+fn read_api_token(paths: &AppPaths) -> Option<String> {
+    let raw = std::fs::read_to_string(paths.data_dir.join("api.token")).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+async fn require_bearer_auth(State(st): State<ApiState>, req: Request, next: Next) -> Response {
+    if req.uri().path() == "/api/health" {
+        return next.run(req).await;
+    }
+    if let Some(expected) = read_api_token(&st.paths) {
+        let provided = req
+            .headers()
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| {
+                let mut parts = s.splitn(2, char::is_whitespace);
+                let scheme = parts.next()?;
+                let token = parts.next()?.trim();
+                if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+                    Some(token)
+                } else {
+                    None
+                }
+            });
+        let authorized = provided
+            .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false);
+        if !authorized {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+    }
+    next.run(req).await
 }
 
 async fn health(State(st): State<ApiState>) -> Json<serde_json::Value> {

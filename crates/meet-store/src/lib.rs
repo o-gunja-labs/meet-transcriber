@@ -18,7 +18,7 @@ use meet_core::{
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -37,8 +37,8 @@ pub enum StoreError {
 pub type StoreResult<T> = Result<T, StoreError>;
 
 pub struct Store {
-    recordings_dir: PathBuf,
-    voices_dir: PathBuf,
+    recordings_dir: RwLock<PathBuf>,
+    voices_dir: RwLock<PathBuf>,
     db: Mutex<IndexDb>,
 }
 
@@ -48,8 +48,8 @@ impl Store {
         let voices_dir = settings.voices_dir(paths);
         let db = IndexDb::open(&paths.index_db_path())?;
         Ok(Self {
-            recordings_dir,
-            voices_dir,
+            recordings_dir: RwLock::new(recordings_dir),
+            voices_dir: RwLock::new(voices_dir),
             db: Mutex::new(db),
         })
     }
@@ -64,23 +64,34 @@ impl Store {
             None => IndexDb::open_in_memory()?,
         };
         Ok(Self {
-            recordings_dir,
-            voices_dir,
+            recordings_dir: RwLock::new(recordings_dir),
+            voices_dir: RwLock::new(voices_dir),
             db: Mutex::new(db),
         })
     }
 
-    pub fn recordings_dir(&self) -> &Path {
-        &self.recordings_dir
+    pub fn recordings_dir(&self) -> PathBuf {
+        self.recordings_dir.read().unwrap().clone()
     }
 
-    pub fn voices_dir(&self) -> &Path {
-        &self.voices_dir
+    pub fn voices_dir(&self) -> PathBuf {
+        self.voices_dir.read().unwrap().clone()
+    }
+
+    /// Обновить пути папок записей и голосов при смене настроек без перезапуска.
+    pub fn update_dirs(&self, recordings_dir: PathBuf, voices_dir: PathBuf) -> bool {
+        let mut rec_lock = self.recordings_dir.write().unwrap();
+        let mut v_lock = self.voices_dir.write().unwrap();
+        let changed = *rec_lock != recordings_dir || *v_lock != voices_dir;
+        *rec_lock = recordings_dir;
+        *v_lock = voices_dir;
+        changed
     }
 
     /// Инкрементально синхронизировать SQLite-индекс с папкой записей на диске.
     pub fn sync(&self) -> StoreResult<LibraryStats> {
         let t0 = Instant::now();
+        let recordings_dir = self.recordings_dir();
         let existing = {
             let db = self.db.lock().unwrap();
             db.existing_mtimes()?
@@ -89,8 +100,8 @@ impl Store {
         let mut seen = HashSet::new();
         let mut to_upsert = Vec::new();
 
-        if self.recordings_dir.is_dir() {
-            if let Ok(entries) = fs::read_dir(&self.recordings_dir) {
+        if recordings_dir.is_dir() {
+            if let Ok(entries) = fs::read_dir(&recordings_dir) {
                 for entry in entries.flatten() {
                     let path = entry.path();
                     if !reader::is_recording_dir(&path) {
@@ -145,7 +156,7 @@ impl Store {
         if id.is_empty() || id.contains(['/', '\\']) || id == "." || id == ".." {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        let dir = self.recordings_dir.join(id);
+        let dir = self.recordings_dir().join(id);
         if dir.is_dir() {
             Ok(dir)
         } else {
@@ -166,7 +177,7 @@ impl Store {
 
     pub fn rename_recording(&self, id: &str, title: &str) -> StoreResult<RecordingSummary> {
         let dir = self.recording_dir(id)?;
-        let mut meta = reader::read_meta(&dir);
+        let mut meta = reader::read_meta_checked(&dir)?;
         let trimmed = title.trim();
         if trimmed.is_empty() {
             meta.title = None;
@@ -182,11 +193,12 @@ impl Store {
 
     pub fn set_category(&self, id: &str, category_id: Option<String>) -> StoreResult<RecordingSummary> {
         let dir = self.recording_dir(id)?;
-        let mut meta = reader::read_meta(&dir);
+        let mut meta = reader::read_meta_checked(&dir)?;
         meta.category = Some(CategoryRef {
             id: category_id.filter(|s| !s.trim().is_empty()),
             source: Some("user".into()),
             confidence: None,
+            extra: Default::default(),
         });
         let bytes = serde_json::to_vec_pretty(&meta)?;
         write_atomic(&dir.join("meta.json"), &bytes)?;
@@ -195,7 +207,7 @@ impl Store {
 
     pub fn set_group(&self, id: &str, group_id: Option<String>) -> StoreResult<RecordingSummary> {
         let dir = self.recording_dir(id)?;
-        let mut meta = reader::read_meta(&dir);
+        let mut meta = reader::read_meta_checked(&dir)?;
         meta.group = group_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -226,17 +238,18 @@ impl Store {
             .trim()
             .to_string();
 
-        fs::create_dir_all(&self.recordings_dir)?;
+        let recordings_dir = self.recordings_dir();
+        fs::create_dir_all(&recordings_dir)?;
         let now = chrono::Local::now();
         let base_id = format!("{}_import", now.format("%Y-%m-%d_%H-%M"));
         let mut id = base_id.clone();
         let mut suffix = 2usize;
-        while self.recordings_dir.join(&id).exists() {
+        while recordings_dir.join(&id).exists() {
             id = format!("{base_id}_{suffix}");
             suffix += 1;
         }
 
-        let dest_dir = self.recordings_dir.join(&id);
+        let dest_dir = recordings_dir.join(&id);
         fs::create_dir_all(&dest_dir)?;
         fs::copy(src_path, dest_dir.join(format!("source.{ext}")))?;
 
@@ -262,32 +275,32 @@ impl Store {
     }
 
     pub fn list_voices(&self) -> StoreResult<Vec<VoiceProfile>> {
-        Ok(voices::list_voices(&self.voices_dir))
+        Ok(voices::list_voices(&self.voices_dir()))
     }
 
     pub fn set_voice_role(&self, name: &str, role: Option<String>) -> StoreResult<()> {
-        voices::set_voice_role(&self.voices_dir, name, role)?;
+        voices::set_voice_role(&self.voices_dir(), name, role)?;
         Ok(())
     }
 
     pub fn rename_voice(&self, old_name: &str, new_name: &str) -> StoreResult<()> {
-        voices::rename_voice(&self.voices_dir, old_name, new_name)?;
+        voices::rename_voice(&self.voices_dir(), old_name, new_name)?;
         Ok(())
     }
 
     pub fn delete_voice(&self, name: &str) -> StoreResult<()> {
-        voices::delete_voice(&self.voices_dir, name)?;
+        voices::delete_voice(&self.voices_dir(), name)?;
         Ok(())
     }
 
     pub fn merge_voices(&self, from_name: &str, to_name: &str) -> StoreResult<()> {
-        voices::merge_voices(&self.voices_dir, from_name, to_name)?;
+        voices::merge_voices(&self.voices_dir(), from_name, to_name)?;
         Ok(())
     }
 
     pub fn list_recording_speakers(&self, id: &str) -> StoreResult<SpeakerPanelData> {
         let dir = self.recording_dir(id)?;
-        speakers::list_recording_speakers(&dir, &self.voices_dir)
+        speakers::list_recording_speakers(&dir, &self.voices_dir())
     }
 
     pub fn rename_recording_speaker(
@@ -300,7 +313,7 @@ impl Store {
         let dir = self.recording_dir(id)?;
         let n = speakers::rename_recording_speaker(
             &dir,
-            &self.voices_dir,
+            &self.voices_dir(),
             id,
             old_name,
             new_name,

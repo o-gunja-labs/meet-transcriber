@@ -3,12 +3,18 @@
 
 use meet_core::settings::LlmSettings;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tracing::info;
+use tracing::{info, warn};
+
+const HTTP_TIMEOUT_SECS: u64 = 180;
+const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
+const CLI_TIMEOUT: Duration = Duration::from_secs(240);
+const CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_MAX_RETRIES: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -168,7 +174,7 @@ pub fn detect_providers(cfg: &LlmConfig) -> Vec<ProviderInfo> {
 /// Получить динамический список доступных моделей для выбранного ИИ-провайдера.
 pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) -> Vec<ModelOption> {
     let prov = provider_override
-        .map(|s| s.trim().to_lowercase())
+        .map(normalize_provider_alias)
         .filter(|s| !s.is_empty() && s != "auto")
         .or_else(|| resolve_provider(cfg).ok())
         .unwrap_or_else(|| "agy".into());
@@ -178,10 +184,11 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
             let Some(bin) = find_binary("agy") else {
                 return Vec::new();
             };
-            let Ok(out) = Command::new(bin).arg("models").output() else {
+            let mut cmd = Command::new(bin);
+            cmd.arg("models");
+            let Ok(stdout) = run_cli_with_timeout("agy", cmd, None, CLI_MODELS_TIMEOUT) else {
                 return Vec::new();
             };
-            let stdout = String::from_utf8_lossy(&out.stdout);
             stdout
                 .lines()
                 .filter_map(|line| {
@@ -213,7 +220,8 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
                 return Vec::new();
             };
             let url = format!("{}/models", base.trim_end_matches('/'));
-            let mut req = ureq::get(&url);
+            let agent = build_http_agent(HTTP_MODELS_TIMEOUT_SECS);
+            let mut req = agent.get(&url);
             if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
                 req = req.header("Authorization", &format!("Bearer {key}"));
             }
@@ -266,8 +274,16 @@ pub fn complete(cfg: &LlmConfig, req: &LlmRequest) -> Result<LlmResponse, LlmErr
     })
 }
 
+fn normalize_provider_alias(raw: &str) -> String {
+    match raw.trim().to_lowercase().as_str() {
+        "claude-code" => "claude".to_string(),
+        "openai-compatible" => "openai".to_string(),
+        other => other.to_string(),
+    }
+}
+
 fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
-    let pref = cfg.provider.trim().to_lowercase();
+    let pref = normalize_provider_alias(&cfg.provider);
     if pref != "auto" && !pref.is_empty() {
         return Ok(pref);
     }
@@ -277,6 +293,13 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
         }
     }
     Err(LlmError::NoProviderAvailable)
+}
+
+fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .build();
+    ureq::Agent::new_with_config(config)
 }
 
 fn combine_prompt(req: &LlmRequest) -> String {
@@ -298,10 +321,16 @@ fn run_agy(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
     })?;
     let prompt = combine_prompt(req);
     let mut cmd = Command::new(bin);
+    // Передаём промпт исключительно через stdin (NDJSON stream-json), чтобы не превышать
+    // лимит argv на Windows (~32 КБ) и не светить расшифровку в списке процессов `ps`.
     cmd.args([
+        "--input-format",
+        "stream-json",
         "--output-format",
-        "text",
+        "stream-json",
         "--disable-slash-commands",
+        "--print-timeout",
+        "240s",
         "--settings",
         r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)"]}}"#,
     ]);
@@ -311,31 +340,92 @@ fn run_agy(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
     if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--effort", e]);
     }
-    cmd.arg(format!("--print={prompt}"));
-    // У agy --print промпт передаётся аргументом, stdin закрываем сразу
-    let output = cmd
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| LlmError::Exec {
-            provider: "agy".into(),
-            message: e.to_string(),
-        })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let msg = if !stderr.is_empty() { stderr } else { stdout };
+
+    let payload = serde_json::json!({
+        "event": "user",
+        "message": { "content": prompt },
+    });
+    let stdin_line = format!(
+        "{}\n",
+        serde_json::to_string(&payload).map_err(|e| LlmError::InvalidJson(e.to_string()))?
+    );
+    let raw_out = run_cli_with_stdin("agy", cmd, &stdin_line)?;
+    parse_agy_stream_json(&raw_out)
+}
+
+fn parse_agy_stream_json(raw: &str) -> Result<String, LlmError> {
+    let mut last_response: Option<String> = None;
+    let mut last_error: Option<String> = None;
+    let mut saw_json_event = false;
+
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            continue;
+        };
+        let ev = val
+            .get("event")
+            .or_else(|| val.get("type"))
+            .and_then(|v| v.as_str());
+        if ev.is_some() {
+            saw_json_event = true;
+        }
+        match ev {
+            Some("result") => {
+                let res_obj = val.get("result").unwrap_or(&val);
+                let status = res_obj
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let err_msg = res_obj
+                    .get("error")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if status.eq_ignore_ascii_case("error") || err_msg.is_some() {
+                    last_error = Some(
+                        err_msg
+                            .unwrap_or("Ошибка выполнения запроса в agy")
+                            .to_string(),
+                    );
+                }
+                if let Some(resp) = res_obj.get("response").and_then(|v| v.as_str()) {
+                    last_response = Some(resp.to_string());
+                }
+            }
+            Some("error") => {
+                let err_msg = val
+                    .get("error")
+                    .or_else(|| val.get("message"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Неизвестная ошибка потока agy");
+                last_error = Some(err_msg.to_string());
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(err) = last_error {
         return Err(LlmError::Exec {
             provider: "agy".into(),
-            message: if msg.is_empty() {
-                format!("Код выхода {}", output.status)
-            } else {
-                msg
-            },
+            message: err,
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    if let Some(resp) = last_response {
+        return Ok(resp);
+    }
+    if !saw_json_event && !raw.trim().is_empty() {
+        return Ok(raw.to_string());
+    }
+    Err(LlmError::Exec {
+        provider: "agy".into(),
+        message: "Пустой ответ от agy (событие result не получено)".into(),
+    })
 }
 
 fn run_claude(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
@@ -377,9 +467,23 @@ fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
     run_cli_with_stdin("codex", cmd, &combine_prompt(req))
 }
 
-fn run_cli_with_stdin(provider: &str, mut cmd: Command, input: &str) -> Result<String, LlmError> {
+fn run_cli_with_stdin(provider: &str, cmd: Command, input: &str) -> Result<String, LlmError> {
+    run_cli_with_timeout(provider, cmd, Some(input), CLI_TIMEOUT)
+}
+
+fn run_cli_with_timeout(
+    provider: &str,
+    mut cmd: Command,
+    input: Option<&str>,
+    timeout: Duration,
+) -> Result<String, LlmError> {
+    let stdin_cfg = if input.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
     let mut child = cmd
-        .stdin(Stdio::piped())
+        .stdin(stdin_cfg)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -388,25 +492,120 @@ fn run_cli_with_stdin(provider: &str, mut cmd: Command, input: &str) -> Result<S
             message: e.to_string(),
         })?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(input.as_bytes())?;
+    // Дренируем stdout и stderr в отдельных потоках, чтобы большой вывод не заблокировал пайп во время try_wait.
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+        let bytes = data.as_bytes().to_vec();
+        // Записываем stdin в отдельном потоке, чтобы не заблокироваться при большом промпте,
+        // а BrokenPipe игнорируем — реальную причину падения покажет stderr.
+        let _ = std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            let _ = stdin.flush();
+        });
     }
 
-    let output = child.wait_with_output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(LlmError::Exec {
+                        provider: provider.into(),
+                        message: format!(
+                            "Превышен таймаут ожидания ответа CLI ({} с)",
+                            timeout.as_secs()
+                        ),
+                    });
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(LlmError::Exec {
+                    provider: provider.into(),
+                    message: e.to_string(),
+                });
+            }
+        }
+    };
+
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
         let msg = if !stderr.is_empty() { stderr } else { stdout };
         return Err(LlmError::Exec {
             provider: provider.into(),
             message: if msg.is_empty() {
-                format!("Код выхода {}", output.status)
+                format!("Код выхода {status}")
             } else {
                 msg
             },
         });
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn is_retryable_http_error(err: &ureq::Error) -> bool {
+    matches!(
+        err,
+        ureq::Error::StatusCode(429 | 502 | 503 | 504)
+            | ureq::Error::Io(_)
+            | ureq::Error::Timeout(_)
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Protocol(_)
+    )
+}
+
+fn build_openai_body(
+    model: &str,
+    messages: &[serde_json::Value],
+    json_only: bool,
+    include_response_format: bool,
+    is_ollama: bool,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "model": model,
+        "messages": messages,
+        "temperature": if json_only { 0.1 } else { 0.3 },
+    });
+    if json_only && include_response_format {
+        body["response_format"] = serde_json::json!({ "type": "json_object" });
+    }
+    if is_ollama {
+        body["options"] = serde_json::json!({ "num_ctx": 32768 });
+    }
+    body
 }
 
 fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
@@ -425,6 +624,7 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
     } else {
         format!("{}/chat/completions", base.trim_end_matches('/'))
     };
+    let is_ollama = base.contains(":11434");
 
     let model = cfg
         .model
@@ -445,29 +645,52 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
         "content": req.prompt.trim(),
     }));
 
-    let mut body = serde_json::json!({
-        "model": model,
-        "messages": messages,
-        "temperature": if req.json_only { 0.1 } else { 0.3 },
-    });
-    if req.json_only {
-        body["response_format"] = serde_json::json!({ "type": "json_object" });
-    }
+    let agent = build_http_agent(HTTP_TIMEOUT_SECS);
+    let mut use_response_format = req.json_only;
+    let mut attempt = 0u32;
 
-    let mut request = ureq::post(&url).header("Content-Type", "application/json");
-    if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
-        request = request.header("Authorization", &format!("Bearer {key}"));
-    }
+    let raw = loop {
+        let body = build_openai_body(model, &messages, req.json_only, use_response_format, is_ollama);
+        let payload =
+            serde_json::to_string(&body).map_err(|e| LlmError::InvalidJson(e.to_string()))?;
 
-    let payload = serde_json::to_string(&body).map_err(|e| LlmError::InvalidJson(e.to_string()))?;
-    let mut resp = request.send(payload).map_err(|e| LlmError::Exec {
-        provider: "openai".into(),
-        message: e.to_string(),
-    })?;
-    let raw = resp.body_mut().read_to_string().map_err(|e| LlmError::Exec {
-        provider: "openai".into(),
-        message: e.to_string(),
-    })?;
+        let mut request = agent.post(&url).header("Content-Type", "application/json");
+        if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
+            request = request.header("Authorization", &format!("Bearer {key}"));
+        }
+
+        match request.send(payload) {
+            Ok(mut resp) => {
+                break resp.body_mut().read_to_string().map_err(|e| LlmError::Exec {
+                    provider: "openai".into(),
+                    message: e.to_string(),
+                })?;
+            }
+            Err(ureq::Error::StatusCode(400)) if use_response_format => {
+                warn!("Сервер OpenAI API вернул HTTP 400 на response_format=json_object — повторяю без него");
+                use_response_format = false;
+                continue;
+            }
+            Err(err) if is_retryable_http_error(&err) && attempt < HTTP_MAX_RETRIES => {
+                let backoff = Duration::from_secs(1u64 << attempt);
+                attempt += 1;
+                warn!(
+                    attempt,
+                    backoff_s = backoff.as_secs(),
+                    error = %err,
+                    "Временная ошибка OpenAI API, повторная попытка"
+                );
+                std::thread::sleep(backoff);
+            }
+            Err(err) => {
+                return Err(LlmError::Exec {
+                    provider: "openai".into(),
+                    message: err.to_string(),
+                });
+            }
+        }
+    };
+
     let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| LlmError::Exec {
         provider: "openai".into(),
         message: e.to_string(),
@@ -482,30 +705,128 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
         })
 }
 
-/// Извлечь JSON-объект или массив из ответа LLM (с учётом обёртки ```json ... ```).
+/// Удалить блоки рассуждений `<think>...</think>` (Qwen3, DeepSeek-R1 и др.) без учёта регистра.
+pub fn strip_think_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        let Some(open_idx) = lower.find("<think>") else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..open_idx]);
+        let after_open = &rest[open_idx + "<think>".len()..];
+        let after_lower = &lower[open_idx + "<think>".len()..];
+        if let Some(close_idx) = after_lower.find("</think>") {
+            rest = &after_open[close_idx + "</think>".len()..];
+        } else {
+            // Незакрытый <think> — отбрасываем хвост рассуждений
+            break;
+        }
+    }
+    out
+}
+
+/// Удалить висячие запятые перед `}` и `]` вне строковых литералов JSON.
+fn strip_trailing_commas(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut in_string = false;
+    let mut escape = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_string {
+            out.push(ch);
+            if escape {
+                escape = false;
+            } else if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+        if ch == ',' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+                i += 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn try_parse_json(candidate: &str) -> Option<serde_json::Value> {
+    let s = candidate.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(s) {
+        return Some(v);
+    }
+    let cleaned = strip_trailing_commas(s);
+    serde_json::from_str::<serde_json::Value>(&cleaned).ok()
+}
+
+/// Извлечь JSON-объект или массив из ответа LLM (с учётом `<think>`, ```json ... ``` и висячих запятых).
 pub fn extract_json_block(raw: &str) -> Result<serde_json::Value, LlmError> {
-    let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+    let without_think = strip_think_blocks(raw);
+    let trimmed = without_think.trim();
+
+    if let Some(v) = try_parse_json(trimmed) {
         return Ok(v);
     }
-    // Ищем кодовый блок ```json ... ``` или ``` ... ```
-    if let Some(start) = trimmed.find("```") {
-        let rest = &trimmed[start + 3..];
+
+    // Ищем все кодовые блоки ```json ... ``` или ``` ... ```
+    let mut search = trimmed;
+    while let Some(start) = search.find("```") {
+        let rest = &search[start + 3..];
         let body = rest.find('\n').map(|i| &rest[i + 1..]).unwrap_or(rest);
         if let Some(end) = body.find("```") {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(body[..end].trim()) {
+            if let Some(v) = try_parse_json(&body[..end]) {
                 return Ok(v);
+            }
+            search = &body[end + 3..];
+        } else {
+            break;
+        }
+    }
+
+    // Запасной путь: поддерживаем как объекты `{...}`, так и массивы `[...]`, начиная с более раннего
+    let obj_pos = trimmed.find('{');
+    let arr_pos = trimmed.find('[');
+    let pairs: [(char, char); 2] = match (obj_pos, arr_pos) {
+        (Some(o), Some(a)) if a < o => [('[', ']'), ('{', '}')],
+        (None, Some(_)) => [('[', ']'), ('{', '}')],
+        _ => [('{', '}'), ('[', ']')],
+    };
+
+    for (open, close) in pairs {
+        if let (Some(a), Some(b)) = (trimmed.find(open), trimmed.rfind(close)) {
+            if b > a {
+                if let Some(v) = try_parse_json(&trimmed[a..=b]) {
+                    return Ok(v);
+                }
             }
         }
     }
-    // Запасной путь: от первой '{' до последней '}'
-    if let (Some(a), Some(b)) = (trimmed.find('{'), trimmed.rfind('}')) {
-        if b > a {
-            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[a..=b]) {
-                return Ok(v);
-            }
-        }
-    }
+
     Err(LlmError::InvalidJson(
         trimmed.chars().take(240).collect::<String>(),
     ))
@@ -520,5 +841,87 @@ mod tests {
         let raw = "Вот результат анализа:\n```json\n{\"title\": \"Синхронизация команды\", \"chapters\": []}\n```\nГотово!";
         let val = extract_json_block(raw).unwrap();
         assert_eq!(val["title"], "Синхронизация команды");
+    }
+
+    #[test]
+    fn strips_think_blocks_before_extracting_json() {
+        let raw = "<think>\nСначала подумаю про {\"fake\": 1} и ещё раз проверю.\n</think>\n```json\n{\"title\": \"Итог\", \"ok\": true}\n```";
+        let val = extract_json_block(raw).unwrap();
+        assert_eq!(val["title"], "Итог");
+        assert_eq!(val["ok"], true);
+    }
+
+    #[test]
+    fn parses_json_with_trailing_commas_and_preserves_strings() {
+        let raw = r#"
+        Ответ:
+        {
+          "title": "Текст, } и , ] внутри строки",
+          "items": [1, 2, 3,],
+          "nested": {"a": "b",},
+        }
+        "#;
+        let val = extract_json_block(raw).unwrap();
+        assert_eq!(val["title"], "Текст, } и , ] внутри строки");
+        assert_eq!(val["items"].as_array().unwrap().len(), 3);
+        assert_eq!(val["nested"]["a"], "b");
+    }
+
+    #[test]
+    fn extracts_top_level_json_array_from_prose() {
+        let raw = "<THINK>мысли</THINK>\nСписок:\n[{\"id\": 1,}, {\"id\": 2,}]\nКонец.";
+        let val = extract_json_block(raw).unwrap();
+        let arr = val.as_array().unwrap();
+        assert_eq!(arr.len(), 2);
+        assert_eq!(arr[1]["id"], 2);
+    }
+
+    #[test]
+    fn normalizes_provider_aliases() {
+        let cfg1 = LlmConfig {
+            provider: "claude-code".into(),
+            model: None,
+            effort: None,
+            openai_base_url: None,
+            openai_api_key: None,
+        };
+        assert_eq!(resolve_provider(&cfg1).unwrap(), "claude");
+
+        let cfg2 = LlmConfig {
+            provider: " OpenAI-Compatible ".into(),
+            model: None,
+            effort: None,
+            openai_base_url: None,
+            openai_api_key: None,
+        };
+        assert_eq!(resolve_provider(&cfg2).unwrap(), "openai");
+    }
+
+    #[test]
+    fn parses_agy_stream_json_result_and_errors() {
+        let ok_stream = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"abc\"}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"SUCCESS\",\"response\":\"Готовый ответ\",\"error\":\"\"}}\n"
+        );
+        assert_eq!(parse_agy_stream_json(ok_stream).unwrap(), "Готовый ответ");
+
+        let err_stream = concat!(
+            "{\"event\":\"init\",\"conversation_id\":\"abc\"}\n",
+            "{\"event\":\"result\",\"result\":{\"status\":\"ERROR\",\"response\":\"\",\"error\":\"Quota exceeded\"}}\n"
+        );
+        let err = parse_agy_stream_json(err_stream).unwrap_err();
+        assert!(err.to_string().contains("Quota exceeded"));
+    }
+
+    #[test]
+    fn ollama_body_includes_num_ctx() {
+        let msgs = vec![serde_json::json!({"role": "user", "content": "hi"})];
+        let body = build_openai_body("qwen3:8b", &msgs, true, true, true);
+        assert_eq!(body["options"]["num_ctx"], 32768);
+        assert_eq!(body["response_format"]["type"], "json_object");
+
+        let body_no_rf = build_openai_body("qwen3:8b", &msgs, true, false, false);
+        assert!(body_no_rf.get("response_format").is_none());
+        assert!(body_no_rf.get("options").is_none());
     }
 }

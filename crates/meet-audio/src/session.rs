@@ -16,9 +16,11 @@ use meet_core::paths::write_atomic;
 use meet_core::RecordingMeta;
 use serde::{Deserialize, Serialize};
 use std::fs;
+#[cfg(target_os = "macos")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -27,9 +29,11 @@ use tracing::{info, warn};
 
 const LOCK_NAME: &str = ".recording.lock";
 const SLEEP_GAP_S: f64 = 60.0;
+const MAX_CLOCK_JUMP_S: f64 = 10.0;
 const PAD_THRESHOLD_S: f64 = 0.25;
 const MIC_DEAD_S: f64 = 3.0;
 const MIC_SILENT_START_S: f64 = 3.0;
+const TRACK_CHANNEL_CAPACITY: usize = 128;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
@@ -119,6 +123,7 @@ struct TrackState {
     mono_buf: Vec<f32>,
     rs_buf: Vec<f32>,
     last_audio: Instant,
+    clock_offset_s: f64,
     ever_had_nonzero: bool,
     zero_since: Option<Instant>,
     active: bool,
@@ -134,6 +139,7 @@ impl TrackState {
             mono_buf: Vec::with_capacity(4096),
             rs_buf: Vec::with_capacity(4096),
             last_audio: start,
+            clock_offset_s: 0.0,
             ever_had_nonzero: false,
             zero_since: None,
             active: false,
@@ -146,8 +152,8 @@ impl TrackState {
         self.resampler = StreamResampler::new(in_rate, OPUS_SAMPLE_RATE);
     }
 
-    /// Синхронизировать дорожку с общими часами (долить тишину, если отставание > 0.25 с)
-    /// и записать новый PCM-буфер в Opus.
+    /// Синхронизировать дорожку с общими часами (долить тишину, если отставание > 0.25 с,
+    /// либо сбросить смещение при скачке часов / сне ОС > 10 с) и записать новый PCM-буфер в Opus.
     fn ingest(
         &mut self,
         interleaved: &[f32],
@@ -175,13 +181,27 @@ impl TrackState {
         let Some(ref mut writer) = self.writer else {
             return;
         };
-        let elapsed_s = now.duration_since(session_start).as_secs_f64();
+        let raw_elapsed_s = now.duration_since(session_start).as_secs_f64();
+        let effective_elapsed_s = (raw_elapsed_s - self.clock_offset_s).max(0.0);
         let incoming_s = self.rs_buf.len() as f64 / OPUS_SAMPLE_RATE as f64;
-        let expected_before = (elapsed_s - incoming_s).max(0.0);
+        let expected_before = (effective_elapsed_s - incoming_s).max(0.0);
         let written_s = writer.duration_s();
-        if expected_before - written_s > PAD_THRESHOLD_S {
-            let pad_samples = ((expected_before - written_s) * OPUS_SAMPLE_RATE as f64) as usize;
-            let _ = writer.push_silence(pad_samples.min(OPUS_SAMPLE_RATE as usize * 30));
+        let gap = expected_before - written_s;
+
+        if gap > MAX_CLOCK_JUMP_S {
+            // Защита от сна ОС или долгого зависания: не кодируем бесконечно 30-секундные блоки тишины,
+            // а сдвигаем базовое смещение часов дорожки на величину скачка.
+            warn!(
+                gap_s = (gap * 10.0).round() / 10.0,
+                "Обнаружен скачок часов > 10 с (сон ОС) — сбрасываю смещение дорожки"
+            );
+            self.clock_offset_s += gap;
+        } else if gap > PAD_THRESHOLD_S {
+            let pad_samples = (gap * OPUS_SAMPLE_RATE as f64) as usize;
+            let _ = writer.push_silence(pad_samples);
+            if let Some(ring) = tap {
+                ring.push_silence_48k(pad_samples);
+            }
         }
 
         let _ = writer.push_48k_mono(&self.rs_buf);
@@ -190,15 +210,30 @@ impl TrackState {
         }
     }
 
-    fn pad_to_clock(&mut self, session_start: Instant, now: Instant) {
+    fn pad_to_clock(
+        &mut self,
+        session_start: Instant,
+        now: Instant,
+        tap: Option<&crate::ring::PcmRing>,
+    ) {
         let Some(ref mut writer) = self.writer else {
             return;
         };
-        let elapsed_s = now.duration_since(session_start).as_secs_f64();
-        let deficit = elapsed_s - writer.duration_s();
-        if deficit > 1.0 {
+        let raw_elapsed_s = now.duration_since(session_start).as_secs_f64();
+        let effective_elapsed_s = (raw_elapsed_s - self.clock_offset_s).max(0.0);
+        let deficit = effective_elapsed_s - writer.duration_s();
+        if deficit > MAX_CLOCK_JUMP_S {
+            warn!(
+                deficit_s = (deficit * 10.0).round() / 10.0,
+                "Скачок часов > 10 с в вотчдоге — сбрасываю смещение дорожки"
+            );
+            self.clock_offset_s += deficit;
+        } else if deficit > 1.0 {
             let pad = (deficit.min(0.5) * OPUS_SAMPLE_RATE as f64) as usize;
             let _ = writer.push_silence(pad);
+            if let Some(ring) = tap {
+                ring.push_silence_48k(pad);
+            }
         }
     }
 }
@@ -297,6 +332,7 @@ impl RecordingSession {
             let stop = Arc::clone(&stop_flag);
             let mic_st = Arc::clone(&mic_state);
             let sys_st = Arc::clone(&sys_state);
+            let tap = Arc::clone(&pcm_tap);
             let gaps = Arc::clone(&sleep_gaps);
             workers.push(thread::spawn(move || {
                 let mut last_tick = Instant::now();
@@ -315,7 +351,7 @@ impl RecordingSession {
                     }
                     if let Ok(mut mic) = mic_st.lock() {
                         if now.duration_since(mic.last_audio).as_secs_f64() > 1.0 {
-                            mic.pad_to_clock(start_instant, now);
+                            mic.pad_to_clock(start_instant, now, Some(&tap.mic));
                         }
                         if !mic.ever_had_nonzero {
                             if let Some(z0) = mic.zero_since {
@@ -336,7 +372,7 @@ impl RecordingSession {
                     }
                     if let Ok(mut sys) = sys_st.lock() {
                         if now.duration_since(sys.last_audio).as_secs_f64() > 1.0 {
-                            sys.pad_to_clock(start_instant, now);
+                            sys.pad_to_clock(start_instant, now, Some(&tap.sys));
                         }
                     }
                 }
@@ -469,7 +505,11 @@ impl RecordingSession {
         let _ = fs::remove_file(&self.lock_path);
 
         let elapsed = self.start_instant.elapsed().as_secs_f64();
-        let duration_s = mic_dur.max(sys_dur).max(elapsed);
+        let duration_s = if mic_dur > 0.0 || sys_dur > 0.0 {
+            mic_dur.max(sys_dur)
+        } else {
+            elapsed
+        };
 
         if discard || self.config.temporary {
             let _ = fs::remove_dir_all(&self.folder);
@@ -664,16 +704,12 @@ fn run_mic_loop(
         }
 
         let stream_broken = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(TRACK_CHANNEL_CAPACITY);
         let stream_result = build_cpal_input_stream(
             &device,
             &stream_cfg,
             sample_format,
-            channels,
-            Arc::clone(&state),
-            Arc::clone(&meters),
-            Arc::clone(&tap),
-            session_start,
-            true,
+            tx,
             Arc::clone(&stream_broken),
         );
 
@@ -687,7 +723,19 @@ fn run_mic_loop(
             continue;
         };
 
+        let writer_handle = spawn_track_writer(
+            rx,
+            channels,
+            Arc::clone(&state),
+            Arc::clone(&meters),
+            Arc::clone(&tap),
+            session_start,
+            true,
+        );
+
         if stream.play().is_err() {
+            drop(stream);
+            let _ = writer_handle.join();
             sleep_interruptible(&stop, Duration::from_secs(backoff_s));
             backoff_s = (backoff_s * 2).min(30);
             continue;
@@ -712,12 +760,36 @@ fn run_mic_loop(
             }
         }
         drop(stream);
+        let _ = writer_handle.join();
         if let Ok(mut s) = state.lock() {
             s.active = false;
         }
         if !stop.load(Ordering::Relaxed) {
             sleep_interruptible(&stop, Duration::from_secs(1));
         }
+    }
+}
+
+/// Декодировать сырой поток `s16le` в `f32` с сохранением нечётного байта-переноса между вызовами `read()`.
+#[cfg(any(target_os = "macos", test))]
+fn decode_s16le_chunk(bytes: &[u8], carry: &mut Option<u8>, out: &mut Vec<f32>) {
+    out.clear();
+    if bytes.is_empty() {
+        return;
+    }
+    let mut slice = bytes;
+    if let Some(prev) = carry.take() {
+        let sample = i16::from_le_bytes([prev, slice[0]]);
+        out.push(sample as f32 / 32768.0);
+        slice = &slice[1..];
+    }
+    let (chunks, rem) = slice.as_chunks::<2>();
+    for chunk in chunks {
+        let sample = i16::from_le_bytes(*chunk);
+        out.push(sample as f32 / 32768.0);
+    }
+    if let [last] = rem {
+        *carry = Some(*last);
     }
 }
 
@@ -752,30 +824,29 @@ fn run_sys_loop(
                     // 20 мс при 48 кГц s16le моно = 960 * 2 = 1920 байт
                     let mut raw = vec![0u8; 1920 * 2];
                     let mut f32_buf = Vec::with_capacity(1920);
+                    let mut carry: Option<u8> = None;
                     while !stop.load(Ordering::Relaxed) {
                         match stdout.read(&mut raw) {
                             Ok(0) => break,
                             Ok(n) => {
-                                let pairs = n / 2;
-                                f32_buf.clear();
-                                for chunk in raw[..pairs * 2].as_chunks::<2>().0 {
-                                    let sample = i16::from_le_bytes(*chunk);
-                                    f32_buf.push(sample as f32 / 32768.0);
-                                }
-                                meters.update_sys(&f32_buf);
-                                if let Ok(mut s) = state.lock() {
-                                    s.ingest(
-                                        &f32_buf,
-                                        1,
-                                        session_start,
-                                        Instant::now(),
-                                        Some(&tap.sys),
-                                    );
+                                decode_s16le_chunk(&raw[..n], &mut carry, &mut f32_buf);
+                                if !f32_buf.is_empty() {
+                                    meters.update_sys(&f32_buf);
+                                    if let Ok(mut s) = state.lock() {
+                                        s.ingest(
+                                            &f32_buf,
+                                            1,
+                                            session_start,
+                                            Instant::now(),
+                                            Some(&tap.sys),
+                                        );
+                                    }
                                 }
                                 if started.elapsed().as_secs() > 30 {
                                     backoff_s = 2;
                                 }
                             }
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                             Err(_) => break,
                         }
                     }
@@ -855,16 +926,12 @@ fn run_sys_loop(
         }
 
         let stream_broken = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(TRACK_CHANNEL_CAPACITY);
         let stream_result = build_cpal_input_stream(
             &device,
             &stream_cfg,
             sample_format,
-            channels,
-            Arc::clone(&state),
-            Arc::clone(&meters),
-            Arc::clone(&tap),
-            session_start,
-            false,
+            tx,
             Arc::clone(&stream_broken),
         );
 
@@ -877,7 +944,20 @@ fn run_sys_loop(
             backoff_s = (backoff_s * 2).min(30);
             continue;
         };
+
+        let writer_handle = spawn_track_writer(
+            rx,
+            channels,
+            Arc::clone(&state),
+            Arc::clone(&meters),
+            Arc::clone(&tap),
+            session_start,
+            false,
+        );
+
         if stream.play().is_err() {
+            drop(stream);
+            let _ = writer_handle.join();
             sleep_interruptible(&stop, Duration::from_secs(backoff_s));
             backoff_s = (backoff_s * 2).min(30);
             continue;
@@ -887,23 +967,43 @@ fn run_sys_loop(
             thread::sleep(Duration::from_millis(250));
         }
         drop(stream);
+        let _ = writer_handle.join();
         if let Ok(mut s) = state.lock() {
             s.active = false;
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_cpal_input_stream(
-    device: &cpal::Device,
-    config: &StreamConfig,
-    format: SampleFormat,
+/// Выделенный фоновый поток кодирования Opus + заполнения PcmRing, полностью развязанный с RT-колбэком cpal.
+fn spawn_track_writer(
+    rx: mpsc::Receiver<Vec<f32>>,
     channels: usize,
     state: Arc<Mutex<TrackState>>,
     meters: Arc<LevelMeter>,
     tap: Arc<PcmTap>,
     session_start: Instant,
     is_mic: bool,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        while let Ok(samples) = rx.recv() {
+            if is_mic {
+                meters.update_mic(&samples);
+            } else {
+                meters.update_sys(&samples);
+            }
+            if let Ok(mut s) = state.lock() {
+                let ring = if is_mic { &tap.mic } else { &tap.sys };
+                s.ingest(&samples, channels, session_start, Instant::now(), Some(ring));
+            }
+        }
+    })
+}
+
+fn build_cpal_input_stream(
+    device: &cpal::Device,
+    config: &StreamConfig,
+    format: SampleFormat,
+    tx: mpsc::SyncSender<Vec<f32>>,
     broken: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     let err_flag = Arc::clone(&broken);
@@ -912,81 +1012,43 @@ fn build_cpal_input_stream(
         err_flag.store(true, Ordering::Relaxed);
     };
 
+    // Реалтайм-колбэк cpal НИКОГДА не блокируется на мьютексах, кодеке Opus или диске:
+    // только конвертация PCM и неблокирующая отправка `try_send` в ограниченный канал.
     match format {
         SampleFormat::F32 => device.build_input_stream(
             config,
             move |data: &[f32], _| {
-                if is_mic {
-                    meters.update_mic(data);
-                } else {
-                    meters.update_sys(data);
-                }
-                if let Ok(mut s) = state.lock() {
-                    let ring = if is_mic { &tap.mic } else { &tap.sys };
-                    s.ingest(data, channels, session_start, Instant::now(), Some(ring));
-                }
+                let _ = tx.try_send(data.to_vec());
             },
             err_fn,
             None,
         ),
-        SampleFormat::I16 => {
-            let mut conv = Vec::new();
-            device.build_input_stream(
-                config,
-                move |data: &[i16], _| {
-                    conv.clear();
-                    conv.extend(data.iter().map(|&v| v as f32 / 32768.0));
-                    if is_mic {
-                        meters.update_mic(&conv);
-                    } else {
-                        meters.update_sys(&conv);
-                    }
-                    if let Ok(mut s) = state.lock() {
-                        let ring = if is_mic { &tap.mic } else { &tap.sys };
-                        s.ingest(&conv, channels, session_start, Instant::now(), Some(ring));
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        SampleFormat::U16 => {
-            let mut conv = Vec::new();
-            device.build_input_stream(
-                config,
-                move |data: &[u16], _| {
-                    conv.clear();
-                    conv.extend(data.iter().map(|&v| (v as f32 / 32768.0) - 1.0));
-                    if is_mic {
-                        meters.update_mic(&conv);
-                    } else {
-                        meters.update_sys(&conv);
-                    }
-                    if let Ok(mut s) = state.lock() {
-                        let ring = if is_mic { &tap.mic } else { &tap.sys };
-                        s.ingest(&conv, channels, session_start, Instant::now(), Some(ring));
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
-        _ => {
-            let mut conv = Vec::new();
-            device.build_input_stream(
-                config,
-                move |data: &[f32], _| {
-                    conv.clear();
-                    conv.extend_from_slice(data);
-                    if let Ok(mut s) = state.lock() {
-                        let ring = if is_mic { &tap.mic } else { &tap.sys };
-                        s.ingest(&conv, channels, session_start, Instant::now(), Some(ring));
-                    }
-                },
-                err_fn,
-                None,
-            )
-        }
+        SampleFormat::I16 => device.build_input_stream(
+            config,
+            move |data: &[i16], _| {
+                let buf: Vec<f32> = data.iter().map(|&v| v as f32 / 32768.0).collect();
+                let _ = tx.try_send(buf);
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U16 => device.build_input_stream(
+            config,
+            move |data: &[u16], _| {
+                let buf: Vec<f32> = data.iter().map(|&v| (v as f32 / 32768.0) - 1.0).collect();
+                let _ = tx.try_send(buf);
+            },
+            err_fn,
+            None,
+        ),
+        _ => device.build_input_stream(
+            config,
+            move |data: &[f32], _| {
+                let _ = tx.try_send(data.to_vec());
+            },
+            err_fn,
+            None,
+        ),
     }
 }
 
@@ -996,5 +1058,96 @@ fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
         let step = left.min(Duration::from_millis(200));
         thread::sleep(step);
         left = left.saturating_sub(step);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ring::PcmRing;
+
+    #[test]
+    fn decode_s16le_preserves_alignment_across_odd_byte_reads() {
+        let samples: Vec<i16> = (-120..120).map(|i| i * 250).collect();
+        let mut raw = Vec::with_capacity(samples.len() * 2);
+        for &s in &samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+
+        let mut carry = None;
+        let mut chunk_out = Vec::new();
+        let mut decoded = Vec::new();
+        let pattern = [1usize, 1, 3, 5, 1, 2, 7, 1, 9, 4];
+        let mut pos = 0usize;
+        let mut idx = 0usize;
+        while pos < raw.len() {
+            let take = pattern[idx % pattern.len()].min(raw.len() - pos);
+            decode_s16le_chunk(&raw[pos..pos + take], &mut carry, &mut chunk_out);
+            decoded.extend_from_slice(&chunk_out);
+            pos += take;
+            idx += 1;
+        }
+
+        assert!(carry.is_none());
+        assert_eq!(decoded.len(), samples.len());
+        for (got, &orig) in decoded.iter().zip(samples.iter()) {
+            let expected = orig as f32 / 32768.0;
+            assert!((got - expected).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn track_state_handles_normal_pad_and_clamps_sleep_gap_over_10s() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("track.opus");
+        let writer = OpusTrackWriter::create(&path, 64).unwrap();
+        let start = Instant::now();
+        let mut state = TrackState::new(writer, OPUS_SAMPLE_RATE, start);
+        let ring = PcmRing::new(OPUS_SAMPLE_RATE);
+
+        // 1. Первая секунда аудио (48000 сэмплов)
+        let one_sec = vec![0.1f32; OPUS_SAMPLE_RATE as usize];
+        state.ingest(
+            &one_sec,
+            1,
+            start,
+            start + Duration::from_secs(1),
+            Some(&ring),
+        );
+        let dur1 = state.writer.as_ref().unwrap().duration_s();
+        assert!((dur1 - 1.0).abs() < 0.02);
+
+        // 2. Короткий разрыв 0.8 с (< 10 с): должна долиться тишина и в Opus, и в PcmRing
+        let chunk_100ms = vec![0.1f32; OPUS_SAMPLE_RATE as usize / 10];
+        state.ingest(
+            &chunk_100ms,
+            1,
+            start,
+            start + Duration::from_millis(1900),
+            Some(&ring),
+        );
+        let dur2 = state.writer.as_ref().unwrap().duration_s();
+        assert!((dur2 - 1.9).abs() < 0.05, "expected ~1.9s, got {dur2}");
+        let (_, ring_cursor) = ring.read_since(0);
+        let ring_s = ring_cursor as f64 / crate::ring::LIVE_SAMPLE_RATE as f64;
+        assert!(
+            (ring_s - dur2).abs() < 0.05,
+            "PcmRing ({ring_s}s) drifted from Opus ({dur2}s)"
+        );
+
+        // 3. Скачок часов на 120 с (сон ОС > 10 с): НЕ должен доливать 30-секундные блоки тишины
+        state.ingest(
+            &chunk_100ms,
+            1,
+            start,
+            start + Duration::from_millis(122_000),
+            Some(&ring),
+        );
+        let dur3 = state.writer.as_ref().unwrap().duration_s();
+        assert!(
+            (dur3 - 2.0).abs() < 0.05,
+            "Sleep gap > 10s should adjust clock_offset_s instead of padding silence; got {dur3}s"
+        );
+        assert!(state.clock_offset_s > 119.0);
     }
 }

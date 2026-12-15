@@ -10,6 +10,9 @@ use unicode_normalization::UnicodeNormalization;
 const SCHEMA_SQL: &str = r#"
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
+PRAGMA busy_timeout = 5000;
+PRAGMA temp_store = MEMORY;
+PRAGMA cache_size = -16000;
 
 CREATE TABLE IF NOT EXISTS recordings (
     id TEXT PRIMARY KEY,
@@ -36,6 +39,15 @@ CREATE TABLE IF NOT EXISTS recordings (
 CREATE INDEX IF NOT EXISTS idx_recordings_started_at ON recordings(started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_recordings_category ON recordings(category_id);
 CREATE INDEX IF NOT EXISTS idx_recordings_group ON recordings(group_id);
+
+CREATE TABLE IF NOT EXISTS recording_speakers (
+    recording_id TEXT NOT NULL,
+    speaker_lower TEXT NOT NULL,
+    PRIMARY KEY (recording_id, speaker_lower)
+);
+
+CREATE INDEX IF NOT EXISTS idx_recording_speakers_lower
+    ON recording_speakers(speaker_lower, recording_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS recordings_fts USING fts5(
     id UNINDEXED,
@@ -64,14 +76,16 @@ impl IndexDb {
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(SCHEMA_SQL)?;
+        backfill_recording_speakers(&mut conn)?;
         Ok(Self { conn })
     }
 
     pub fn open_in_memory() -> SqlResult<Self> {
-        let conn = Connection::open_in_memory()?;
+        let mut conn = Connection::open_in_memory()?;
         conn.execute_batch(SCHEMA_SQL)?;
+        backfill_recording_speakers(&mut conn)?;
         Ok(Self { conn })
     }
 
@@ -102,9 +116,11 @@ impl IndexDb {
         {
             let mut del_rec = tx.prepare("DELETE FROM recordings WHERE id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM recordings_fts WHERE id = ?1")?;
+            let mut del_spk = tx.prepare("DELETE FROM recording_speakers WHERE recording_id = ?1")?;
             for id in removed_ids {
                 del_rec.execute(params![id])?;
                 del_fts.execute(params![id])?;
+                del_spk.execute(params![id])?;
             }
 
             let mut ins_rec = tx.prepare(
@@ -118,6 +134,10 @@ impl IndexDb {
             let mut ins_fts = tx.prepare(
                 "INSERT INTO recordings_fts (id, title, speakers, transcript_text, summary_text)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            let mut ins_spk = tx.prepare(
+                "INSERT OR IGNORE INTO recording_speakers (recording_id, speaker_lower)
+                 VALUES (?1, ?2)",
             )?;
 
             for item in upserts {
@@ -148,14 +168,25 @@ impl IndexDb {
                     item.mtime_key,
                 ])?;
                 del_fts.execute(params![s.id])?;
-                let speakers_joined = s.speakers.join(" ");
+                let title_fts = normalize_fts_text(&s.title);
+                let speakers_fts = normalize_fts_text(&s.speakers.join(" "));
+                let transcript_fts = normalize_fts_text(&item.transcript_text);
+                let summary_fts = normalize_fts_text(&item.summary_text);
                 ins_fts.execute(params![
                     s.id,
-                    s.title,
-                    speakers_joined,
-                    item.transcript_text,
-                    item.summary_text,
+                    title_fts,
+                    speakers_fts,
+                    transcript_fts,
+                    summary_fts,
                 ])?;
+
+                del_spk.execute(params![s.id])?;
+                for spk in &s.speakers {
+                    let norm = normalize_speaker_key(spk);
+                    if !norm.is_empty() {
+                        ins_spk.execute(params![s.id, norm])?;
+                    }
+                }
             }
         }
         tx.commit()?;
@@ -165,10 +196,12 @@ impl IndexDb {
     pub fn query(&self, q: &LibraryQuery) -> SqlResult<Vec<RecordingSummary>> {
         let limit = q.limit.unwrap_or(500) as i64;
         let offset = q.offset.unwrap_or(0) as i64;
-        let fts_expr = q
-            .q
+        let fts_expr = q.q.as_deref().and_then(build_fts_query);
+        let speaker_needle: Option<String> = q
+            .speaker
             .as_deref()
-            .and_then(build_fts_query);
+            .map(normalize_speaker_key)
+            .filter(|s| !s.is_empty());
 
         let mut results = Vec::new();
         if let Some(expr) = fts_expr {
@@ -177,17 +210,21 @@ impl IndexDb {
                         r.source, r.category_id, r.group_id, r.speakers_json,
                         r.has_transcript, r.has_summary, r.has_analysis, r.has_assistant_chat,
                         r.has_audio, r.tracks_json, r.kb_export_path, r.transcript_phase,
-                        snippet(recordings_fts, 3, '<mark>', '</mark>', '…', 18) AS snip
+                        snippet(recordings_fts, -1, '<mark>', '</mark>', '…', 18) AS snip
                  FROM recordings_fts
                  JOIN recordings r ON r.id = recordings_fts.id
                  WHERE recordings_fts MATCH ?1
                    AND (?2 IS NULL OR r.category_id = ?2)
                    AND (?3 IS NULL OR r.group_id = ?3)
+                   AND (?4 IS NULL OR EXISTS (
+                       SELECT 1 FROM recording_speakers rs
+                       WHERE rs.recording_id = r.id AND rs.speaker_lower = ?4
+                   ))
                  ORDER BY r.started_at DESC
-                 LIMIT ?4 OFFSET ?5",
+                 LIMIT ?5 OFFSET ?6",
             )?;
             let rows = stmt.query_map(
-                params![expr, q.category_id, q.group_id, limit, offset],
+                params![expr, q.category_id, q.group_id, speaker_needle, limit, offset],
                 row_to_summary,
             )?;
             for r in rows {
@@ -195,30 +232,27 @@ impl IndexDb {
             }
         } else {
             let mut stmt = self.conn.prepare(
-                "SELECT id, path, title, title_source, started_at, duration_s,
-                        source, category_id, group_id, speakers_json,
-                        has_transcript, has_summary, has_analysis, has_assistant_chat,
-                        has_audio, tracks_json, kb_export_path, transcript_phase,
+                "SELECT r.id, r.path, r.title, r.title_source, r.started_at, r.duration_s,
+                        r.source, r.category_id, r.group_id, r.speakers_json,
+                        r.has_transcript, r.has_summary, r.has_analysis, r.has_assistant_chat,
+                        r.has_audio, r.tracks_json, r.kb_export_path, r.transcript_phase,
                         NULL AS snip
-                 FROM recordings
-                 WHERE (?1 IS NULL OR category_id = ?1)
-                   AND (?2 IS NULL OR group_id = ?2)
-                 ORDER BY started_at DESC
-                 LIMIT ?3 OFFSET ?4",
+                 FROM recordings r
+                 WHERE (?1 IS NULL OR r.category_id = ?1)
+                   AND (?2 IS NULL OR r.group_id = ?2)
+                   AND (?3 IS NULL OR EXISTS (
+                       SELECT 1 FROM recording_speakers rs
+                       WHERE rs.recording_id = r.id AND rs.speaker_lower = ?3
+                   ))
+                 ORDER BY r.started_at DESC
+                 LIMIT ?4 OFFSET ?5",
             )?;
             let rows = stmt.query_map(
-                params![q.category_id, q.group_id, limit, offset],
+                params![q.category_id, q.group_id, speaker_needle, limit, offset],
                 row_to_summary,
             )?;
             for r in rows {
                 results.push(r?);
-            }
-        }
-
-        if let Some(ref spk_filter) = q.speaker {
-            let needle = spk_filter.trim().to_lowercase();
-            if !needle.is_empty() {
-                results.retain(|r| r.speakers.iter().any(|s| s.to_lowercase() == needle));
             }
         }
 
@@ -304,9 +338,70 @@ fn row_to_summary(row: &rusqlite::Row<'_>) -> SqlResult<RecordingSummary> {
     })
 }
 
-/// Безопасный FTS5-запрос: разбивает ввод на слова и включает префиксный поиск.
+/// Нормализовать текст для записи в FTS5: NFC + замена `ё`/`Ё` на `е`/`Е`.
+pub fn normalize_fts_text(raw: &str) -> String {
+    raw.nfc()
+        .map(|c| match c {
+            'ё' => 'е',
+            'Ё' => 'Е',
+            other => other,
+        })
+        .collect()
+}
+
+fn normalize_speaker_key(raw: &str) -> String {
+    raw.trim().nfc().collect::<String>().to_lowercase()
+}
+
+/// Заполнить `recording_speakers` для существующей БД `index-v1.db`, созданной до появления этой таблицы.
+fn backfill_recording_speakers(conn: &mut Connection) -> SqlResult<()> {
+    let has_recordings: bool =
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM recordings)", [], |r| r.get(0))?;
+    if !has_recordings {
+        return Ok(());
+    }
+    let has_speakers: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM recording_speakers)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_speakers {
+        return Ok(());
+    }
+
+    let rows: Vec<(String, String)> = {
+        let mut stmt = conn.prepare("SELECT id, speakers_json FROM recordings")?;
+        let collected = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .filter_map(Result::ok)
+            .collect();
+        collected
+    };
+
+    let tx = conn.transaction()?;
+    {
+        let mut ins = tx.prepare(
+            "INSERT OR IGNORE INTO recording_speakers (recording_id, speaker_lower) VALUES (?1, ?2)",
+        )?;
+        for (rec_id, raw_json) in rows {
+            if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw_json) {
+                for spk in list {
+                    let norm = normalize_speaker_key(&spk);
+                    if !norm.is_empty() {
+                        ins.execute(params![rec_id, norm])?;
+                    }
+                }
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Безопасный FTS5-запрос: нормализует NFC и `ё -> е`, разбивает ввод на слова и включает префиксный поиск.
 pub fn build_fts_query(raw: &str) -> Option<String> {
-    let tokens: Vec<String> = raw
+    let normalized = normalize_fts_text(raw);
+    let tokens: Vec<String> = normalized
         .split_whitespace()
         .map(|tok| {
             tok.chars()
@@ -320,5 +415,201 @@ pub fn build_fts_query(raw: &str) -> Option<String> {
         None
     } else {
         Some(tokens.join(" AND "))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn make_scanned(
+        id: &str,
+        started_at: &str,
+        title: &str,
+        speakers: &[&str],
+        transcript_text: &str,
+        summary_text: &str,
+    ) -> ScannedRecording {
+        ScannedRecording {
+            summary: RecordingSummary {
+                id: id.into(),
+                path: format!("/tmp/{id}"),
+                title: title.into(),
+                title_source: "user".into(),
+                started_at: started_at.into(),
+                duration_s: 60.0,
+                source: "record".into(),
+                category_id: None,
+                group_id: None,
+                speakers: speakers.iter().map(|s| (*s).to_string()).collect(),
+                has_transcript: !transcript_text.is_empty(),
+                has_summary: !summary_text.is_empty(),
+                has_analysis: false,
+                has_assistant_chat: false,
+                has_audio: true,
+                tracks: AvailableTracks::default(),
+                kb_export_path: None,
+                transcript_phase: None,
+                snippet: None,
+            },
+            transcript_text: transcript_text.into(),
+            summary_text: summary_text.into(),
+            mtime_key: 1,
+        }
+    }
+
+    #[test]
+    fn fts_searches_cyrillic_yo_as_ye_preserving_display_text() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let rec = make_scanned(
+            "2026-12-15_10-00",
+            "2026-12-15T10:00:00",
+            "Квартальный Отчёт",
+            &["Фёдор"],
+            "Обсуждали съёмку и приёмку релиза",
+            "Итоговый расчёт готов",
+        );
+        db.apply_diff(&[rec], &[]).unwrap();
+
+        // "отчет" находит "Отчёт", при этом display title сохраняет оригинальную "ё"
+        let hits = db
+            .query(&LibraryQuery {
+                q: Some("отчет".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Квартальный Отчёт");
+
+        // "съемк" находит "съёмку"
+        let hits2 = db
+            .query(&LibraryQuery {
+                q: Some("съемк".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits2.len(), 1);
+
+        // Обратный случай: запрос с "ё" находит текст с "е"
+        let rec2 = make_scanned(
+            "2026-12-15_11-00",
+            "2026-12-15T11:00:00",
+            "План",
+            &["Анна"],
+            "Еженедельный разбор систем",
+            "",
+        );
+        db.apply_diff(&[rec2], &[]).unwrap();
+        let hits3 = db
+            .query(&LibraryQuery {
+                q: Some("Ёженед".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits3.len(), 1);
+        assert_eq!(hits3[0].id, "2026-12-15_11-00");
+    }
+
+    #[test]
+    fn fts_snippet_highlights_title_and_summary_matches() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let rec = make_scanned(
+            "2026-12-15_12-00",
+            "2026-12-15T12:00:00",
+            "Архитектура оркестратора",
+            &["Илья"],
+            "Обсуждали логи и метрики",
+            "Решили мигрировать кластер на новую схему",
+        );
+        db.apply_diff(&[rec], &[]).unwrap();
+
+        // Совпадение только в title должно вернуть сниппет с <mark>
+        let by_title = db
+            .query(&LibraryQuery {
+                q: Some("оркестрат".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_title.len(), 1);
+        let snip = by_title[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            snip.contains("<mark>") && snip.contains("</mark>"),
+            "Ожидали <mark> в сниппете по title, получили: {snip:?}"
+        );
+
+        // Совпадение только в summary_text также возвращает сниппет с <mark>
+        let by_summary = db
+            .query(&LibraryQuery {
+                q: Some("мигрировать".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(by_summary.len(), 1);
+        let snip2 = by_summary[0].snippet.as_deref().unwrap_or("");
+        assert!(
+            snip2.contains("<mark>") && snip2.contains("</mark>"),
+            "Ожидали <mark> в сниппете по summary, получили: {snip2:?}"
+        );
+    }
+
+    #[test]
+    fn speaker_filter_is_applied_before_limit_and_offset() {
+        let mut db = IndexDb::open_in_memory().unwrap();
+        let recs = vec![
+            make_scanned("r5", "2026-12-15T15:00:00", "Пятая", &["Анна"], "тест", ""),
+            make_scanned("r4", "2026-12-15T14:00:00", "Четвёртая", &["Анна"], "тест", ""),
+            make_scanned("r3", "2026-12-15T13:00:00", "Третья", &["Анна"], "тест", ""),
+            make_scanned("r2", "2026-12-15T12:00:00", "Вторая", &["Иван"], "тест", ""),
+            make_scanned("r1", "2026-12-15T11:00:00", "Первая", &["Иван"], "тест", ""),
+        ];
+        db.apply_diff(&recs, &[]).unwrap();
+
+        // Без FTS: limit=2 при фильтре по Ивану должен вернуть r2 и r1 (а не пустой список!)
+        let hits = db
+            .query(&LibraryQuery {
+                speaker: Some("иван".into()),
+                limit: Some(2),
+                ..Default::default()
+            })
+            .unwrap();
+        let ids: Vec<&str> = hits.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["r2", "r1"]);
+
+        // С FTS + speaker + limit + offset
+        let hits_fts = db
+            .query(&LibraryQuery {
+                q: Some("тест".into()),
+                speaker: Some("ИВАН".into()),
+                limit: Some(1),
+                offset: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits_fts.len(), 1);
+        assert_eq!(hits_fts[0].id, "r1");
+    }
+
+    #[test]
+    fn backfills_recording_speakers_for_existing_db() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("index-v1.db");
+        {
+            let mut db = IndexDb::open(&db_path).unwrap();
+            let rec = make_scanned("legacy-1", "2026-12-10T10:00:00", "Старая", &["Олег"], "привет", "");
+            db.apply_diff(&[rec], &[]).unwrap();
+            // Имитируем старую БД, в которой таблица recording_speakers пуста
+            db.conn.execute("DELETE FROM recording_speakers", []).unwrap();
+        }
+        let reopened = IndexDb::open(&db_path).unwrap();
+        let hits = reopened
+            .query(&LibraryQuery {
+                speaker: Some("олег".into()),
+                limit: Some(10),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "legacy-1");
     }
 }

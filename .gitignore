@@ -13,6 +13,8 @@ glossary.txt
 # Rust workspace и оболочка
 /target/
 crates/*/gen/
+crates/meet-app/*.dylib
+crates/meet-app/*.dll
 .DS_Store
 node_modules/
 app/dist/

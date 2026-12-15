@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use tar::Archive;
 use thiserror::Error;
 use uuid::Uuid;
@@ -255,26 +256,31 @@ where
     Ok(marker)
 }
 
+static PERF_CORES: OnceLock<i32> = OnceLock::new();
+
 /// Оптимальное число потоков CPU (на Apple Silicon — строго число P-ядер, чтобы не тормозить об E-ядра).
+/// Результат кэшируется в `OnceLock`, чтобы не запускать `sysctl` повторно.
 pub fn perf_cores() -> i32 {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(out) = std::process::Command::new("sysctl")
-            .args(["-n", "hw.perflevel0.physicalcpu"])
-            .output()
+    *PERF_CORES.get_or_init(|| {
+        #[cfg(target_os = "macos")]
         {
-            if let Ok(s) = std::str::from_utf8(&out.stdout) {
-                if let Ok(n) = s.trim().parse::<i32>() {
-                    if n > 0 {
-                        return n.min(8);
+            if let Ok(out) = std::process::Command::new("sysctl")
+                .args(["-n", "hw.perflevel0.physicalcpu"])
+                .output()
+            {
+                if let Ok(s) = std::str::from_utf8(&out.stdout) {
+                    if let Ok(n) = s.trim().parse::<i32>() {
+                        if n > 0 {
+                            return n.min(8);
+                        }
                     }
                 }
             }
         }
-    }
-    std::thread::available_parallelism()
-        .map(|n| (n.get() as i32).clamp(2, 8))
-        .unwrap_or(4)
+        std::thread::available_parallelism()
+            .map(|n| (n.get() as i32).clamp(2, 8))
+            .unwrap_or(4)
+    })
 }
 
 fn dir_size(path: &Path) -> u64 {

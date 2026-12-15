@@ -79,13 +79,50 @@ fn main() -> Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("Укажите путь к папке записи"))?,
             );
             let mut engine = MlEngine::new(&models_dir);
+            engine.configure_accelerator(&settings.asr.accelerator);
+            if let Some(prov) = args
+                .windows(2)
+                .find(|w| w[0] == "--provider")
+                .map(|w| w[1].as_str())
+            {
+                engine.set_asr_provider(prov);
+                engine.set_diarize_provider(prov);
+            }
+            if let Some(prov) = args
+                .windows(2)
+                .find(|w| w[0] == "--asr-provider")
+                .map(|w| w[1].as_str())
+            {
+                engine.set_asr_provider(prov);
+            }
+            let seg_prov = args
+                .windows(2)
+                .find(|w| w[0] == "--seg-provider")
+                .map(|w| w[1].to_string());
+            let emb_prov = args
+                .windows(2)
+                .find(|w| w[0] == "--emb-provider")
+                .map(|w| w[1].to_string());
+            if seg_prov.is_some() || emb_prov.is_some() {
+                engine.set_diarize_providers(
+                    seg_prov.unwrap_or_else(|| engine.diarize_provider().to_string()),
+                    emb_prov.unwrap_or_else(|| engine.diarize_provider().to_string()),
+                );
+            }
+            let hotwords = if args.iter().any(|a| a == "--hotwords") {
+                std::fs::read_to_string(paths.data_dir.join("hotwords.txt"))
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            } else {
+                None
+            };
             let opts = TranscribeOptions {
                 preset: settings.asr.preset.clone(),
                 language: settings.asr.language.clone(),
                 owner_name: settings.asr.owner_name.clone(),
                 voice_threshold: settings.asr.voice_threshold,
                 mic_dedupe: settings.asr.mic_dedupe,
-                hotwords: None,
+                hotwords,
                 skip_diarization: args.iter().any(|a| a == "--no-diarize"),
             };
             let voices_dir = settings.voices_dir(&paths);
@@ -218,7 +255,7 @@ fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Some("ml-worker") => {
-            run_ml_worker(&models_dir)?;
+            run_ml_worker(&models_dir, &settings.asr.accelerator)?;
         }
         Some(cmd) => {
             eprintln!(
@@ -249,8 +286,9 @@ enum WorkerEvent {
     Error { message: String },
 }
 
-fn run_ml_worker(models_dir: &PathBuf) -> Result<()> {
+fn run_ml_worker(models_dir: &PathBuf, accelerator: &str) -> Result<()> {
     let mut engine = MlEngine::new(models_dir);
+    engine.configure_accelerator(accelerator);
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 

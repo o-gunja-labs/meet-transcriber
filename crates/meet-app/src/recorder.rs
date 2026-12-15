@@ -345,55 +345,55 @@ impl RecorderManager {
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
 
-            let mut sys_cursor = 0u64;
-            let mut mic_cursor = 0u64;
+            let mut sys_buf = LiveTrackBuffer::new();
+            let mut mic_buf = LiveTrackBuffer::new();
 
             while !stop.load(Ordering::Relaxed) {
-                for _ in 0..40 {
+                // Опрашиваем кольцевой буфер каждые 250 мс и режем окна адаптивно по паузам речи
+                for _ in 0..5 {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    thread::sleep(Duration::from_millis(50));
                 }
 
-                let (sys_chunk, next_sys) = pcm_tap.sys.read_since(sys_cursor);
-                let sys_offset = sys_cursor as f64 / LIVE_SAMPLE_RATE as f64;
-                sys_cursor = next_sys;
-
-                let (mic_chunk, next_mic) = pcm_tap.mic.read_since(mic_cursor);
-                let mic_offset = mic_cursor as f64 / LIVE_SAMPLE_RATE as f64;
-                mic_cursor = next_mic;
+                sys_buf.pull(&pcm_tap.sys);
+                mic_buf.pull(&pcm_tap.mic);
 
                 let mut fresh = Vec::new();
-                for raw in engine.transcribe_live_chunk(
-                    &sys_chunk,
-                    sys_offset,
-                    "sys",
-                    hotwords.as_deref(),
-                ) {
-                    fresh.push(LiveSegment {
-                        id: Uuid::new_v4().simple().to_string(),
-                        start: raw.start,
-                        end: raw.end,
-                        speaker: "Собеседники".into(),
-                        text: raw.text,
-                        track: "sys".into(),
-                    });
+                while let Some((sys_chunk, sys_offset)) = sys_buf.take_ready_chunk() {
+                    for raw in engine.transcribe_live_chunk(
+                        &sys_chunk,
+                        sys_offset,
+                        "sys",
+                        hotwords.as_deref(),
+                    ) {
+                        fresh.push(LiveSegment {
+                            id: Uuid::new_v4().simple().to_string(),
+                            start: raw.start,
+                            end: raw.end,
+                            speaker: "Собеседники".into(),
+                            text: raw.text,
+                            track: "sys".into(),
+                        });
+                    }
                 }
-                for raw in engine.transcribe_live_chunk(
-                    &mic_chunk,
-                    mic_offset,
-                    "mic",
-                    hotwords.as_deref(),
-                ) {
-                    fresh.push(LiveSegment {
-                        id: Uuid::new_v4().simple().to_string(),
-                        start: raw.start,
-                        end: raw.end,
-                        speaker: owner_name.clone(),
-                        text: raw.text,
-                        track: "mic".into(),
-                    });
+                while let Some((mic_chunk, mic_offset)) = mic_buf.take_ready_chunk() {
+                    for raw in engine.transcribe_live_chunk(
+                        &mic_chunk,
+                        mic_offset,
+                        "mic",
+                        hotwords.as_deref(),
+                    ) {
+                        fresh.push(LiveSegment {
+                            id: Uuid::new_v4().simple().to_string(),
+                            start: raw.start,
+                            end: raw.end,
+                            speaker: owner_name.clone(),
+                            text: raw.text,
+                            track: "mic".into(),
+                        });
+                    }
                 }
 
                 if fresh.is_empty() {
@@ -503,5 +503,158 @@ fn watcher_config_from(s: &Settings) -> WatcherConfig {
         browser_require_site: s.auto_record.browser_require_site,
         call_sites: s.auto_record.call_sites.clone(),
         ..WatcherConfig::default()
+    }
+}
+
+// ── Адаптивное окно живой расшифровки (по естественным паузам речи) ──────────
+
+const LIVE_MIN_WINDOW_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 7) / 2; // 3.5 с
+const LIVE_TARGET_WINDOW_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 9) / 2; // 4.5 с
+const LIVE_MAX_WINDOW_SAMPLES: usize = LIVE_SAMPLE_RATE as usize * 7; // 7.0 с
+const LIVE_SEARCH_TAIL_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 3) / 2; // 1.5 с
+const LIVE_VALLEY_FRAME_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 120) / 1000; // 120 мс
+const LIVE_VALLEY_STEP_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 30) / 1000; // 30 мс
+const LIVE_VALLEY_RATIO: f32 = 0.35;
+
+struct LiveTrackBuffer {
+    ring_cursor: u64,
+    buf: Vec<f32>,
+    buf_start_sample: u64,
+}
+
+impl LiveTrackBuffer {
+    fn new() -> Self {
+        Self {
+            ring_cursor: 0,
+            buf: Vec::with_capacity(LIVE_MAX_WINDOW_SAMPLES + LIVE_SAMPLE_RATE as usize),
+            buf_start_sample: 0,
+        }
+    }
+
+    fn pull(&mut self, ring: &meet_audio::PcmRing) {
+        let (chunk, next_cursor) = ring.read_since(self.ring_cursor);
+        if !chunk.is_empty() {
+            let chunk_start = next_cursor.saturating_sub(chunk.len() as u64);
+            if self.buf.is_empty() {
+                self.buf_start_sample = chunk_start;
+            } else if chunk_start > self.buf_start_sample + self.buf.len() as u64 {
+                // Кольцевой буфер успел перезаписать старые данные пока ASR был занят
+                self.buf.clear();
+                self.buf_start_sample = chunk_start;
+            }
+            self.buf.extend_from_slice(&chunk);
+        }
+        self.ring_cursor = next_cursor;
+    }
+
+    fn take_ready_chunk(&mut self) -> Option<(Vec<f32>, f64)> {
+        let cut = find_adaptive_cut(&self.buf)?;
+        let offset_s = self.buf_start_sample as f64 / LIVE_SAMPLE_RATE as f64;
+        let out: Vec<f32> = self.buf.drain(..cut).collect();
+        self.buf_start_sample += cut as u64;
+        Some((out, offset_s))
+    }
+}
+
+fn frame_rms(slice: &[f32]) -> f32 {
+    if slice.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = slice.iter().map(|&x| x * x).sum();
+    (sum_sq / slice.len() as f32).sqrt()
+}
+
+/// Найти оптимальную точку разреза буфера (в сэмплах 16 кГц):
+/// - Ждём минимум до целевого окна `4.5 с`;
+/// - Сканируем хвостовые `1.5 с` (но не раньше `3.5 с`) в поисках самого тихого 120-мс провала;
+/// - Если `valley_rms < 0.35 * median_rms`, режем точно по центру этой паузы;
+/// - Если речь идёт без пауз, расширяем окно до `7.0 с` и режем по самому тихому участку хвоста.
+fn find_adaptive_cut(samples: &[f32]) -> Option<usize> {
+    let window = samples.len().min(LIVE_MAX_WINDOW_SAMPLES);
+    if window < LIVE_TARGET_WINDOW_SAMPLES {
+        return None;
+    }
+    let slice = &samples[..window];
+
+    // Медианный RMS по 120-мс фреймам накопленного окна (не больше 7.0 с)
+    let mut frame_energies: Vec<f32> = slice
+        .as_chunks::<LIVE_VALLEY_FRAME_SAMPLES>()
+        .0
+        .iter()
+        .map(|frame| frame_rms(frame))
+        .collect();
+    if frame_energies.is_empty() {
+        return None;
+    }
+    frame_energies.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let median_rms = frame_energies[frame_energies.len() / 2];
+
+    // Сканируем хвостовые 1.5 с с шагом 30 мс, удерживая точку разреза >= 3.5 с
+    let half_frame = LIVE_VALLEY_FRAME_SAMPLES / 2;
+    let min_cut = LIVE_MIN_WINDOW_SAMPLES.max(window.saturating_sub(LIVE_SEARCH_TAIL_SAMPLES));
+    let start_pos = min_cut.saturating_sub(half_frame);
+    let max_pos = window.saturating_sub(LIVE_VALLEY_FRAME_SAMPLES);
+
+    let mut best: Option<(f32, usize)> = None;
+    let mut pos = start_pos;
+    while pos <= max_pos {
+        let mid = pos + half_frame;
+        if mid >= LIVE_MIN_WINDOW_SAMPLES {
+            let rms = frame_rms(&slice[pos..pos + LIVE_VALLEY_FRAME_SAMPLES]);
+            if best.is_none_or(|(best_rms, _)| rms < best_rms) {
+                best = Some((rms, mid));
+            }
+        }
+        pos += LIVE_VALLEY_STEP_SAMPLES;
+    }
+
+    // Если в буфере полная тишина — режем сразу по цели/концу, не копя до 7 с
+    if median_rms < 1e-4 {
+        return Some(best.map(|(_, cut)| cut).unwrap_or(window));
+    }
+
+    if let Some((valley_rms, cut)) = best {
+        if valley_rms < LIVE_VALLEY_RATIO * median_rms {
+            return Some(cut);
+        }
+    }
+
+    if window >= LIVE_MAX_WINDOW_SAMPLES {
+        return Some(
+            best.map(|(_, cut)| cut)
+                .unwrap_or(LIVE_MAX_WINDOW_SAMPLES),
+        );
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adaptive_cut_prefers_natural_pause_and_waits_when_continuous() {
+        // 1. Буфер 4.5 с с естественной паузой на отметке 3.9 с -> должен отрезать около 3.9 с
+        let mut with_pause = vec![0.3f32; LIVE_TARGET_WINDOW_SAMPLES];
+        let pause_center = (LIVE_SAMPLE_RATE as f64 * 3.9) as usize;
+        for s in &mut with_pause[pause_center - 1600..pause_center + 1600] {
+            *s = 0.01;
+        }
+        let cut = find_adaptive_cut(&with_pause).expect("expected cut on natural pause");
+        assert!(
+            cut >= LIVE_MIN_WINDOW_SAMPLES
+                && (cut as isize - pause_center as isize).abs() < 1600,
+            "cut {cut} should align near pause center {pause_center}"
+        );
+
+        // 2. Непрерывная речь 4.5 с без пауз -> ждём (None) до 7.0 с
+        let continuous = vec![0.3f32; LIVE_TARGET_WINDOW_SAMPLES];
+        assert!(find_adaptive_cut(&continuous).is_none());
+
+        // 3. Непрерывная речь 7.0 с -> принудительно режем по самой тихой точке хвоста
+        let max_continuous = vec![0.3f32; LIVE_MAX_WINDOW_SAMPLES];
+        let cut_max = find_adaptive_cut(&max_continuous).expect("expected cut at max window");
+        assert!((LIVE_MIN_WINDOW_SAMPLES..=LIVE_MAX_WINDOW_SAMPLES).contains(&cut_max));
     }
 }

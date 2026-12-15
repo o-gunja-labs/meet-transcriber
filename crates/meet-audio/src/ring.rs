@@ -1,6 +1,6 @@
 //! Кольцевой буфер 16 кГц моно PCM (для живой расшифровки Этапа 4) и атомарные измерители уровня.
 
-use crate::encoder::StreamResampler;
+use crate::encoder::DownsamplerTo16k;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -77,7 +77,7 @@ pub fn is_exact_zeros(samples: &[f32]) -> bool {
 struct RingInner {
     buf: VecDeque<f32>,
     total_pushed: u64,
-    resampler: StreamResampler,
+    downsampler: DownsamplerTo16k,
     scratch: Vec<f32>,
 }
 
@@ -92,7 +92,7 @@ impl PcmRing {
             inner: Mutex::new(RingInner {
                 buf: VecDeque::with_capacity(RING_CAPACITY),
                 total_pushed: 0,
-                resampler: StreamResampler::new(input_rate, LIVE_SAMPLE_RATE),
+                downsampler: DownsamplerTo16k::new(input_rate),
                 scratch: Vec::with_capacity(4096),
             }),
         }
@@ -107,7 +107,7 @@ impl PcmRing {
         };
         let mut scratch = std::mem::take(&mut g.scratch);
         scratch.clear();
-        g.resampler.push_mono(samples_48k, &mut scratch);
+        g.downsampler.push_mono(samples_48k, &mut scratch);
         for &s in &scratch {
             if g.buf.len() >= RING_CAPACITY {
                 g.buf.pop_front();
@@ -115,6 +115,33 @@ impl PcmRing {
             g.buf.push_back(s);
         }
         g.total_pushed += scratch.len() as u64;
+        g.scratch = scratch;
+    }
+
+    /// Долить тишину в кольцевой буфер, чтобы курсор живой расшифровки не расходился с таймлайном Opus.
+    pub fn push_silence_48k(&self, samples_48k: usize) {
+        if samples_48k == 0 {
+            return;
+        }
+        let Ok(mut g) = self.inner.lock() else {
+            return;
+        };
+        let zeros = [0.0f32; 960];
+        let mut scratch = std::mem::take(&mut g.scratch);
+        let mut left = samples_48k;
+        while left > 0 {
+            let n = left.min(zeros.len());
+            scratch.clear();
+            g.downsampler.push_mono(&zeros[..n], &mut scratch);
+            for &s in &scratch {
+                if g.buf.len() >= RING_CAPACITY {
+                    g.buf.pop_front();
+                }
+                g.buf.push_back(s);
+            }
+            g.total_pushed += scratch.len() as u64;
+            left -= n;
+        }
         g.scratch = scratch;
     }
 
@@ -148,5 +175,28 @@ impl Default for PcmTap {
             mic: PcmRing::new(crate::encoder::OPUS_SAMPLE_RATE),
             sys: PcmRing::new(crate::encoder::OPUS_SAMPLE_RATE),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_ring_decimates_with_fir_and_tracks_silence_timeline() {
+        let ring = PcmRing::new(crate::encoder::OPUS_SAMPLE_RATE);
+        let one_sec_48k = vec![0.25f32; 48_000];
+        ring.push_48k(&one_sec_48k);
+        let (samples, cursor) = ring.read_since(0);
+        assert_eq!(samples.len(), 16_000);
+        assert_eq!(cursor, 16_000);
+        assert!((samples[8_000] - 0.25).abs() < 1e-4);
+
+        // Долив 0.5 с тишины на 48 кГц сдвигает курсор ровно на 8000 сэмплов (0.5 с при 16 кГц)
+        ring.push_silence_48k(24_000);
+        let (sil, cursor2) = ring.read_since(cursor);
+        assert_eq!(sil.len(), 8_000);
+        assert_eq!(cursor2, 24_000);
+        assert!(sil[100..].iter().all(|&x| x.abs() < 1e-6));
     }
 }

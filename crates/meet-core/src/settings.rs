@@ -267,6 +267,8 @@ pub struct ExportSettings {
     pub folder_template: String,
     pub transcript_name: String,
     pub summary_name: String,
+    pub include_transcript: bool,
+    pub include_summary: bool,
     pub auto_export: bool,
     pub include_srt: bool,
     pub include_audio: bool,
@@ -283,6 +285,8 @@ impl Default for ExportSettings {
             folder_template: "{date} - {title}".to_string(),
             transcript_name: "Транскрипт".to_string(),
             summary_name: "Итоги".to_string(),
+            include_transcript: true,
+            include_summary: true,
             auto_export: false,
             include_srt: false,
             include_audio: false,
@@ -335,13 +339,27 @@ impl Settings {
         serde_json::from_value::<Settings>(val).unwrap_or_default()
     }
 
-    /// Атомарно сохранить настройки в `config.json`.
+    /// Атомарно сохранить настройки в `config.json`, сохраняя неизвестные ключи 0.6.x.
     pub fn save(&self, paths: &AppPaths) -> io::Result<()> {
         let mut to_save = self.clone();
         to_save.version = SCHEMA_VERSION;
-        let bytes = serde_json::to_vec_pretty(&to_save)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        write_atomic(&paths.config_path(), &bytes)
+        let path = paths.config_path();
+        let bytes = if let Ok(existing_raw) = fs::read_to_string(&path) {
+            if let Ok(mut disk_val) = serde_json::from_str::<Value>(&existing_raw) {
+                let new_val = serde_json::to_value(&to_save)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                deep_merge(&mut disk_val, new_val);
+                serde_json::to_vec_pretty(&disk_val)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            } else {
+                serde_json::to_vec_pretty(&to_save)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+            }
+        } else {
+            serde_json::to_vec_pretty(&to_save)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        };
+        write_atomic(&path, &bytes)
     }
 
     /// Применить частичный JSON-патч (глубокое слияние объектов) для мгновенного автосохранения.
@@ -364,12 +382,21 @@ impl Settings {
     }
 
     /// Фактическая папка базы голосов.
-    /// В 0.6.x часто лежит рядом с `recordings/` (например `MeetSync/voices`), если `recording.voices` не задан.
+    /// Учитывает `recording.voices`, `recording.voices_dir` (0.6.8) и соседнюю папку `voices/`.
     pub fn voices_dir(&self, paths: &AppPaths) -> PathBuf {
         if let Some(v) = self
             .recording
             .voices
             .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return expand_tilde(v);
+        }
+        if let Some(v) = self
+            .recording
+            .extra
+            .get("voices_dir")
+            .and_then(Value::as_str)
             .filter(|s| !s.trim().is_empty())
         {
             return expand_tilde(v);
@@ -404,15 +431,105 @@ fn migrate_in_memory(val: &mut Value) {
     let Some(obj) = val.as_object_mut() else {
         return;
     };
-    // Если из 0.6.x уже приняты условия — мастер 1.0 не блокирует работу с архивом
+
+    // Удаляем `null` из полей с не-Option типами (чтобы serde не ронял весь config в default)
+    strip_nulls_in_section(
+        obj,
+        "ui",
+        &["theme", "aurora", "motion", "minimize_to_tray", "autostart", "wizard_completed"],
+    );
+    strip_nulls_in_section(
+        obj,
+        "recording",
+        &["skip_bluetooth_mic", "opus_bitrate_kbps", "mac_capture"],
+    );
+    strip_nulls_in_section(
+        obj,
+        "asr",
+        &["model", "language", "accelerator", "auto_transcribe", "owner_name"],
+    );
+    strip_nulls_in_section(
+        obj,
+        "llm",
+        &["provider", "effort", "auto_summary", "auto_analysis", "auto_title", "auto_improve"],
+    );
+    strip_nulls_in_section(
+        obj,
+        "export",
+        &[
+            "folder_template",
+            "transcript_name",
+            "summary_name",
+            "include_transcript",
+            "include_summary",
+            "auto_export",
+            "include_srt",
+            "include_audio",
+            "jira_projects",
+        ],
+    );
+    strip_nulls_in_section(
+        obj,
+        "assist",
+        &["profile", "autonomy", "frequency", "kb_map", "kb_exclude", "voice_buttons"],
+    );
+
+    // 1. UI: terms_accepted / wizard_done -> wizard_completed
     if let Some(ui) = obj.get_mut("ui").and_then(Value::as_object_mut) {
-        if ui.get("terms_accepted").and_then(Value::as_str).is_some()
-            && !ui.contains_key("wizard_completed")
-        {
+        let wizard_done = ui.get("wizard_done").and_then(Value::as_bool).unwrap_or(false);
+        let terms_ok = ui.get("terms_accepted").and_then(Value::as_str).is_some();
+        if (wizard_done || terms_ok) && !ui.contains_key("wizard_completed") {
             ui.insert("wizard_completed".into(), Value::Bool(true));
         }
     }
-    // Переносим `assist.agent_mode` -> `assist.autonomy`
+
+    // 2. Recording -> ASR и пути 0.6.8
+    let mut rec_speaker_name = None;
+    let mut rec_auto_transcribe = None;
+    if let Some(rec) = obj.get_mut("recording").and_then(Value::as_object_mut) {
+        if rec.get("voices").and_then(Value::as_str).is_none() {
+            if let Some(vd) = rec.get("voices_dir").and_then(Value::as_str).map(String::from) {
+                if !vd.trim().is_empty() {
+                    rec.insert("voices".into(), Value::String(vd));
+                }
+            }
+        }
+        if rec.get("sys_device").and_then(Value::as_str).is_none() {
+            if let Some(od) = rec
+                .get("output_device")
+                .and_then(Value::as_str)
+                .map(String::from)
+            {
+                if !od.trim().is_empty() {
+                    rec.insert("sys_device".into(), Value::String(od));
+                }
+            }
+        }
+        rec_speaker_name = rec
+            .get("speaker_name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+        rec_auto_transcribe = rec.get("auto_transcribe").and_then(Value::as_bool);
+    }
+
+    if rec_speaker_name.is_some() || rec_auto_transcribe.is_some() {
+        let asr = obj
+            .entry("asr")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(asr_obj) = asr.as_object_mut() {
+            if let Some(name) = rec_speaker_name {
+                asr_obj.entry("owner_name").or_insert(Value::String(name));
+            }
+            if let Some(auto_t) = rec_auto_transcribe {
+                asr_obj
+                    .entry("auto_transcribe")
+                    .or_insert(Value::Bool(auto_t));
+            }
+        }
+    }
+
+    // 3. Assist: agent_mode -> autonomy
     if let Some(assist) = obj.get_mut("assist").and_then(Value::as_object_mut) {
         if !assist.contains_key("autonomy") {
             if let Some(mode) = assist.get("agent_mode").and_then(Value::as_str) {
@@ -425,15 +542,65 @@ fn migrate_in_memory(val: &mut Value) {
             }
         }
     }
-    // Подтягиваем авто-флаги из 0.6.x секций `analysis` и `assistant` в `llm`
+
+    // 4. Integrations (Jira 0.6.8) -> Export
+    let jira_url = obj
+        .get("integrations")
+        .and_then(|v| v.get("jira_base_url"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    let jira_projects = obj
+        .get("integrations")
+        .and_then(|v| v.get("jira_projects"))
+        .and_then(Value::as_array)
+        .cloned();
+    if jira_url.is_some() || jira_projects.is_some() {
+        let exp = obj
+            .entry("export")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(exp_obj) = exp.as_object_mut() {
+            if let Some(u) = jira_url {
+                if exp_obj
+                    .get("jira_base_url")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().is_empty())
+                    .unwrap_or(true)
+                {
+                    exp_obj.insert("jira_base_url".into(), Value::String(u));
+                }
+            }
+            if let Some(projs) = jira_projects {
+                let empty = exp_obj
+                    .get("jira_projects")
+                    .and_then(Value::as_array)
+                    .map(|a| a.is_empty())
+                    .unwrap_or(true);
+                if empty && !projs.is_empty() {
+                    exp_obj.insert("jira_projects".into(), Value::Array(projs));
+                }
+            }
+        }
+    }
+
+    // 5. LLM: флаги из analysis/assistant, алиасы провайдеров, base_url, model, effort
     let auto_analysis = obj
         .get("analysis")
         .and_then(|v| v.get("auto"))
         .and_then(Value::as_bool);
+    let auto_improve = obj
+        .get("analysis")
+        .and_then(|v| v.get("improve_auto"))
+        .and_then(Value::as_bool);
+    let analysis_title = obj
+        .get("analysis")
+        .and_then(|v| v.get("title"))
+        .and_then(Value::as_bool);
     let auto_title = obj
         .get("assistant")
         .and_then(|v| v.get("auto_title"))
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or(analysis_title);
     let auto_summary = obj
         .get("assistant")
         .and_then(|v| v.get("auto_summary"))
@@ -443,14 +610,80 @@ fn migrate_in_memory(val: &mut Value) {
         .entry("llm")
         .or_insert_with(|| Value::Object(Map::new()));
     if let Some(llm_obj) = llm.as_object_mut() {
+        // Нормализация алиасов провайдеров из 0.6.8
+        if let Some(prov) = llm_obj.get("provider").and_then(Value::as_str) {
+            let norm = match prov {
+                "claude-code" => Some("claude"),
+                "openai-compatible" => Some("openai"),
+                _ => None,
+            };
+            if let Some(n) = norm {
+                llm_obj.insert("provider".into(), Value::String(n.into()));
+            }
+        }
+        if llm_obj.get("openai_base_url").and_then(Value::as_str).is_none() {
+            if let Some(u) = llm_obj
+                .get("base_url")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+            {
+                llm_obj.insert("openai_base_url".into(), Value::String(u));
+            }
+        }
+        if llm_obj.get("model").and_then(Value::as_str).is_none() {
+            let prov = llm_obj
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("auto");
+            let fallback_model = match prov {
+                "agy" => llm_obj.get("agy_model"),
+                "openai" => llm_obj.get("local_model"),
+                "codex" => llm_obj.get("codex_model"),
+                "claude" => llm_obj.get("claude_model"),
+                _ => llm_obj
+                    .get("agy_model")
+                    .or_else(|| llm_obj.get("local_model")),
+            }
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(String::from);
+            if let Some(m) = fallback_model {
+                llm_obj.insert("model".into(), Value::String(m));
+            }
+        }
+        if !llm_obj.contains_key("effort") {
+            let eff = llm_obj
+                .get("agy_effort")
+                .or_else(|| llm_obj.get("codex_effort"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from);
+            if let Some(e) = eff {
+                llm_obj.insert("effort".into(), Value::String(e));
+            }
+        }
         if let Some(b) = auto_analysis {
             llm_obj.entry("auto_analysis").or_insert(Value::Bool(b));
+        }
+        if let Some(b) = auto_improve {
+            llm_obj.entry("auto_improve").or_insert(Value::Bool(b));
         }
         if let Some(b) = auto_title {
             llm_obj.entry("auto_title").or_insert(Value::Bool(b));
         }
         if let Some(b) = auto_summary {
             llm_obj.entry("auto_summary").or_insert(Value::Bool(b));
+        }
+    }
+}
+
+fn strip_nulls_in_section(root: &mut Map<String, Value>, section: &str, keys: &[&str]) {
+    if let Some(sec) = root.get_mut(section).and_then(Value::as_object_mut) {
+        for &k in keys {
+            if matches!(sec.get(k), Some(Value::Null)) {
+                sec.remove(k);
+            }
         }
     }
 }

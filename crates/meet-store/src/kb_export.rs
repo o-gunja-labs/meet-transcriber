@@ -42,10 +42,7 @@ pub fn export_to_kb(
     fs::create_dir_all(&base_dir)?;
 
     let meta_path = recording_dir.join("meta.json");
-    let mut meta: RecordingMeta = fs::read_to_string(&meta_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let mut meta: RecordingMeta = crate::reader::read_meta_checked(recording_dir)?;
 
     let transcript: Option<Transcript> = fs::read_to_string(recording_dir.join("transcript.json"))
         .ok()
@@ -53,6 +50,10 @@ pub fn export_to_kb(
     let summary_md: Option<String> = fs::read_to_string(recording_dir.join("summary.md")).ok();
 
     let date_part = recording_id.get(..10).unwrap_or("2026-01-01");
+    let year_part = date_part.get(0..4).unwrap_or("2026");
+    let month_part = date_part.get(5..7).unwrap_or("01");
+    let day_part = date_part.get(8..10).unwrap_or("01");
+    let time_part = recording_id.get(11..16).unwrap_or("00-00");
     let title = meta
         .title
         .as_deref()
@@ -60,34 +61,56 @@ pub fn export_to_kb(
         .filter(|s| !s.is_empty())
         .unwrap_or(recording_id);
 
-    let folder_name = sanitize_filename(
-        &settings
-            .folder_template
-            .replace("{date}", date_part)
-            .replace("{title}", title)
-            .replace("{id}", recording_id),
-    );
-    let desired_dir = base_dir.join(&folder_name);
+    let rendered_template = settings
+        .folder_template
+        .replace("{date}", date_part)
+        .replace("{year}", year_part)
+        .replace("{month}", month_part)
+        .replace("{day}", day_part)
+        .replace("{time}", time_part)
+        .replace("{title}", title)
+        .replace("{id}", recording_id);
 
-    // follow_title: если запись уже выгружалась и переименована — переносим старую папку
+    let mut desired_dir = base_dir.clone();
+    for seg in rendered_template.split(['/', '\\']) {
+        let clean = sanitize_filename(seg);
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            desired_dir.push(clean);
+        }
+    }
+    if desired_dir == base_dir {
+        desired_dir.push(sanitize_filename(recording_id));
+    }
+
+    // follow_title: переносим старую папку только если она осталась внутри base_dir
+    // (если пользователь перенёс встречу в Personal/20 Meetings/, не возвращаем её в Work!).
     let mut renamed_from = None;
     let prev_meta = meta.kb_export.clone();
+    let base_canon = fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
     let target_dir = if let Some(prev_path_str) = prev_meta.as_ref().and_then(|m| m.path.as_deref()) {
         let prev_path = PathBuf::from(prev_path_str);
-        if prev_path.is_dir() && prev_path != desired_dir && !desired_dir.exists() {
-            if fs::rename(&prev_path, &desired_dir).is_ok() {
-                renamed_from = Some(prev_path.to_string_lossy().into_owned());
-                desired_dir
+        if prev_path.is_dir() {
+            let prev_canon = fs::canonicalize(&prev_path).unwrap_or_else(|_| prev_path.clone());
+            let inside_base = prev_canon.starts_with(&base_canon);
+            if inside_base && prev_path != desired_dir {
+                let unique_desired = unique_dir_path(&desired_dir);
+                if let Some(parent) = unique_desired.parent() {
+                    let _ = fs::create_dir_all(parent);
+                }
+                if fs::rename(&prev_path, &unique_desired).is_ok() {
+                    renamed_from = Some(prev_path.to_string_lossy().into_owned());
+                    unique_desired
+                } else {
+                    prev_path
+                }
             } else {
                 prev_path
             }
-        } else if prev_path.is_dir() {
-            prev_path
         } else {
-            desired_dir
+            unique_dir_path(&desired_dir)
         }
     } else {
-        desired_dir
+        unique_dir_path(&desired_dir)
     };
     fs::create_dir_all(&target_dir)?;
 
@@ -96,7 +119,7 @@ pub fn export_to_kb(
         .map(|m| m.files.clone())
         .unwrap_or_default();
 
-    let mut new_hashes: HashMap<String, String> = prev_hashes.clone();
+    let mut new_hashes: HashMap<String, Option<String>> = prev_hashes.clone();
     let mut written_files = Vec::new();
     let mut skipped_modified = Vec::new();
 
@@ -113,52 +136,61 @@ pub fn export_to_kb(
         .unwrap_or(0.0);
 
     // 1. Итоги.md
-    if let Some(sum) = summary_md {
-        let linked = link_jira_keys(&sum, settings.jira_base_url.as_deref(), &settings.jira_projects);
-        let content = format!(
-            "{}\n{}",
-            build_frontmatter(date_part, title, &meta, &participants, duration_s, "summary"),
-            linked
-        );
-        let summary_file = ensure_md_ext(&settings.summary_name);
-        write_protected(
-            &target_dir,
-            &summary_file,
-            content.as_bytes(),
-            &prev_hashes,
-            &mut new_hashes,
-            &mut written_files,
-            &mut skipped_modified,
-            force,
-        )?;
+    if settings.include_summary {
+        if let Some(sum) = summary_md {
+            let linked =
+                link_jira_keys(&sum, settings.jira_base_url.as_deref(), &settings.jira_projects);
+            let content = format!(
+                "{}\n{}",
+                build_frontmatter(date_part, title, &meta, &participants, duration_s, "summary"),
+                linked
+            );
+            let summary_file = ensure_md_ext(&settings.summary_name);
+            write_protected(
+                &target_dir,
+                &summary_file,
+                content.as_bytes(),
+                &prev_hashes,
+                &mut new_hashes,
+                &mut written_files,
+                &mut skipped_modified,
+                force,
+            )?;
+        }
     }
 
     // 2. Транскрипт.md
     if let Some(ref tr) = transcript {
-        let raw_md = render_transcript_md(tr);
-        let linked = link_jira_keys(&raw_md, settings.jira_base_url.as_deref(), &settings.jira_projects);
-        let content = format!(
-            "{}\n{}",
-            build_frontmatter(date_part, title, &meta, &participants, duration_s, "transcript"),
-            linked
-        );
-        let transcript_file = ensure_md_ext(&settings.transcript_name);
-        write_protected(
-            &target_dir,
-            &transcript_file,
-            content.as_bytes(),
-            &prev_hashes,
-            &mut new_hashes,
-            &mut written_files,
-            &mut skipped_modified,
-            force,
-        )?;
+        if settings.include_transcript {
+            let raw_md = render_transcript_md(tr);
+            let linked = link_jira_keys(
+                &raw_md,
+                settings.jira_base_url.as_deref(),
+                &settings.jira_projects,
+            );
+            let content = format!(
+                "{}\n{}",
+                build_frontmatter(date_part, title, &meta, &participants, duration_s, "transcript"),
+                linked
+            );
+            let transcript_file = ensure_md_ext(&settings.transcript_name);
+            write_protected(
+                &target_dir,
+                &transcript_file,
+                content.as_bytes(),
+                &prev_hashes,
+                &mut new_hashes,
+                &mut written_files,
+                &mut skipped_modified,
+                force,
+            )?;
+        }
 
         if settings.include_srt {
             let srt = render_srt(tr);
             write_protected(
                 &target_dir,
-                "Транскрипт.srt",
+                "Субтитры.srt",
                 srt.as_bytes(),
                 &prev_hashes,
                 &mut new_hashes,
@@ -176,7 +208,8 @@ pub fn export_to_kb(
                 let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("opus");
                 let dst_name = format!("Запись.{ext}");
                 let dst = target_dir.join(&dst_name);
-                if fs::copy(&src, &dst).is_ok() {
+                if (!dst.exists() || force) && fs::copy(&src, &dst).is_ok() {
+                    new_hashes.entry(dst_name.clone()).or_insert(None);
                     written_files.push(dst_name);
                 }
                 break;
@@ -188,7 +221,7 @@ pub fn export_to_kb(
         path: Some(target_dir.to_string_lossy().into_owned()),
         at: Some(serde_json::json!(Utc::now().to_rfc3339())),
         files: new_hashes,
-        extra: Default::default(),
+        extra: prev_meta.map(|m| m.extra).unwrap_or_default(),
     });
     let meta_json = serde_json::to_string_pretty(&meta)?;
     write_atomic(&meta_path, meta_json.as_bytes())?;
@@ -201,13 +234,33 @@ pub fn export_to_kb(
     })
 }
 
+fn unique_dir_path(desired: &Path) -> PathBuf {
+    if !desired.exists() {
+        return desired.to_path_buf();
+    }
+    let Some(parent) = desired.parent() else {
+        return desired.to_path_buf();
+    };
+    let stem = desired
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("meeting");
+    for n in 2..=99 {
+        let cand = parent.join(format!("{stem} ({n})"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    desired.to_path_buf()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write_protected(
     target_dir: &Path,
     filename: &str,
     content: &[u8],
-    prev_hashes: &HashMap<String, String>,
-    new_hashes: &mut HashMap<String, String>,
+    prev_hashes: &HashMap<String, Option<String>>,
+    new_hashes: &mut HashMap<String, Option<String>>,
     written_files: &mut Vec<String>,
     skipped_modified: &mut Vec<String>,
     force: bool,
@@ -216,9 +269,12 @@ fn write_protected(
     if !force && path.is_file() {
         if let Ok(existing) = fs::read(&path) {
             let cur_hash = sha256_hex(&existing);
-            if let Some(recorded) = prev_hashes.get(filename) {
-                if recorded != &cur_hash {
-                    // Файл вручную поправлен пользователем в Obsidian — не затираем!
+            match prev_hashes.get(filename) {
+                Some(Some(recorded)) if recorded == &cur_hash => {
+                    // Файл создан Meet и не изменялся пользователем — безопасно обновляем
+                }
+                _ => {
+                    // Файл изменён вручную или создан не Meet (нет записи в prev_hashes) — не затираем!
                     skipped_modified.push(filename.to_string());
                     return Ok(());
                 }
@@ -226,7 +282,7 @@ fn write_protected(
         }
     }
     write_atomic(&path, content)?;
-    new_hashes.insert(filename.to_string(), sha256_hex(content));
+    new_hashes.insert(filename.to_string(), Some(sha256_hex(content)));
     written_files.push(filename.to_string());
     Ok(())
 }
@@ -414,6 +470,7 @@ mod tests {
                 uncertain: false,
                 overlap: false,
                 track: Some("sys".into()),
+                extra: Default::default(),
             }],
             ..Default::default()
         };

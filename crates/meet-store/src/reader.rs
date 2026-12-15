@@ -69,10 +69,16 @@ pub fn folder_mtime_key(dir: &Path) -> i64 {
         "transcript.json",
         "summary.md",
         "analysis.json",
+        "assistant",
         "assistant/chat.jsonl",
+        "playback.json",
         "sys.opus",
         "mic.opus",
         "source.opus",
+        "source.mp3",
+        "source.m4a",
+        "source.wav",
+        "source.mp4",
         "playback.opus",
         "webm-playback.webm",
     ] {
@@ -138,6 +144,18 @@ pub fn read_meta(dir: &Path) -> RecordingMeta {
         .unwrap_or_default()
 }
 
+/// Безопасное чтение `meta.json` перед записью:
+/// если файл существует, но не парсится, возвращает ошибку, чтобы не перезаписать данные дефолтами.
+pub fn read_meta_checked(dir: &Path) -> Result<RecordingMeta, crate::StoreError> {
+    let path = dir.join("meta.json");
+    if !path.is_file() {
+        return Ok(RecordingMeta::default());
+    }
+    let raw = fs::read_to_string(&path)?;
+    let meta = serde_json::from_str::<RecordingMeta>(&raw)?;
+    Ok(meta)
+}
+
 pub fn read_transcript(dir: &Path) -> Option<Transcript> {
     let path = dir.join("transcript.json");
     let raw = fs::read_to_string(&path).ok()?;
@@ -194,12 +212,17 @@ pub fn read_analysis(dir: &Path) -> Option<Analysis> {
     serde_json::from_str::<Analysis>(&raw).ok()
 }
 
-/// Читает `assistant/chat.jsonl`, схлопывая патчи по `id` в итоговую ленту сообщений.
+/// Читает `assistant/chat.jsonl`, схлопывая патчи `rec: "patch"` (`set`) из 0.6.x и 1.0 по `id`.
 pub fn read_chat(dir: &Path) -> Vec<ChatEntry> {
     let path = dir.join("assistant").join("chat.jsonl");
     let Ok(raw) = fs::read_to_string(&path) else {
         return Vec::new();
     };
+    parse_chat_jsonl(&raw)
+}
+
+/// Единый парсер `chat.jsonl`, совместимый с event-sourcing форматом 0.6.8 (`rec: "msg"` / `rec: "patch"`).
+pub fn parse_chat_jsonl(raw: &str) -> Vec<ChatEntry> {
     let mut order: Vec<String> = Vec::new();
     let mut by_id: HashMap<String, ChatEntry> = HashMap::new();
     let mut fallback_idx = 0usize;
@@ -209,7 +232,28 @@ pub fn read_chat(dir: &Path) -> Vec<ChatEntry> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(entry) = serde_json::from_str::<ChatEntry>(trimmed) else {
+        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let is_patch = obj.get("rec").and_then(Value::as_str) == Some("patch");
+        if is_patch {
+            let Some(id) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if let Some(existing) = by_id.get_mut(id) {
+                if let Some(set_obj) = obj.get("set").and_then(Value::as_object) {
+                    apply_chat_patch(existing, set_obj);
+                } else {
+                    apply_chat_patch(existing, obj);
+                }
+            }
+            continue;
+        }
+
+        let Ok(entry) = serde_json::from_value::<ChatEntry>(val) else {
             continue;
         };
         let key = if entry.id.is_empty() {
@@ -225,6 +269,15 @@ pub fn read_chat(dir: &Path) -> Vec<ChatEntry> {
             if !entry.kind.is_empty() {
                 existing.kind = entry.kind;
             }
+            if entry.at.is_some() {
+                existing.at = entry.at;
+            }
+            if entry.seq.is_some() {
+                existing.seq = entry.seq;
+            }
+            if entry.after_meeting {
+                existing.after_meeting = true;
+            }
             for (k, v) in entry.extra {
                 existing.extra.insert(k, v);
             }
@@ -238,6 +291,40 @@ pub fn read_chat(dir: &Path) -> Vec<ChatEntry> {
         .into_iter()
         .filter_map(|k| by_id.remove(&k))
         .collect()
+}
+
+fn apply_chat_patch(target: &mut ChatEntry, patch: &serde_json::Map<String, Value>) {
+    for (k, v) in patch {
+        match k.as_str() {
+            "rec" | "v" | "id" => {}
+            "text" => {
+                target.text = v.as_str().map(String::from);
+            }
+            "kind" => {
+                if let Some(s) = v.as_str() {
+                    target.kind = s.to_string();
+                }
+            }
+            "at" => {
+                if let Some(n) = v.as_f64() {
+                    target.at = Some(n);
+                }
+            }
+            "seq" => {
+                if let Some(n) = v.as_u64() {
+                    target.seq = Some(n);
+                }
+            }
+            "after_meeting" => {
+                if let Some(b) = v.as_bool() {
+                    target.after_meeting = b;
+                }
+            }
+            other => {
+                target.extra.insert(other.to_string(), v.clone());
+            }
+        }
+    }
 }
 
 /// Полное сканирование папки записи для SQLite FTS5.
@@ -331,18 +418,81 @@ pub fn scan_recording(dir: &Path) -> Option<ScannedRecording> {
     })
 }
 
-/// Загрузить полную карточку записи с диска.
+/// Загрузить полную карточку записи с диска без повторного чтения `meta.json`/`transcript.json`/`summary.md`.
 pub fn load_detail(dir: &Path) -> Option<RecordingDetail> {
-    let scanned = scan_recording(dir)?;
+    if !is_recording_dir(dir) {
+        return None;
+    }
+    let id = dir.file_name()?.to_str()?.to_string();
     let meta = read_meta(dir);
     let transcript = read_transcript(dir);
-    let words = read_words(dir);
     let summary_md = read_summary_md(dir);
+    let words = read_words(dir);
     let analysis = read_analysis(dir);
     let chat = read_chat(dir);
 
+    let tracks = AvailableTracks {
+        sys: find_track_file(dir, "sys").is_some(),
+        mic: find_track_file(dir, "mic").is_some(),
+        source: find_track_file(dir, "source").is_some(),
+        playback: find_track_file(dir, "playback").is_some()
+            || dir.join("webm-playback.webm").is_file(),
+    };
+    let has_audio = tracks.sys || tracks.mic || tracks.source || tracks.playback;
+    let started_at = extract_started_at(&id, transcript.as_ref());
+    let (title, title_source) = resolve_title(&id, &meta, transcript.as_ref());
+
+    let mut duration_s = 0.0_f64;
+    let mut speakers = Vec::new();
+    let mut seen = HashSet::new();
+    let mut transcript_phase = None;
+
+    if let Some(ref tr) = transcript {
+        transcript_phase = tr.phase.clone();
+        for seg in &tr.segments {
+            if seg.end > duration_s {
+                duration_s = seg.end;
+            }
+            let spk: String = seg.speaker.trim().nfc().collect();
+            if !spk.is_empty() && seen.insert(spk.clone()) {
+                speakers.push(spk);
+            }
+        }
+    }
+    if duration_s == 0.0 {
+        if let Some(d) = read_playback_duration(dir) {
+            duration_s = d;
+        }
+    }
+
+    let summary = RecordingSummary {
+        id,
+        path: dir.to_string_lossy().into_owned(),
+        title,
+        title_source,
+        started_at,
+        duration_s,
+        source: meta
+            .source
+            .clone()
+            .or_else(|| transcript.as_ref().and_then(|t| t.source.clone()))
+            .unwrap_or_else(|| "record".to_string()),
+        category_id: meta.category.as_ref().and_then(|c| c.id.clone()),
+        group_id: meta.group.clone(),
+        speakers,
+        has_transcript: transcript.is_some(),
+        has_summary: summary_md.is_some(),
+        has_analysis: analysis.is_some(),
+        has_assistant_chat: !chat.is_empty() || dir.join("assistant").join("chat.jsonl").is_file(),
+        has_audio,
+        tracks,
+        kb_export_path: meta.kb_export.as_ref().and_then(|k| k.path.clone()),
+        transcript_phase,
+        snippet: None,
+    };
+
     Some(RecordingDetail {
-        summary: scanned.summary,
+        summary,
         meta,
         transcript,
         words,

@@ -64,10 +64,39 @@ pub fn find_audiotap_bin() -> Option<PathBuf> {
     None
 }
 
+#[cfg(any(target_os = "macos", test))]
+const HANDSHAKE_MAX_BYTES: usize = 4096;
+
+/// Прочитать строку JSON-рукопожатия побайтно до `\n`, не буферизуя лишние PCM-байты после перевода строки.
+#[cfg(any(target_os = "macos", test))]
+fn read_handshake_line<R: std::io::Read>(reader: &mut R, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::with_capacity(128);
+    let mut byte = [0u8; 1];
+    loop {
+        match reader.read(&mut byte) {
+            Ok(0) => break,
+            Ok(_) => {
+                if byte[0] == b'\n' {
+                    break;
+                }
+                if buf.len() >= max_bytes {
+                    return Err(format!(
+                        "Рукопожатие meet-audiotap превысило лимит {max_bytes} байт"
+                    ));
+                }
+                buf.push(byte[0]);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Ошибка рукопожатия meet-audiotap: {e}")),
+        }
+    }
+    String::from_utf8(buf)
+        .map_err(|e| format!("Некорректный UTF-8 в рукопожатии meet-audiotap: {e}"))
+}
+
 #[cfg(target_os = "macos")]
 mod imp {
     use super::*;
-    use std::io::{BufRead, BufReader};
     use std::process::{Child, Command, Stdio};
 
     pub fn mic_status() -> String {
@@ -148,15 +177,11 @@ mod imp {
             .spawn()
             .map_err(|e| format!("Не удалось запустить meet-audiotap: {e}"))?;
 
-        let stdout = child
+        let mut stdout = child
             .stdout
             .take()
             .ok_or_else(|| "Нет stdout у meet-audiotap".to_string())?;
-        let mut reader = BufReader::new(stdout);
-        let mut line = String::new();
-        reader
-            .read_line(&mut line)
-            .map_err(|e| format!("Ошибка рукопожатия meet-audiotap: {e}"))?;
+        let line = read_handshake_line(&mut stdout, HANDSHAKE_MAX_BYTES)?;
         if line.trim().is_empty() {
             let status = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             return Err(match status {
@@ -172,10 +197,9 @@ mod imp {
             .and_then(|v| v.as_u64())
             .unwrap_or(48_000) as u32;
 
-        // Возвращаем внутренний stdout обратно (BufReader больше не читает, остаток байтов должен быть пуст после '\n',
-        // но на всякий случай если в буфере что-то успело прийти — отдаём через wrapper? Нет: helper пишет рукопожатие
-        // и flush до старта стрима, поэтому буфер после read_line пуст).
-        child.stdout = Some(reader.into_inner());
+        // Строка рукопожатия прочитана строго побайтно до '\n', поэтому следующий байт stdout —
+        // гарантированно нулевой байт первого s16le-сэмпла без потери выравнивания.
+        child.stdout = Some(stdout);
         Ok((child, rate))
     }
 
@@ -293,3 +317,38 @@ pub use imp::{
     check_process_tap, mic_status, request_mic, request_screen, screen_preflight, spawn_stream,
     spawn_watch_mic_users,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    #[test]
+    fn read_handshake_preserves_subsequent_pcm_bytes_exactly() {
+        let mut payload = b"{\"rate\":48000,\"channels\":1}\n".to_vec();
+        // Сырые s16le-сэмплы, включая байт 0x0A ('\n') внутри PCM
+        let pcm_samples: [i16; 4] = [0x0A01, -12345, 32767, -32768];
+        let mut expected_pcm = Vec::new();
+        for s in pcm_samples {
+            expected_pcm.extend_from_slice(&s.to_le_bytes());
+        }
+        payload.extend_from_slice(&expected_pcm);
+
+        let mut cursor = Cursor::new(payload);
+        let line = read_handshake_line(&mut cursor, HANDSHAKE_MAX_BYTES).unwrap();
+        let v: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(v["rate"], 48_000);
+
+        let mut rest = Vec::new();
+        cursor.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, expected_pcm);
+    }
+
+    #[test]
+    fn read_handshake_rejects_oversized_line() {
+        let payload = vec![b'a'; 64];
+        let mut cursor = Cursor::new(payload);
+        let err = read_handshake_line(&mut cursor, 32).unwrap_err();
+        assert!(err.contains("превысило лимит"));
+    }
+}
