@@ -20,7 +20,10 @@ stdio, как Antigravity CLI 1.5.11) — для тестов `meet.llm.antigrav
                     `configOptions` (категории `model`, `thought_level`, `mode`,
                     значения модели — группами), `both` — оба, `nothought` —
                     `configOptions` без уровня; пусто — ничего;
-  FAKE_AGY_SETCFG=error — `session/set_config_option` отвечает ошибкой.
+  FAKE_AGY_SETCFG=error — `session/set_config_option` отвечает ошибкой;
+  FAKE_AGY_DENY_STOPS — `1`: после отказа в `request_permission` сразу
+                    завершать `session/prompt` пустым `end_turn` (как agy 1.5.29);
+                    `always`: делать так же и на уточняющем ходе (проверка лимита).
 
 Ход (`session/prompt`) — по строкам текста первого блока:
   EXEC <команда>  — `tool_call` (kind execute) и `session/request_permission`;
@@ -152,10 +155,17 @@ class Server:
     def prompt(self, msg: dict) -> None:
         params = msg["params"]
         text = "".join(b.get("text", "") for b in params.get("prompt") or () if b.get("type") == "text")
+        deny_stops = os.environ.get("FAKE_AGY_DENY_STOPS", "")
         decisions = []
         n = -1
         quiet = False
-        for line in text.splitlines():
+        lines = text.splitlines()
+        if deny_stops == "always" and not any(
+            line.partition(" ")[0] in ("EXEC", "READ", "EDIT", "MCP", "RAW", "HANG", "FAIL")
+            for line in lines
+        ):
+            lines = ["EXEC ls"]
+        for line in lines:
             head, _, rest = line.partition(" ")
             if head == "SAY":
                 half = len(rest) // 2
@@ -216,6 +226,9 @@ class Server:
             self.update("tool_call_update", toolCallId=cid, status="completed" if ok else "failed",
                         content=[{"type": "content", "content": {"type": "text",
                                                                  "text": "вывод" if ok else "отклонено"}}])
+            if not ok and deny_stops in ("1", "always"):
+                send({"id": msg["id"], "result": {"stopReason": "end_turn"}})
+                return
         if not quiet:
             answer = json.dumps(decisions, ensure_ascii=False) if decisions else "ok"
             self.update("agent_message_chunk", content={"type": "text", "text": answer})

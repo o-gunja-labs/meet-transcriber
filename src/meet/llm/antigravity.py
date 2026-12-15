@@ -156,6 +156,17 @@ _THOUGHT_OPTION_IDS = ("thought_level", "thinking_level", "reasoning_effort", "e
 _SOFT_DENY = re.compile(r"(\d+)?\s*tool\(s\)\s+required approval that headless mode cannot prompt for",
                         re.IGNORECASE)
 PERMISSION = "session/request_permission"
+# agy acp 1.5.29 после reject_once сразу завершает session/prompt пустым end_turn,
+# не давая модели написать ответ — продолжаем тот же сеанс уточняющим ходом.
+DENIED_FOLLOWUP_LIMIT = 2
+_DENIED_FOLLOWUP_READONLY = (
+    "Действие отклонено настройками: в этом режиме запрещены команды оболочки и изменение файлов. "
+    "Продолжай без них — используй только доступное чтение или сразу дай итоговый ответ текстом."
+)
+_DENIED_FOLLOWUP_GATE = (
+    "Последнее действие отклонено. Продолжай без него: не повторяй запрещённое действие "
+    "и дай итоговый ответ текстом."
+)
 
 
 class Unavailable(Exception):
@@ -424,7 +435,16 @@ class _Turn:
         self.shown: set[str] = set()
         self.messages: list[list[str]] = [[]]
         self._boundary = False          # после текста был вызов инструмента
+        self._denied_since_text = 0     # отказы в разрешениях после последнего текста модели
         self.lock = threading.Lock()
+
+    def reset_denial(self) -> None:
+        with self.lock:
+            self._denied_since_text = 0
+
+    def denied_without_reply(self) -> bool:
+        with self.lock:
+            return self._denied_since_text > 0
 
     def answer(self) -> str:
         """Ответ хода: последнее непустое сообщение модели."""
@@ -443,6 +463,8 @@ class _Turn:
             pass
 
     def _message_chunk(self, text: str) -> None:
+        with self.lock:
+            self._denied_since_text = 0
         if self._boundary and self.messages[-1]:
             self.messages.append([])
             self._say(None)
@@ -529,6 +551,9 @@ class _Turn:
             name, _data = _row_call(merged)
             self.emit(_gate_event(decision, name, tid, "agy"))
         option = _option(params.get("options"), allow)
+        if not allow or option is None:
+            with self.lock:
+                self._denied_since_text += 1
         if option is None:
             peer.respond(rid, {"outcome": {"outcome": "cancelled"}})
         else:
@@ -596,7 +621,8 @@ class _Outcome:
 def run_turn(cmd: list[str], *, env: dict | None, cwd: str, text: str, resume: str | None = None,
              keep_session: bool = False, model: str | None = None, mcp: dict | None = None,
              approver=None, emit=None, timeout_s: float = 180.0, call: _Call | None = None,
-             exe: str | None = None, on_text=None, effort: str | None = None) -> _Outcome:
+             exe: str | None = None, on_text=None, effort: str | None = None,
+             followup: str = _DENIED_FOLLOWUP_GATE) -> _Outcome:
     """Один ход через `agy acp` (блокирующее; см. модуль). Не подошёл до
     начала сеанса — `Unavailable`. `approver(toolCall) -> (разрешить?,
     решение ворот | None)`; `emit` — события хода работы; `on_text` — текст
@@ -619,7 +645,8 @@ def run_turn(cmd: list[str], *, env: dict | None, cwd: str, text: str, resume: s
     outcome = None
     try:
         outcome = _drive(peer, turn, stopper, cwd=cwd, text=text, resume=resume, keep_session=keep_session,
-                         model=model, mcp=mcp or {}, deadline=deadline, call=call, exe=exe, effort=effort)
+                         model=model, mcp=mcp or {}, deadline=deadline, call=call, exe=exe, effort=effort,
+                         followup=followup)
         if outcome.closable and outcome.session_id and not keep_session and not resume:
             try:
                 _call(peer, "session/close", {"sessionId": outcome.session_id}, 5.0)
@@ -631,7 +658,7 @@ def run_turn(cmd: list[str], *, env: dict | None, cwd: str, text: str, resume: s
 
 
 def _drive(peer: _Peer, turn: _Turn, stopper: _Stopper, *, cwd, text, resume, keep_session, model, mcp,
-           deadline: float, call, exe, effort=None) -> _Outcome:
+           deadline: float, call, exe, effort=None, followup: str = _DENIED_FOLLOWUP_GATE) -> _Outcome:
     cancelled = (lambda: bool(call is not None and call.cancelled))
     sid_out = (lambda sid: sid if (keep_session or resume) else None)
     # 1. Рукопожатие.
@@ -712,7 +739,7 @@ def _drive(peer: _Peer, turn: _Turn, stopper: _Stopper, *, cwd, text, resume, ke
         return _Outcome(AgentReply(text="", error=CANCELLED_ERROR, cancelled=True, session_id=sid_out(sid)),
                         sid, closable=closable, note=note)
     outcome = _prompt(peer, turn, stopper, sid=sid, sid_out=sid_out, closable=closable, text=text,
-                      deadline=deadline, cancelled=cancelled, exe=exe)
+                      deadline=deadline, cancelled=cancelled, exe=exe, followup=followup)
     outcome.note = note
     return outcome
 
@@ -738,50 +765,61 @@ def _apply_effort(peer: _Peer, sid: str, options, effort: str, deadline: float) 
 
 
 def _prompt(peer: _Peer, turn: _Turn, stopper: _Stopper, *, sid, sid_out, closable, text, deadline, cancelled,
-            exe) -> _Outcome:
-    """Ход в готовом сеансе: `session/prompt` и ожидание ответа."""
+            exe, followup: str = _DENIED_FOLLOWUP_GATE) -> _Outcome:
+    """Ход в готовом сеансе: `session/prompt` и ожидание ответа.
+    Если после отказа в разрешении `agy acp` завершил ход без текста модели,
+    продолжаем тот же сеанс уточняющим `session/prompt` (до DENIED_FOLLOWUP_LIMIT раз)."""
     # 3. Ход.
-    slot = peer.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": text}]})
-    timed_out = False
-    while not slot[0].wait(_POLL_S):
-        if peer.closed.is_set() and not slot[0].is_set():
-            break
-        if cancelled() and not stopper.stopped:
-            stopper.stop()
-        if time.monotonic() > deadline and not timed_out:
-            timed_out = True
-            stopper.stop()
-        if stopper.stopped and time.monotonic() > deadline + CANCEL_GRACE_S + 1:
-            break
-    turn.abort_rows()
+    current = text
+    stop = None
+    for attempt in range(DENIED_FOLLOWUP_LIMIT + 1):
+        turn.reset_denial()
+        slot = peer.start("session/prompt", {"sessionId": sid, "prompt": [{"type": "text", "text": current}]})
+        timed_out = False
+        while not slot[0].wait(_POLL_S):
+            if peer.closed.is_set() and not slot[0].is_set():
+                break
+            if cancelled() and not stopper.stopped:
+                stopper.stop()
+            if time.monotonic() > deadline and not timed_out:
+                timed_out = True
+                stopper.stop()
+            if stopper.stopped and time.monotonic() > deadline + CANCEL_GRACE_S + 1:
+                break
+        turn.abort_rows()
+        if cancelled():
+            return _Outcome(AgentReply(text="", error=CANCELLED_ERROR, cancelled=True, session_id=sid_out(sid)),
+                            sid, closable=closable)
+        if timed_out:
+            return _Outcome(AgentReply(text="", error=TIMEOUT_ERROR, session_id=sid_out(sid)), sid, closable=closable)
+        msg = slot[1]
+        if not isinstance(msg, dict):
+            err = peer.stderr_tail()
+            return _Outcome(AgentReply(text="", error=err[-_ERR_LIMIT:] or "Antigravity завершился посреди хода",
+                                       session_id=sid_out(sid)), sid, closable=closable)
+        if "error" in msg:
+            error = msg["error"] if isinstance(msg["error"], dict) else {}
+            err = codex_app._RpcError(error.get("code"), str(error.get("message") or ""))
+            if _auth_error(err):
+                return _Outcome(AgentReply(text="", error=login_hint(exe)), sid, auth=True, closable=closable)
+            return _Outcome(AgentReply(text="", error=err.message[-_ERR_LIMIT:] or "ход не удался",
+                                       session_id=sid_out(sid)), sid, closable=closable)
+        result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
+        stop = result.get("stopReason")
+        if stop == "cancelled":
+            # Остановки Meet не было (она — выше): agy прервал ход сам. Это сбой хода,
+            # а не «Стоп»: иначе ход по репликам повторялся бы без паузы.
+            return _Outcome(AgentReply(text="", error=SELF_CANCELLED, session_id=sid_out(sid)),
+                            sid, closable=closable)
+        if stop == "refusal":
+            return _Outcome(AgentReply(text="", error="модель отказалась отвечать", session_id=sid_out(sid)),
+                            sid, closable=closable)
+        if (stop in (None, "end_turn") and turn.denied_without_reply()
+                and attempt < DENIED_FOLLOWUP_LIMIT and time.monotonic() < deadline):
+            current = followup
+            continue
+        break
     answer = turn.answer()
-    if cancelled():
-        return _Outcome(AgentReply(text="", error=CANCELLED_ERROR, cancelled=True, session_id=sid_out(sid)),
-                        sid, closable=closable)
-    if timed_out:
-        return _Outcome(AgentReply(text="", error=TIMEOUT_ERROR, session_id=sid_out(sid)), sid, closable=closable)
-    msg = slot[1]
-    if not isinstance(msg, dict):
-        err = peer.stderr_tail()
-        return _Outcome(AgentReply(text="", error=err[-_ERR_LIMIT:] or "Antigravity завершился посреди хода",
-                                   session_id=sid_out(sid)), sid, closable=closable)
-    if "error" in msg:
-        error = msg["error"] if isinstance(msg["error"], dict) else {}
-        err = codex_app._RpcError(error.get("code"), str(error.get("message") or ""))
-        if _auth_error(err):
-            return _Outcome(AgentReply(text="", error=login_hint(exe)), sid, auth=True, closable=closable)
-        return _Outcome(AgentReply(text="", error=err.message[-_ERR_LIMIT:] or "ход не удался",
-                                   session_id=sid_out(sid)), sid, closable=closable)
-    result = msg.get("result") if isinstance(msg.get("result"), dict) else {}
-    stop = result.get("stopReason")
-    if stop == "cancelled":
-        # Остановки Meet не было (она — выше): agy прервал ход сам. Это сбой хода,
-        # а не «Стоп»: иначе ход по репликам повторялся бы без паузы.
-        return _Outcome(AgentReply(text="", error=SELF_CANCELLED, session_id=sid_out(sid)),
-                        sid, closable=closable)
-    if stop == "refusal":
-        return _Outcome(AgentReply(text="", error="модель отказалась отвечать", session_id=sid_out(sid)),
-                        sid, closable=closable)
     if not answer:
         why = EMPTY_ERROR if stop in (None, "end_turn") else f"ход остановлен ({stop})"
         return _Outcome(AgentReply(text="", error=why, session_id=sid_out(sid)), sid, closable=closable)
@@ -1092,7 +1130,9 @@ async def run(
     roots = [*add_dirs, workdir]
     approver = _gate_approver(gate) if gate is not None else _readonly_approver(roots)
     yolo = gate is not None and gate.yolo       # режим YOLO встречи: без запретов команд
-    settings = run_settings(sensitive=sensitive, deny_paths=deny_paths, roots=add_dirs, yolo=yolo)
+    settings = run_settings(sensitive=sensitive, deny_paths=deny_paths, roots=add_dirs,
+                            strict=gate is None, yolo=yolo)
+    followup = _DENIED_FOLLOWUP_READONLY if gate is None else _DENIED_FOLLOWUP_GATE
     run_name, run_folder = await asyncio.to_thread(_write_run, settings)
     flags = ["--gemini-dir", str(home()), "--cli_dir_name", run_name, "--disable-telemetry"]
     for d in add_dirs:
@@ -1110,7 +1150,7 @@ async def run(
             outcome = await asyncio.to_thread(
                 run_turn, command(exe, flags), env=env, cwd=workdir, text=text, resume=resume,
                 keep_session=keep_session, model=model, mcp=mcp, approver=approver, emit=emit,
-                timeout_s=timeout_s, call=call, exe=exe, on_text=said, effort=effort)
+                timeout_s=timeout_s, call=call, exe=exe, on_text=said, effort=effort, followup=followup)
         except Unavailable as e:
             if log is not None:
                 try:

@@ -612,6 +612,43 @@ def test_turn_without_text_is_an_empty_answer_error(monkeypatch, tmp_path):
     h = Harness(monkeypatch, tmp_path)
     reply = h.run("EMPTY", level=consent.NONE)
     assert reply.error == EMPTY_ERROR and not reply.text
+    assert len(h.sent("session/prompt")) == 1
+
+
+def test_denied_tool_empty_turn_continues_in_same_session(monkeypatch, tmp_path):
+    """agy acp 1.5.29 после reject_once сразу завершает session/prompt пустым end_turn:
+    Meet продолжает тот же сеанс уточняющим ходом и получает ответ модели."""
+    h = Harness(monkeypatch, tmp_path, gate=False)
+    monkeypatch.setenv("FAKE_AGY_DENY_STOPS", "1")
+    reply = h.run("EXEC ls", keep_session=False)
+    assert reply.error is None and reply.text == "ok"
+    prompts = h.sent("session/prompt")
+    assert len(prompts) == 2
+    assert prompts[0]["sessionId"] == prompts[1]["sessionId"] == SID
+    assert "команды оболочки" in prompts[1]["prompt"][0]["text"]
+    assert "command(*)" in h.head()["settings"]["permissions"]["deny"]
+
+
+def test_denied_tool_after_preamble_text_still_follows_up(monkeypatch, tmp_path):
+    """Если модель успела написать преамбулу до отклонённого инструмента, а после отказа
+    ход оборвался — продолжаем сеанс, чтобы ответом стал итог, а не преамбула."""
+    h = Harness(monkeypatch, tmp_path, gate=False)
+    monkeypatch.setenv("FAKE_AGY_DENY_STOPS", "1")
+    pieces: list = []
+    reply = h.run("SAY Посмотрю базу.\nEXEC ls", keep_session=False, on_text=pieces.append)
+    assert reply.error is None and reply.text == "ok"
+    assert len(h.sent("session/prompt")) == 2
+    assert None in pieces
+
+
+def test_repeated_denials_stop_at_followup_limit(monkeypatch, tmp_path):
+    from meet.llm.base import EMPTY_ERROR
+
+    h = Harness(monkeypatch, tmp_path, gate=False)
+    monkeypatch.setenv("FAKE_AGY_DENY_STOPS", "always")
+    reply = h.run("EXEC ls", keep_session=False)
+    assert reply.error == EMPTY_ERROR and not reply.text
+    assert len(h.sent("session/prompt")) == agy.DENIED_FOLLOWUP_LIMIT + 1
 
 
 
