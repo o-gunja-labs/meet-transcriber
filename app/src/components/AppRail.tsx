@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   AudioLines,
   Mic,
   RefreshCw,
@@ -54,8 +55,15 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
   const setSection = useUiStore((s) => s.setSection);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const recording = useRecordingStore((s) => s.recording);
+  const watcher = useRecordingStore((s) => s.watcher);
 
   const settingsActive = section === "settings";
+  const hasCallDetected = !recording.active && watcher.in_call;
+  const recordTooltip = recording.active
+    ? `Остановить запись (${formatDuration(recording.elapsed_s)})`
+    : hasCallDetected
+      ? `Обнаружен звонок${watcher.active_app ? ` (${watcher.active_app})` : ""}, нажмите для записи`
+      : `Начать запись (${isMac ? "⌘R" : "Ctrl+R"})`;
 
   return (
     <aside
@@ -79,13 +87,15 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
               ) : (
                 <Mic className="h-4 w-4" />
               )}
+              {hasCallDetected && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface bg-emerald-500"
+                />
+              )}
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">
-            {recording.active
-              ? `Остановить запись (${formatDuration(recording.elapsed_s)})`
-              : `Начать запись (${isMac ? "⌘R" : "Ctrl+R"})`}
-          </TooltipContent>
+          <TooltipContent side="right">{recordTooltip}</TooltipContent>
         </Tooltip>
 
         {recording.active && (
@@ -128,6 +138,27 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
       </div>
 
       <div className="flex flex-col items-center gap-1">
+        {recording.active && recording.warnings.length > 0 && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="Предупреждения записи"
+                className="h-9 w-9 rounded-xl text-amber-500 hover:bg-amber-500/10 hover:text-amber-600 dark:hover:text-amber-400"
+                onClick={() => setSection("settings")}
+              >
+                <AlertTriangle className="h-[17px] w-[17px]" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right" className="max-w-xs space-y-1">
+              {recording.warnings.map((w, i) => (
+                <div key={i}>{w}</div>
+              ))}
+            </TooltipContent>
+          </Tooltip>
+        )}
+
         <Tooltip>
           <TooltipTrigger asChild>
             <Button

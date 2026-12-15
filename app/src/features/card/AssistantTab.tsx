@@ -1,10 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../components/ui/button";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Bot, Send, Sparkles, Trash2, X } from "lucide-react";
 import { MarkdownView } from "../../components/MarkdownView";
 import { api } from "../../lib/ipc";
+import { useUiStore } from "../../lib/store";
 import type { ChatEntry } from "../../lib/types";
 
 interface Props {
@@ -23,8 +26,10 @@ const QUICK_PROMPTS = [
 
 export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) {
   const qc = useQueryClient();
+  const showToast = useUiStore((s) => s.showToast);
   const [input, setInput] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
+  const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const visibleMessages = chat.filter((m) => m.text && m.text.trim().length > 0);
@@ -49,6 +54,10 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
       qc.invalidateQueries({ queryKey: ["recordings"] });
+      showToast("История чата очищена", "success");
+    },
+    onError: (err) => {
+      setErrorText(String(err));
     },
   });
 
@@ -197,31 +206,52 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             />
             <div className="flex items-center gap-1.5 pb-0.5">
               {visibleMessages.length > 0 && (
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  aria-label="Очистить историю чата"
-                  disabled={clearMut.isPending || askMut.isPending}
-                  onClick={() => clearMut.mutate()}
-                  className="h-9 w-9 rounded-xl text-muted hover:text-rose-500"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="icon"
+                      variant="ghost"
+                      aria-label="Очистить историю чата"
+                      disabled={clearMut.isPending || askMut.isPending}
+                      onClick={() => setClearConfirmOpen(true)}
+                      className="h-9 w-9 rounded-xl text-muted hover:text-rose-500"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">Очистить историю чата</TooltipContent>
+                </Tooltip>
               )}
-              <Button
-                size="icon"
-                variant="default"
-                aria-label="Отправить"
-                disabled={!input.trim() || askMut.isPending}
-                onClick={() => send()}
-                className="h-9 w-9 rounded-xl"
-              >
-                <Send className="h-4 w-4" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="default"
+                    aria-label="Отправить"
+                    disabled={!input.trim() || askMut.isPending}
+                    onClick={() => send()}
+                    className="h-9 w-9 rounded-xl"
+                  >
+                    <Send className="h-4 w-4" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="top">Отправить (Enter)</TooltipContent>
+              </Tooltip>
             </div>
           </div>
         </div>
       </div>
+
+      <ConfirmDialog
+        open={clearConfirmOpen}
+        onOpenChange={setClearConfirmOpen}
+        title="Очистить историю чата?"
+        description="Все сообщения ассистента по этой встрече будут удалены без возможности восстановления."
+        confirmLabel="Очистить чат"
+        destructive
+        pending={clearMut.isPending}
+        onConfirm={() => clearMut.mutate()}
+      />
     </div>
   );
 }

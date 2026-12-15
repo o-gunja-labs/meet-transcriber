@@ -11,6 +11,7 @@ import {
 } from "../../components/ui/dropdown-menu";
 import { SelectField } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -21,6 +22,7 @@ import {
   ChevronUp,
   Clock,
   Copy,
+  Crosshair,
   Download,
   FileText,
   Folder,
@@ -29,6 +31,7 @@ import {
   MessageSquare,
   MoreHorizontal,
   Pencil,
+  Play,
   RefreshCw,
   Replace,
   Search,
@@ -158,10 +161,12 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const cardTab = useUiStore((s) => s.cardTab);
   const setCardTab = useUiStore((s) => s.setCardTab);
   const onlyImportant = useUiStore((s) => s.onlyImportant);
+  const setOnlyImportant = useUiStore((s) => s.setOnlyImportant);
   const phraseTypeFilter = useUiStore((s) => s.phraseTypeFilter);
   const setPhraseTypeFilter = useUiStore((s) => s.setPhraseTypeFilter);
   const speakerFilter = useUiStore((s) => s.transcriptSpeakerFilter);
   const setSpeakerFilter = useUiStore((s) => s.setTranscriptSpeakerFilter);
+  const showToast = useUiStore((s) => s.showToast);
 
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
@@ -176,6 +181,9 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [retranscribeConfirmOpen, setRetranscribeConfirmOpen] = useState(false);
   const [reanalyzeConfirmOpen, setReanalyzeConfirmOpen] = useState(false);
+  const [rediarizeConfirmOpen, setRediarizeConfirmOpen] = useState(false);
+  const [resummaryConfirmOpen, setResummaryConfirmOpen] = useState(false);
+  const [followPlayback, setFollowPlayback] = useState(true);
   const [textFixOpen, setTextFixOpen] = useState(false);
   const [fixFind, setFixFind] = useState("");
   const [fixReplace, setFixReplace] = useState("");
@@ -197,7 +205,10 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
   const rediarizeMut = useMutation({
     mutationFn: () => api.rediarizeRecording(recordingId),
-    onSuccess: (job) => useJobsStore.getState().upsertJob(job),
+    onSuccess: (job) => {
+      useJobsStore.getState().upsertJob(job);
+      showToast("Запущено переразделение спикеров", "info");
+    },
     onError: (e) => setAiMessage(String(e)),
   });
 
@@ -254,9 +265,13 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
           ? ` (не перезаписаны изменённые вручную: ${res.skipped_modified.join(", ")})`
           : "";
       setExportNotice(`Выгружено в ${res.export_dir}${skipped}`);
+      showToast("Выгружено в базу знаний", "success");
       refreshCard();
     },
-    onError: (e) => setExportNotice(String(e)),
+    onError: (e) => {
+      setExportNotice(String(e));
+      showToast(`Ошибка выгрузки: ${String(e)}`, "error");
+    },
   });
 
   const editSegMut = useMutation({
@@ -554,6 +569,37 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
   const playTime = usePlayTime();
 
+  const activePlayingRowIdx = useMemo(() => {
+    if (playTime <= 0 || cardTab !== "transcript") return -1;
+    return visibleSegments.findIndex(
+      ({ seg }) => playTime >= seg.start && playTime <= seg.end + 0.15,
+    );
+  }, [cardTab, playTime, visibleSegments]);
+
+  const lastFollowedIdxRef = useRef(-1);
+  useEffect(() => {
+    if (!followPlayback || activePlayingRowIdx < 0) return;
+    if (activePlayingRowIdx === lastFollowedIdxRef.current) return;
+    lastFollowedIdxRef.current = activePlayingRowIdx;
+    virtualizerRef.current.scrollToIndex(activePlayingRowIdx, { align: "auto" });
+  }, [activePlayingRowIdx, followPlayback]);
+
+  const jumpToSegment = useCallback(
+    (segIdx: number) => {
+      const targetSeg = segments[segIdx];
+      if (!targetSeg) return;
+      setCardTab("transcript");
+      setPhraseTypeFilter(null);
+      setSpeakerFilter(null);
+      setOnlyImportant(false);
+      playClock.seek(targetSeg.start);
+      requestAnimationFrame(() => {
+        virtualizerRef.current.scrollToIndex(segIdx, { align: "center" });
+      });
+    },
+    [segments, setCardTab, setOnlyImportant, setPhraseTypeFilter, setSpeakerFilter],
+  );
+
   if (isLoading) {
     return (
       <div className="flex h-full flex-1 items-center justify-center">
@@ -641,6 +687,16 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     );
   };
 
+  const handleCopyTranscript = () => {
+    const text = segments
+      .map((seg) => `[${formatMmSs(seg.start)}] ${seg.speaker || "Собеседник"}: ${seg.text}`)
+      .join("\n");
+    navigator.clipboard
+      ?.writeText(text)
+      .then(() => showToast("Расшифровка скопирована в буфер", "success"))
+      .catch(() => showToast("Не удалось скопировать расшифровку", "error"));
+  };
+
   const triggerTranscribe = () => {
     if (summary.has_transcript) {
       setRetranscribeConfirmOpen(true);
@@ -657,13 +713,21 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
     }
   };
 
+  const triggerSummary = () => {
+    if (detail.summary_md) {
+      setResummaryConfirmOpen(true);
+    } else {
+      summaryMut.mutate();
+    }
+  };
+
   return (
     <div className="relative flex h-full min-w-0 flex-1 overflow-hidden bg-background">
       <main className="flex h-full min-w-0 flex-1 flex-col overflow-hidden bg-background">
         {/* Чистая двухстрочная шапка карточки встречи (Вариант A: фокус на документе) */}
         <header
           data-tauri-drag-region
-          className="shrink-0 border-b border-separator/75 bg-background px-7 pt-8"
+          className="@container shrink-0 border-b border-separator/75 bg-background px-5 pt-7 @[760px]:px-7 @[760px]:pt-8"
         >
           {/* Верхняя строка: крупный editorial-заголовок и 3 главных действия */}
           <div className="flex items-start justify-between gap-4">
@@ -765,54 +829,66 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                         const isSelected = speakerFilter === spk;
                         const role = roleBySpeaker.get(spk);
                         return (
-                          <button
-                            key={spk}
-                            type="button"
-                            onClick={() =>
-                              setSpeakerFilter(isSelected ? null : spk)
-                            }
-                            title={
-                              role
-                                ? `${spk} (${role}) — клик для фильтрации реплик`
-                                : `${spk} — клик для фильтрации реплик`
-                            }
-                            className={`relative flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-semibold ring-2 ring-background transition-transform hover:z-10 hover:scale-110 ${speakerBadgeClass(
-                              spk,
-                            )} ${
-                              isSelected
-                                ? "z-10 scale-110 ring-accent"
-                                : speakerFilter
-                                  ? "opacity-40 hover:opacity-90"
-                                  : ""
-                            }`}
-                          >
-                            {spk.slice(0, 1).toUpperCase()}
-                          </button>
+                          <Tooltip key={spk}>
+                            <TooltipTrigger asChild>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setSpeakerFilter(isSelected ? null : spk)
+                                }
+                                className={`relative flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-semibold ring-2 ring-background transition-transform hover:z-10 hover:scale-110 ${speakerBadgeClass(
+                                  spk,
+                                )} ${
+                                  isSelected
+                                    ? "z-10 scale-110 ring-accent"
+                                    : speakerFilter
+                                      ? "opacity-40 hover:opacity-90"
+                                      : ""
+                                }`}
+                              >
+                                {spk.slice(0, 1).toUpperCase()}
+                              </button>
+                            </TooltipTrigger>
+                            <TooltipContent side="bottom">
+                              {role ? `${spk} (${role})` : spk} — фильтр реплик
+                            </TooltipContent>
+                          </Tooltip>
                         );
                       })}
                       {summary.speakers.length > 5 && (
-                        <button
-                          type="button"
-                          onClick={() => setSpeakersOpen(true)}
-                          title="Открыть список всех спикеров"
-                          className="relative flex h-6 w-6 items-center justify-center rounded-full bg-surface-secondary text-[10px] font-semibold text-muted ring-2 ring-background hover:text-foreground"
-                        >
-                          +{summary.speakers.length - 5}
-                        </button>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              onClick={() => setSpeakersOpen(true)}
+                              aria-label="Открыть список всех спикеров"
+                              className="relative flex h-6 w-6 items-center justify-center rounded-full bg-surface-secondary text-[10px] font-semibold text-muted ring-2 ring-background hover:text-foreground"
+                            >
+                              +{summary.speakers.length - 5}
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">
+                            Открыть список всех спикеров
+                          </TooltipContent>
+                        </Tooltip>
                       )}
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setSpeakersOpen(true)}
-                      title="Открыть панель спикеров"
-                      className="max-w-[260px] truncate text-xs text-muted transition-colors hover:text-foreground"
-                    >
-                      {summary.speakers.slice(0, 3).join(", ")}
-                      {summary.speakers.length > 3
-                        ? ` и ещё ${summary.speakers.length - 3}`
-                        : ""}
-                    </button>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => setSpeakersOpen(true)}
+                          className="max-w-[260px] truncate text-xs text-muted transition-colors hover:text-foreground"
+                        >
+                          {summary.speakers.slice(0, 3).join(", ")}
+                          {summary.speakers.length > 3
+                            ? ` и ещё ${summary.speakers.length - 3}`
+                            : ""}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">Открыть панель спикеров</TooltipContent>
+                    </Tooltip>
 
                     {speakerFilter && (
                       <button
@@ -863,18 +939,29 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
 
               {summary.has_transcript && (
                 <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8 gap-1.5 rounded-xl bg-surface/75 px-3 text-xs"
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      Экспорт
-                      <ChevronDown className="h-3.5 w-3.5 text-muted" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-48">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <DropdownMenuTrigger asChild>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          aria-label="Экспорт расшифровки"
+                          className="h-8 gap-1.5 rounded-xl bg-surface/75 px-2.5 text-xs @[720px]:px-3"
+                        >
+                          <Download className="h-3.5 w-3.5" />
+                          <span className="hidden @[720px]:inline">Экспорт</span>
+                          <ChevronDown className="hidden h-3.5 w-3.5 text-muted @[720px]:inline" />
+                        </Button>
+                      </DropdownMenuTrigger>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">Экспорт и копирование</TooltipContent>
+                  </Tooltip>
+                  <DropdownMenuContent align="end" className="w-52">
+                    <DropdownMenuItem onSelect={handleCopyTranscript}>
+                      <Copy className="h-3.5 w-3.5 text-muted" />
+                      Скопировать всю расшифровку
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
                     <DropdownMenuItem onSelect={handleExportMarkdown}>
                       <FileText className="h-3.5 w-3.5 text-muted" />
                       Markdown (.md)
@@ -892,20 +979,26 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
               )}
 
               {summary.has_transcript && (
-                <Button
-                  size="sm"
-                  variant={speakersOpen ? "secondary" : "outline"}
-                  className="h-8 gap-1.5 rounded-xl bg-surface/75 px-3 text-xs"
-                  onClick={() => setSpeakersOpen((v) => !v)}
-                >
-                  <Users className="h-3.5 w-3.5" />
-                  Спикеры
-                  {summary.speakers.length > 0 && (
-                    <span className="rounded-md bg-surface-tertiary/80 px-1.5 text-[10.5px] tabular-nums text-muted">
-                      {summary.speakers.length}
-                    </span>
-                  )}
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant={speakersOpen ? "secondary" : "outline"}
+                      aria-label="Спикеры встречи"
+                      className="h-8 gap-1.5 rounded-xl bg-surface/75 px-2.5 text-xs @[720px]:px-3"
+                      onClick={() => setSpeakersOpen((v) => !v)}
+                    >
+                      <Users className="h-3.5 w-3.5" />
+                      <span className="hidden @[720px]:inline">Спикеры</span>
+                      {summary.speakers.length > 0 && (
+                        <span className="rounded-md bg-surface-tertiary/80 px-1.5 text-[10.5px] tabular-nums text-muted">
+                          {summary.speakers.length}
+                        </span>
+                      )}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Панель спикеров</TooltipContent>
+                </Tooltip>
               )}
 
               <DropdownMenu>
@@ -923,7 +1016,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                   {summary.has_audio && summary.has_transcript && (
                     <DropdownMenuItem
                       disabled={isJobRunning || rediarizeMut.isPending}
-                      onSelect={() => rediarizeMut.mutate()}
+                      onSelect={() => setRediarizeConfirmOpen(true)}
                     >
                       <Users className="h-3.5 w-3.5 text-muted" />
                       Переразделить на спикеров…
@@ -1131,6 +1224,28 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 })}
                 {segments.length > 0 && (
                   <>
+                    {summary.has_audio && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="icon-sm"
+                            variant={followPlayback ? "secondary" : "ghost"}
+                            aria-label="Следить за воспроизведением"
+                            onClick={() => setFollowPlayback((v) => !v)}
+                            className={`h-7 w-7 rounded-lg ${
+                              followPlayback ? "text-accent" : "text-muted hover:text-foreground"
+                            }`}
+                          >
+                            <Crosshair className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">
+                          {followPlayback
+                            ? "Автопрокрутка за речью включена"
+                            : "Включить автопрокрутку за речью"}
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
                     <Button
                       size="sm"
                       variant={searchOpen ? "secondary" : "ghost"}
@@ -1173,7 +1288,7 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                   size="sm"
                   variant={detail.summary_md ? "ghost" : "default"}
                   disabled={aiBusy}
-                  onClick={() => summaryMut.mutate()}
+                  onClick={triggerSummary}
                   className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px]"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
@@ -1183,6 +1298,21 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                       ? "Пересобрать итоги"
                       : "Сформировать итоги"}
                 </Button>
+
+                {detail.summary_md && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px]"
+                    onClick={() => {
+                      setAssistantQuote("Обсудим итоги этой встречи");
+                      setCardTab("assistant");
+                    }}
+                  >
+                    <MessageSquare className="h-3.5 w-3.5 text-accent" />
+                    Спросить ассистента
+                  </Button>
+                )}
 
                 <DropdownMenu>
                   <DropdownMenuTrigger asChild>
@@ -1392,8 +1522,22 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                 <p className="text-xs leading-relaxed text-muted">
                   {segments.length === 0
                     ? "Нажмите «Расшифровать» вверху справа — локальный движок обработает запись прямо на устройстве."
-                    : "Снимите фильтр по спикеру или типу реплики, чтобы увидеть весь диалог."}
+                    : "Снимите фильтр по спикеру, типу реплики или режиму «Только важное», чтобы увидеть весь диалог."}
                 </p>
+                {segments.length > 0 && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="mt-1 h-8 rounded-xl px-3.5 text-xs"
+                    onClick={() => {
+                      setSpeakerFilter(null);
+                      setPhraseTypeFilter(null);
+                      setOnlyImportant(false);
+                    }}
+                  >
+                    Сбросить фильтры
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="mx-auto max-w-3xl pb-6">
@@ -1525,12 +1669,19 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                                   </span>
                                 )}
                                 {importance >= 0.7 && (
-                                  <span
-                                    className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400"
-                                    title="Важная реплика"
-                                  >
+                                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
                                     <Sparkles className="h-2.5 w-2.5" />
                                     Важное
+                                  </span>
+                                )}
+                                {seg.overlap && (
+                                  <span className="rounded-full bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted">
+                                    Нахлёст
+                                  </span>
+                                )}
+                                {seg.uncertain && (
+                                  <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                                    Неточно
                                   </span>
                                 )}
                               </div>
@@ -1709,14 +1860,59 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                         Ключевые наблюдения
                       </h3>
                       <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                        {analysis.insights.map((ins, i) => (
-                          <div
-                            key={ins.id ?? i}
-                            className="rounded-2xl border border-border/65 bg-surface-secondary/45 p-3.5 text-[13px] leading-relaxed text-foreground/92 shadow-2xs transition-colors hover:border-accent/40 hover:bg-surface-secondary/70"
-                          >
-                            {ins.text}
-                          </div>
-                        ))}
+                        {analysis.insights.map((ins, i) => {
+                          const firstRef = ins.refs?.[0];
+                          const refSeg =
+                            typeof firstRef === "number" ? segments[firstRef] : undefined;
+                          const kindMeta = PHRASE_TYPE_LABELS[ins.kind];
+                          return (
+                            <div
+                              key={ins.id ?? i}
+                              className="group/ins flex flex-col justify-between gap-2.5 rounded-2xl border border-border/65 bg-surface-secondary/45 p-3.5 text-[13px] leading-relaxed text-foreground/92 shadow-2xs transition-colors hover:border-accent/40 hover:bg-surface-secondary/70"
+                            >
+                              <div className="space-y-1.5">
+                                {kindMeta && (
+                                  <span
+                                    className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${kindMeta.className}`}
+                                  >
+                                    {kindMeta.label}
+                                  </span>
+                                )}
+                                <p>{ins.text}</p>
+                                {ins.why && (
+                                  <p className="text-[11.5px] leading-snug text-muted">
+                                    {ins.why}
+                                  </p>
+                                )}
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-0.5">
+                                {refSeg && typeof firstRef === "number" ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => jumpToSegment(firstRef)}
+                                    className="inline-flex items-center gap-1 rounded-md bg-accent/12 px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-accent transition-colors hover:bg-accent/22"
+                                  >
+                                    <Play className="h-2.5 w-2.5 fill-current" />
+                                    {formatDuration(refSeg.start)}
+                                  </button>
+                                ) : (
+                                  <span />
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setAssistantQuote(ins.text);
+                                    setCardTab("assistant");
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted opacity-0 transition-opacity hover:bg-surface hover:text-accent group-hover/ins:opacity-100 focus-visible:opacity-100"
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  Спросить
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     </section>
                   )}
@@ -1769,7 +1965,29 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
       <SpeakersDrawer
         recordingId={recordingId}
         open={speakersOpen}
+        hasAudio={summary.has_audio}
+        segments={segments}
         onClose={() => setSpeakersOpen(false)}
+      />
+
+      <ConfirmDialog
+        open={rediarizeConfirmOpen}
+        onOpenChange={setRediarizeConfirmOpen}
+        title="Переразделить спикеров?"
+        description="Разметка спикеров будет пересчитана заново без повторной расшифровки текста. Несохранённые в базе голосов имена могут быть заменены."
+        confirmLabel="Переразделить"
+        pending={rediarizeMut.isPending}
+        onConfirm={() => rediarizeMut.mutate()}
+      />
+
+      <ConfirmDialog
+        open={resummaryConfirmOpen}
+        onOpenChange={setResummaryConfirmOpen}
+        title="Пересобрать итоги встречи?"
+        description="Текущий текст итогов будет заменён новым вариантом от ИИ. Файлы, уже выгруженные в базу знаний, не изменятся до повторной выгрузки."
+        confirmLabel="Пересобрать итоги"
+        pending={summaryMut.isPending}
+        onConfirm={() => summaryMut.mutate()}
       />
 
       <ConfirmDialog

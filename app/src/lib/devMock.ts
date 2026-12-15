@@ -28,12 +28,28 @@ const isoDaysAgo = (days: number, hh = 14, mm = 30) => {
   return d.toISOString();
 };
 
+const devParams =
+  typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+const devThemeParam = devParams?.get("theme");
+const devAuroraParam = devParams?.get("aurora");
+const devMotionParam = devParams?.get("motion");
+
 let settings: Settings = {
   version: 1,
   ui: {
-    theme: "dark",
-    aurora: "blue",
-    motion: true,
+    theme:
+      devThemeParam === "light" || devThemeParam === "dark" || devThemeParam === "system"
+        ? devThemeParam
+        : "dark",
+    aurora:
+      devAuroraParam === "blue" ||
+      devAuroraParam === "violet" ||
+      devAuroraParam === "green" ||
+      devAuroraParam === "red" ||
+      devAuroraParam === "amber"
+        ? devAuroraParam
+        : "blue",
+    motion: devMotionParam === "off" ? false : true,
     autostart: true,
     terms_accepted: "2026-12-01",
     wizard_completed: true,
@@ -269,6 +285,23 @@ let ownerVoice: OwnerVoiceStatus = {
   updated_at: isoDaysAgo(0, 12, 0),
 };
 let hudPinned = true;
+let mockRecordingState: RecordingSnapshot = {
+  active: false,
+  id: null,
+  folder: null,
+  title: null,
+  elapsed_s: 0,
+  mic_level: 0.25,
+  sys_level: 0.4,
+  mic_ok: true,
+  sys_ok: true,
+  mic_device: "MacBook Pro Microphone",
+  sys_source: "process_tap",
+  temporary: false,
+  auto_started: false,
+  call_app: null,
+  warnings: [],
+};
 
 function buildDetail(id: string): RecordingDetail {
   const summary = recordings.find((r) => r.id === id) ?? recordings[0];
@@ -489,6 +522,47 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return undefined as T;
     }
 
+    case "sync_library":
+      return {
+        total_recordings: recordings.length,
+        transcribed_count: recordings.filter((r) => r.has_transcript).length,
+        total_duration_s: recordings.reduce((acc, r) => acc + r.duration_s, 0),
+        voices_count: voices.length,
+        categories: ["demo", "standup", "one_on_one", "meeting", "personal"],
+        speakers: voices.map((v) => v.name),
+        indexed_in_ms: 8,
+      } as T;
+
+    case "export_to_kb": {
+      const id = String(args?.id ?? "");
+      const target = recordings.find((r) => r.id === id);
+      const exportDir = `/Users/ndrsvh/Vaults/Work/20 Meetings/${target?.title ?? id}`;
+      recordings = recordings.map((r) =>
+        r.id === id ? { ...r, kb_export_path: exportDir } : r,
+      );
+      return {
+        export_dir: exportDir,
+        written_files: ["Транскрипт.md", "Итоги.md"],
+        skipped_modified: [],
+        renamed_from: null,
+      } as T;
+    }
+
+    case "merge_recordings": {
+      const ids = (args?.ids as string[]) ?? [];
+      const first = recordings.find((r) => ids.includes(r.id)) ?? recordings[0];
+      const merged: RecordingSummary = {
+        ...first,
+        id: `merged-${Date.now()}`,
+        title: String(args?.title ?? `${first.title} (объединено)`),
+        duration_s: recordings
+          .filter((r) => ids.includes(r.id))
+          .reduce((acc, r) => acc + r.duration_s, 0),
+      };
+      recordings = [merged, ...recordings.filter((r) => !ids.includes(r.id))];
+      return merged as T;
+    }
+
     case "list_voices":
       return voices as T;
 
@@ -617,23 +691,55 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       } as AudioPermissions as T;
 
     case "get_recording_status":
-      return {
-        active: false,
-        id: null,
-        folder: null,
-        title: null,
-        elapsed_s: 0,
-        mic_level: 0.25,
-        sys_level: 0.4,
+      return mockRecordingState as T;
+
+    case "start_recording": {
+      const title = (args?.title as string | null) ?? null;
+      const temporary = Boolean(args?.temporary);
+      mockRecordingState = {
+        ...mockRecordingState,
+        active: true,
+        id: `rec-${Date.now()}`,
+        title,
+        temporary,
+        elapsed_s: 12,
+        mic_level: 0.42,
+        sys_level: 0.58,
         mic_ok: true,
         sys_ok: true,
-        mic_device: "MacBook Pro Microphone",
-        sys_source: "process_tap",
-        temporary: false,
-        auto_started: false,
-        call_app: null,
         warnings: [],
-      } as RecordingSnapshot as T;
+      };
+      return mockRecordingState as T;
+    }
+
+    case "set_recording_title": {
+      mockRecordingState = {
+        ...mockRecordingState,
+        title: (args?.title as string | null) ?? null,
+      };
+      return mockRecordingState as T;
+    }
+
+    case "stop_recording": {
+      const discard = Boolean(args?.discard);
+      const id = mockRecordingState.id ?? `rec-${Date.now()}`;
+      mockRecordingState = {
+        ...mockRecordingState,
+        active: false,
+        id: null,
+        title: null,
+        temporary: false,
+        elapsed_s: 0,
+      };
+      return {
+        id,
+        folder: `/Users/ndrsvh/MeetSync/recordings/${id}`,
+        duration_s: 12,
+        has_mic: true,
+        has_sys: true,
+        discarded: discard,
+      } as T;
+    }
 
     case "get_watcher_status":
       return {
@@ -682,6 +788,25 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return liveSegments as T;
     case "get_live_chat":
       return chatEntries as T;
+    case "clear_assistant_chat":
+    case "clear_live_chat":
+      chatEntries = [];
+      return undefined as T;
+    case "rediarize_recording":
+      return {
+        id: `job-${Date.now()}`,
+        recording_id: String(args?.id ?? ""),
+        kind: "rediarize",
+        status: "running",
+        stage: "diarize",
+        percent: 35,
+        message: "Разделение спикеров",
+        error: null,
+      } as T;
+    case "split_recording_speaker": {
+      const name = String(args?.speakerName ?? "Спикер");
+      return { name_a: `${name} A`, name_b: `${name} B`, moved: 4 } as T;
+    }
     case "ask_live_assistant":
     case "ask_assistant": {
       const msg = String(args?.message ?? "");

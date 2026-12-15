@@ -5,6 +5,9 @@ export type AppSection = "recordings" | "voices" | "settings";
 export type CardTab = "transcript" | "summary" | "assistant";
 export type TrackMode = "both" | "sys" | "mic";
 export type PeriodFilter = "all" | "today" | "7d" | "30d";
+export type HasFilter = "summary" | "analysis" | "transcript" | "no_transcript" | "kb";
+export type DurationFilter = "all" | "short" | "medium" | "long";
+export const NO_GROUP_FILTER = "__none__";
 export type SettingsSection =
   | "general"
   | "audio"
@@ -13,6 +16,12 @@ export type SettingsSection =
   | "export"
   | "system";
 
+export interface ToastNotice {
+  id: number;
+  kind: "info" | "success" | "error";
+  message: string;
+}
+
 interface UiStore {
   section: AppSection;
   selectedId: string | null;
@@ -20,6 +29,8 @@ interface UiStore {
   categoryFilter: string | null;
   groupFilter: string | null;
   periodFilter: PeriodFilter;
+  hasFilter: HasFilter | null;
+  durationFilter: DurationFilter;
   speakerFilter: string | null;
   commandPaletteOpen: boolean;
   cardTab: CardTab;
@@ -28,13 +39,17 @@ interface UiStore {
   transcriptSpeakerFilter: string | null;
   trackMode: TrackMode;
   settingsSection: SettingsSection;
+  toast: ToastNotice | null;
   setSection: (s: AppSection) => void;
   selectRecording: (id: string | null) => void;
   setSearchQuery: (q: string) => void;
   setCategoryFilter: (cat: string | null) => void;
   setGroupFilter: (grp: string | null) => void;
   setPeriodFilter: (p: PeriodFilter) => void;
+  setHasFilter: (h: HasFilter | null) => void;
+  setDurationFilter: (d: DurationFilter) => void;
   setSpeakerFilter: (spk: string | null) => void;
+  resetFilters: () => void;
   setCommandPaletteOpen: (open: boolean) => void;
   setCardTab: (tab: CardTab) => void;
   setOnlyImportant: (v: boolean) => void;
@@ -42,7 +57,11 @@ interface UiStore {
   setTranscriptSpeakerFilter: (s: string | null) => void;
   setTrackMode: (m: TrackMode) => void;
   setSettingsSection: (s: SettingsSection) => void;
+  showToast: (message: string, kind?: ToastNotice["kind"]) => void;
+  clearToast: () => void;
 }
+
+let toastSeq = 0;
 
 export const useUiStore = create<UiStore>((set) => ({
   section: "recordings",
@@ -51,6 +70,8 @@ export const useUiStore = create<UiStore>((set) => ({
   categoryFilter: null,
   groupFilter: null,
   periodFilter: "all",
+  hasFilter: null,
+  durationFilter: "all",
   speakerFilter: null,
   commandPaletteOpen: false,
   cardTab: "transcript",
@@ -59,6 +80,7 @@ export const useUiStore = create<UiStore>((set) => ({
   transcriptSpeakerFilter: null,
   trackMode: "both",
   settingsSection: "general",
+  toast: null,
   setSection: (section) => set({ section }),
   selectRecording: (selectedId) =>
     set({
@@ -70,7 +92,18 @@ export const useUiStore = create<UiStore>((set) => ({
   setCategoryFilter: (categoryFilter) => set({ categoryFilter }),
   setGroupFilter: (groupFilter) => set({ groupFilter }),
   setPeriodFilter: (periodFilter) => set({ periodFilter }),
+  setHasFilter: (hasFilter) => set({ hasFilter }),
+  setDurationFilter: (durationFilter) => set({ durationFilter }),
   setSpeakerFilter: (speakerFilter) => set({ speakerFilter }),
+  resetFilters: () =>
+    set({
+      categoryFilter: null,
+      groupFilter: null,
+      periodFilter: "all",
+      hasFilter: null,
+      durationFilter: "all",
+      speakerFilter: null,
+    }),
   setCommandPaletteOpen: (commandPaletteOpen) => set({ commandPaletteOpen }),
   setCardTab: (cardTab) => set({ cardTab }),
   setOnlyImportant: (onlyImportant) => set({ onlyImportant }),
@@ -79,6 +112,9 @@ export const useUiStore = create<UiStore>((set) => ({
     set({ transcriptSpeakerFilter }),
   setTrackMode: (trackMode) => set({ trackMode }),
   setSettingsSection: (settingsSection) => set({ settingsSection }),
+  showToast: (message, kind = "info") =>
+    set({ toast: { id: ++toastSeq, kind, message } }),
+  clearToast: () => set({ toast: null }),
 }));
 
 /** Внешний стор позиции плеера: обновляется ~10 раз/с без ререндера дерева App. */

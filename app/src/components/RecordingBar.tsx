@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
 import { ConfirmDialog } from "./ui/confirm-dialog";
+import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { AlertTriangle, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
@@ -26,7 +27,15 @@ export function RecordingBar({ onStopped }: Props) {
     if (busy) return;
     setBusy(true);
     try {
+      if (!discard) {
+        const trimmed = title.trim() || null;
+        if (trimmed !== (rec.title ?? null)) {
+          await api.setRecordingTitle(trimmed).catch(() => {});
+        }
+      }
       const finished = await api.stopRecording(discard);
+      const snap = await api.getRecordingStatus().catch(() => null);
+      if (snap) useRecordingStore.getState().setRecording(snap);
       onStopped(finished.discarded ? null : finished.id);
     } finally {
       setBusy(false);
@@ -60,6 +69,12 @@ export function RecordingBar({ onStopped }: Props) {
           className="min-w-[140px] max-w-xs flex-1 rounded-lg bg-surface/80 px-2.5 py-1 text-xs text-foreground outline-none ring-1 ring-border/40 focus:ring-2 focus:ring-accent/50"
         />
 
+        {rec.temporary && (
+          <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+            Временная
+          </span>
+        )}
+
         {rec.auto_started && rec.call_app && (
           <span className="hidden rounded-full bg-surface px-2 py-0.5 text-[11px] text-muted sm:inline-block">
             Автозапись: {rec.call_app}
@@ -83,13 +98,19 @@ export function RecordingBar({ onStopped }: Props) {
         />
 
         {rec.warnings.length > 0 && (
-          <span
-            title={rec.warnings.join("\n")}
-            className="flex items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300"
-          >
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-            <span className="max-w-[180px] truncate">{rec.warnings[0]}</span>
-          </span>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <span className="flex cursor-default items-center gap-1 rounded-lg bg-amber-500/15 px-2 py-1 text-[11px] text-amber-700 dark:text-amber-300">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span className="max-w-[180px] truncate">{rec.warnings[0]}</span>
+              </span>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-xs space-y-1">
+              {rec.warnings.map((w, i) => (
+                <div key={i}>{w}</div>
+              ))}
+            </TooltipContent>
+          </Tooltip>
         )}
 
         <div className="flex items-center gap-1.5">
@@ -112,17 +133,23 @@ export function RecordingBar({ onStopped }: Props) {
             <Square className="h-3 w-3 fill-current" />
             Остановить
           </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            disabled={busy}
-            aria-label="Удалить без сохранения"
-            title="Остановить и удалить запись без сохранения"
-            onClick={() => setDiscardOpen(true)}
-            className="h-7 w-7 rounded-lg text-muted hover:text-rose-500"
-          >
-            <Trash2 className="h-3.5 w-3.5" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                disabled={busy}
+                aria-label="Удалить без сохранения"
+                onClick={() => setDiscardOpen(true)}
+                className="h-7 w-7 rounded-lg text-muted hover:text-rose-500"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">
+              Остановить и удалить запись без сохранения
+            </TooltipContent>
+          </Tooltip>
         </div>
       </div>
 
@@ -153,17 +180,24 @@ function LevelPill({
 }) {
   const pct = Math.min(100, Math.max(4, Math.round(level * 100)));
   return (
-    <div className="hidden items-center gap-1.5 md:flex" title={`${label}: ${ok ? "активен" : "нет сигнала"}`}>
-      <span className={ok ? "text-foreground/80" : "text-muted/50"}>{icon}</span>
-      <span className="text-[11px] text-muted">{label}</span>
-      <div className="h-1.5 w-14 overflow-hidden rounded-full bg-surface-secondary">
-        <div
-          className={`h-full rounded-full transition-[width] duration-75 ${
-            ok ? "bg-emerald-500" : "bg-muted/40"
-          }`}
-          style={{ width: `${ok ? pct : 0}%` }}
-        />
-      </div>
-    </div>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <div className="hidden cursor-default items-center gap-1.5 md:flex">
+          <span className={ok ? "text-foreground/80" : "text-muted/50"}>{icon}</span>
+          <span className="text-[11px] text-muted">{label}</span>
+          <div className="h-1.5 w-14 overflow-hidden rounded-full bg-surface-secondary">
+            <div
+              className={`h-full rounded-full transition-[width] duration-75 ${
+                ok ? "bg-emerald-500" : "bg-muted/40"
+              }`}
+              style={{ width: `${ok ? pct : 0}%` }}
+            />
+          </div>
+        </div>
+      </TooltipTrigger>
+      <TooltipContent side="bottom">
+        {label}: {ok ? "сигнал активен" : "нет сигнала"}
+      </TooltipContent>
+    </Tooltip>
   );
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -45,6 +45,10 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
     mutationFn: api.downloadDefaultModels,
   });
 
+  useEffect(() => {
+    if (open) setStep(1);
+  }, [open]);
+
   if (!open) return null;
 
   const requiredModels = models.filter((m) => m.required);
@@ -53,12 +57,12 @@ export function FirstRunWizard({ open, isMac, onFinish }: Props) {
   const activeDownloads = Object.values(downloads);
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm">
+    <div className="meet-fade-in fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6 backdrop-blur-sm">
       <div
         role="dialog"
         aria-modal="true"
         aria-label="Первичная настройка Meet"
-        className="w-full max-w-lg overflow-hidden rounded-3xl border border-border/80 bg-surface shadow-2xl"
+        className="meet-popover w-full max-w-lg overflow-hidden rounded-3xl border border-border/80 bg-surface shadow-2xl"
       >
         {/* Прогресс из 3 шагов */}
         <div className="flex items-center justify-between border-b border-separator/70 px-6 py-4">

@@ -1,7 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   ChevronRight,
+  ExternalLink,
   GitMerge,
   Mic,
   MoreHorizontal,
@@ -17,10 +21,12 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
 import { SelectField } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   formatDateTime,
   formatShortDuration,
@@ -34,6 +40,21 @@ interface Props {
   isMac: boolean;
 }
 
+type SortField = "name" | "meetings" | "samples";
+type SortDir = "asc" | "desc";
+
+const PANE_WIDTH_KEY = "meet.voices.pane.width";
+
+function loadInitialPaneWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(PANE_WIDTH_KEY));
+    if (Number.isFinite(v) && v >= 300 && v <= 560) return v;
+  } catch {
+    // ignore
+  }
+  return 360;
+}
+
 function pluralPeople(n: number): string {
   const mod10 = n % 10;
   const mod100 = n % 100;
@@ -42,14 +63,29 @@ function pluralPeople(n: number): string {
   return "человек";
 }
 
+function formatLastDate(raw: string | null): string | null {
+  if (!raw) return null;
+  const d = new Date(raw);
+  if (Number.isNaN(d.getTime())) return raw;
+  return new Intl.DateTimeFormat("ru-RU", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  }).format(d);
+}
+
 /**
  * Экран «Голоса» (1-в-1 структура VoicesPane + MyVoice + PersonCard из 0.6.8 на shadcn/ui):
- * центрированная колонка (шапка, блок «Мой голос», таблица людей) и правая панель человека.
+ * центрированная колонка (шапка, блок «Мой голос», сортируемая таблица людей) и правая панель с ресайзом.
  */
 export function VoicesView({ isMac }: Props) {
   const qc = useQueryClient();
   const selectRecording = useUiStore((s) => s.selectRecording);
   const setSection = useUiStore((s) => s.setSection);
+  const setSpeakerFilter = useUiStore((s) => s.setSpeakerFilter);
+  const resetFilters = useUiStore((s) => s.resetFilters);
+  const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
+  const showToast = useUiStore((s) => s.showToast);
 
   const { data: voices = [], isLoading } = useQuery({
     queryKey: ["voices"],
@@ -68,15 +104,23 @@ export function VoicesView({ isMac }: Props) {
   });
 
   const [filter, setFilter] = useState("");
+  const [sortField, setSortField] = useState<SortField>("samples");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const [focusNameSignal, setFocusNameSignal] = useState(0);
+  const [focusMergeSignal, setFocusMergeSignal] = useState(0);
   const [ownerErr, setOwnerErr] = useState<string | null>(null);
+  const [enrollSecondsLeft, setEnrollSecondsLeft] = useState<number | null>(null);
   const [resetOwnerOpen, setResetOwnerOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [mergeConfirm, setMergeConfirm] = useState<{ from: string; to: string } | null>(
     null,
   );
   const [cardError, setCardError] = useState<string | null>(null);
+  const [paneWidth, setPaneWidth] = useState<number>(loadInitialPaneWidth);
+  const [resizingPane, setResizingPane] = useState(false);
+  const paneWidthRef = useRef(paneWidth);
+  paneWidthRef.current = paneWidth;
 
   const meetingsCountBySpeaker = useMemo(() => {
     const map = new Map<string, number>();
@@ -90,13 +134,32 @@ export function VoicesView({ isMac }: Props) {
 
   const visibleVoices = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    if (!q) return voices;
-    return voices.filter(
-      (v) =>
-        v.name.toLowerCase().includes(q) ||
-        (v.role ?? "").toLowerCase().includes(q),
-    );
-  }, [filter, voices]);
+    const base = !q
+      ? [...voices]
+      : voices.filter(
+          (v) =>
+            v.name.toLowerCase().includes(q) ||
+            (v.role ?? "").toLowerCase().includes(q),
+        );
+
+    const mul = sortDir === "asc" ? 1 : -1;
+    base.sort((a, b) => {
+      if (sortField === "name") {
+        return a.name.localeCompare(b.name, "ru") * mul;
+      }
+      if (sortField === "meetings") {
+        const ma = meetingsCountBySpeaker.get(a.name) ?? 0;
+        const mb = meetingsCountBySpeaker.get(b.name) ?? 0;
+        if (ma !== mb) return (ma - mb) * mul;
+        return a.name.localeCompare(b.name, "ru");
+      }
+      if (a.sample_count !== b.sample_count) {
+        return (a.sample_count - b.sample_count) * mul;
+      }
+      return a.name.localeCompare(b.name, "ru");
+    });
+    return base;
+  }, [filter, meetingsCountBySpeaker, sortDir, sortField, voices]);
 
   const selectedPerson = useMemo(
     () => voices.find((v) => v.name === selectedName) ?? null,
@@ -114,9 +177,26 @@ export function VoicesView({ isMac }: Props) {
       setOwnerErr(null);
       qc.invalidateQueries({ queryKey: ["owner-voice"] });
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast("Образец вашего голоса сохранён", "success");
     },
-    onError: (err) => setOwnerErr(String(err)),
+    onError: (err) => {
+      setOwnerErr(String(err));
+      showToast(`Не удалось записать голос: ${String(err)}`, "error");
+    },
   });
+
+  // Живой обратный отсчёт 5 секунд во время записи образца «Мой голос»
+  useEffect(() => {
+    if (!enrollOwnerMut.isPending) {
+      setEnrollSecondsLeft(null);
+      return;
+    }
+    setEnrollSecondsLeft(5);
+    const id = window.setInterval(() => {
+      setEnrollSecondsLeft((prev) => (prev !== null && prev > 1 ? prev - 1 : 1));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [enrollOwnerMut.isPending]);
 
   const deleteOwnerMut = useMutation({
     mutationFn: () => api.deleteOwnerVoice(),
@@ -125,6 +205,7 @@ export function VoicesView({ isMac }: Props) {
       setResetOwnerOpen(false);
       qc.invalidateQueries({ queryKey: ["owner-voice"] });
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast("Образец вашего голоса удалён", "success");
     },
     onError: (err) => setOwnerErr(String(err)),
   });
@@ -138,6 +219,7 @@ export function VoicesView({ isMac }: Props) {
         setSelectedName(vars.newName);
       }
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast(`Профиль переименован в «${vars.newName}»`, "success");
     },
     onError: (err) => setCardError(String(err)),
   });
@@ -160,6 +242,7 @@ export function VoicesView({ isMac }: Props) {
       setMergeConfirm(null);
       setSelectedName(vars.to);
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast(`Голоса «${vars.from}» и «${vars.to}» объединены`, "success");
     },
     onError: (err) => {
       setMergeConfirm(null);
@@ -173,20 +256,121 @@ export function VoicesView({ isMac }: Props) {
       setDeleteTarget(null);
       if (selectedName === name) setSelectedName(null);
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast(`Голос «${name}» удалён`, "success");
     },
     onError: (err) => setCardError(String(err)),
   });
 
-  const openPerson = (name: string, focusName = false) => {
+  // Перетаскивание левой границы правой панели человека (PaneResizer)
+  useEffect(() => {
+    if (!resizingPane) return;
+    const onMove = (e: MouseEvent) => {
+      const next = Math.min(560, Math.max(300, Math.round(window.innerWidth - e.clientX)));
+      paneWidthRef.current = next;
+      setPaneWidth(next);
+    };
+    const onUp = () => {
+      setResizingPane(false);
+      try {
+        localStorage.setItem(PANE_WIDTH_KEY, String(paneWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [resizingPane]);
+
+  const anyDialogOpen =
+    commandPaletteOpen ||
+    resetOwnerOpen ||
+    Boolean(deleteTarget) ||
+    Boolean(mergeConfirm);
+
+  // Клавиатурная навигация ↑/↓ по таблице и Esc для закрытия правой панели
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (anyDialogOpen) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === "Escape" && selectedName) {
+        e.preventDefault();
+        setSelectedName(null);
+        return;
+      }
+
+      if (visibleVoices.length === 0) return;
+
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        const cur = visibleVoices.findIndex((v) => v.name === selectedName);
+        const next = cur < visibleVoices.length - 1 ? cur + 1 : 0;
+        setSelectedName(visibleVoices[next].name);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        const cur = visibleVoices.findIndex((v) => v.name === selectedName);
+        const prev = cur > 0 ? cur - 1 : visibleVoices.length - 1;
+        setSelectedName(visibleVoices[prev].name);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [anyDialogOpen, selectedName, visibleVoices]);
+
+  const toggleSort = (field: SortField) => {
+    if (sortField === field) {
+      setSortDir((d) => (d === "asc" ? "desc" : "asc"));
+    } else {
+      setSortField(field);
+      setSortDir(field === "name" ? "asc" : "desc");
+    }
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (sortField !== field) {
+      return <ArrowUpDown className="h-3 w-3 opacity-45" />;
+    }
+    return sortDir === "asc" ? (
+      <ArrowUp className="h-3 w-3 text-accent" />
+    ) : (
+      <ArrowDown className="h-3 w-3 text-accent" />
+    );
+  };
+
+  const openPerson = (name: string, intent?: "rename" | "merge") => {
     setCardError(null);
     setSelectedName(name);
-    if (focusName) {
+    if (intent === "rename") {
       setFocusNameSignal((n) => n + 1);
+    } else if (intent === "merge") {
+      setFocusMergeSignal((n) => n + 1);
     }
   };
 
   const openRecording = (id: string) => {
     selectRecording(id);
+    setSection("recordings");
+  };
+
+  const openAllMeetingsForPerson = (name: string) => {
+    resetFilters();
+    setSpeakerFilter(name);
+    selectRecording(null);
     setSection("recordings");
   };
 
@@ -196,7 +380,7 @@ export function VoicesView({ isMac }: Props) {
   return (
     <div className="relative flex h-full min-w-0 flex-1 overflow-hidden bg-background">
       {/* Основная колонка (до 960px по центру — как VoicesPane в 0.6.8) */}
-      <main className="flex h-full min-w-0 flex-1 flex-col overflow-y-auto">
+      <main className="meet-panel-enter flex h-full min-w-0 flex-1 flex-col overflow-y-auto">
         <div
           data-tauri-drag-region
           className={`mx-auto flex w-full max-w-4xl flex-col gap-5 px-8 pb-10 ${
@@ -243,84 +427,100 @@ export function VoicesView({ isMac }: Props) {
           {/* Карточка «Мой голос» (1-в-1 MyVoice из 0.6.8 на shadcn/ui) */}
           <section
             aria-label="Мой голос"
-            className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-border/75 bg-surface px-5 py-4 shadow-2xs"
+            className="flex flex-col gap-3 rounded-2xl border border-border/75 bg-surface px-5 py-4 shadow-2xs"
           >
-            <div className="flex min-w-0 flex-1 items-center gap-3.5">
-              <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/15 text-xs font-semibold text-accent">
-                Вы
-              </span>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-sm font-semibold text-foreground">
-                    Мой голос
-                  </span>
-                  <span
-                    className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                      ownerEnrolled
-                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                        : "bg-surface-secondary text-muted"
-                    }`}
-                  >
-                    {ownerEnrolled ? "Записан" : "Не записан"}
-                  </span>
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex min-w-0 flex-1 items-center gap-3.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-accent/15 text-xs font-semibold text-accent">
+                  Вы
+                </span>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-foreground">
+                      Мой голос
+                    </span>
+                    <span
+                      className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                        ownerEnrolled
+                          ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                          : "bg-surface-secondary text-muted"
+                      }`}
+                    >
+                      {ownerEnrolled ? "Записан" : "Не записан"}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs leading-relaxed text-muted">
+                    {ownerErr ? (
+                      <span className="text-danger">{ownerErr}</span>
+                    ) : ownerEnrolled ? (
+                      `Образцов: ${ownerSamples}. Meet отличает ваш голос от людей рядом. Хранится только отпечаток голоса.`
+                    ) : (
+                      "Запишите образец (5 сек), чтобы Meet надёжно отличал ваш голос от людей рядом. Хранится только отпечаток голоса."
+                    )}
+                  </p>
                 </div>
-                <p className="mt-0.5 text-xs leading-relaxed text-muted">
-                  {ownerErr ? (
-                    <span className="text-danger">{ownerErr}</span>
-                  ) : ownerEnrolled ? (
-                    `Образцов: ${ownerSamples}. Meet отличает ваш голос от людей рядом. Хранится только отпечаток голоса.`
+              </div>
+
+              <div className="flex shrink-0 items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant={ownerEnrolled ? "outline" : "default"}
+                  disabled={enrollOwnerMut.isPending}
+                  className="h-8 gap-1.5 rounded-lg px-3.5 text-xs"
+                  onClick={() => enrollOwnerMut.mutate()}
+                >
+                  {enrollOwnerMut.isPending ? (
+                    <>
+                      <Spinner size="sm" />
+                      Слушаю: {enrollSecondsLeft ?? 5} с…
+                    </>
                   ) : (
-                    "Запишите образец (5 сек), чтобы Meet надёжно отличал ваш голос от людей рядом. Хранится только отпечаток голоса."
+                    <>
+                      <Mic className="h-3.5 w-3.5" />
+                      {ownerEnrolled ? "Перезаписать" : "Записать"}
+                    </>
                   )}
-                </p>
+                </Button>
+
+                {ownerEnrolled && (
+                  <DropdownMenu>
+                    <DropdownMenuTrigger asChild>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="Ещё: мой голос"
+                        className="h-8 w-8 rounded-lg text-muted hover:text-foreground"
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </Button>
+                    </DropdownMenuTrigger>
+                    <DropdownMenuContent align="end" className="w-48">
+                      <DropdownMenuItem
+                        destructive
+                        onSelect={() => setResetOwnerOpen(true)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                        Удалить образец…
+                      </DropdownMenuItem>
+                    </DropdownMenuContent>
+                  </DropdownMenu>
+                )}
               </div>
             </div>
 
-            <div className="flex shrink-0 items-center gap-1.5">
-              <Button
-                size="sm"
-                variant={ownerEnrolled ? "outline" : "default"}
-                disabled={enrollOwnerMut.isPending}
-                className="h-8 gap-1.5 rounded-lg px-3.5 text-xs"
-                onClick={() => enrollOwnerMut.mutate()}
-              >
-                {enrollOwnerMut.isPending ? (
-                  <>
-                    <Spinner size="sm" />
-                    Слушаю 5 сек…
-                  </>
-                ) : (
-                  <>
-                    <Mic className="h-3.5 w-3.5" />
-                    {ownerEnrolled ? "Перезаписать" : "Записать"}
-                  </>
-                )}
-              </Button>
-
-              {ownerEnrolled && (
-                <DropdownMenu>
-                  <DropdownMenuTrigger asChild>
-                    <Button
-                      size="icon-sm"
-                      variant="ghost"
-                      aria-label="Ещё: мой голос"
-                      className="h-8 w-8 rounded-lg text-muted hover:text-foreground"
-                    >
-                      <MoreHorizontal className="h-4 w-4" />
-                    </Button>
-                  </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-48">
-                    <DropdownMenuItem
-                      destructive
-                      onSelect={() => setResetOwnerOpen(true)}
-                    >
-                      <Trash2 className="h-3.5 w-3.5" />
-                      Удалить образец…
-                    </DropdownMenuItem>
-                  </DropdownMenuContent>
-                </DropdownMenu>
-              )}
-            </div>
+            {enrollOwnerMut.isPending && enrollSecondsLeft !== null && (
+              <div className="space-y-1">
+                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-700"
+                    style={{ width: `${Math.min(100, ((6 - enrollSecondsLeft) / 5) * 100)}%` }}
+                  />
+                </div>
+                <p className="text-[11px] text-muted">
+                  Говорите обычным голосом в микрофон, пока идёт запись образца…
+                </p>
+              </div>
+            )}
           </section>
 
           {/* Таблица людей (1-в-1 VoicesPane из 0.6.8 на shadcn/ui) */}
@@ -337,19 +537,56 @@ export function VoicesView({ isMac }: Props) {
               </p>
             </div>
           ) : visibleVoices.length === 0 ? (
-            <p className="py-10 text-center text-xs text-muted">
-              Никого не нашлось ни по имени, ни по полю «Кто это»
-            </p>
+            <div className="flex flex-col items-center gap-2.5 py-10 text-center">
+              <p className="text-xs text-muted">
+                Никого не нашлось ни по имени, ни по полю «Кто это»
+              </p>
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-7 rounded-lg px-3 text-xs"
+                onClick={() => setFilter("")}
+              >
+                Сбросить поиск
+              </Button>
+            </div>
           ) : (
             <div className="overflow-hidden rounded-2xl border border-border/75 bg-surface shadow-2xs">
               <div className="overflow-x-auto">
                 <table className="w-full border-collapse text-left text-xs">
                   <thead>
                     <tr className="border-b border-separator/75 bg-surface-secondary/50 text-[11px] font-semibold text-muted">
-                      <th className="px-4 py-2.5">Человек</th>
+                      <th className="px-4 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort("name")}
+                          className="inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                        >
+                          Человек
+                          {renderSortIcon("name")}
+                        </button>
+                      </th>
                       <th className="px-3 py-2.5">Кто это</th>
-                      <th className="px-3 py-2.5 text-right">Встреч</th>
-                      <th className="px-3 py-2.5 text-right">Образцов</th>
+                      <th className="px-3 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort("meetings")}
+                          className="inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                        >
+                          Встреч
+                          {renderSortIcon("meetings")}
+                        </button>
+                      </th>
+                      <th className="px-3 py-2.5 text-right">
+                        <button
+                          type="button"
+                          onClick={() => toggleSort("samples")}
+                          className="inline-flex items-center gap-1 transition-colors hover:text-foreground"
+                        >
+                          Образцов
+                          {renderSortIcon("samples")}
+                        </button>
+                      </th>
                       <th className="w-1 px-2 py-2.5">
                         <span className="sr-only">Действия</span>
                       </th>
@@ -402,7 +639,7 @@ export function VoicesView({ isMac }: Props) {
                                 size="sm"
                                 variant="ghost"
                                 className="h-7 rounded-lg px-2 text-[11.5px] text-muted hover:text-foreground"
-                                onClick={() => openPerson(v.name, true)}
+                                onClick={() => openPerson(v.name, "rename")}
                               >
                                 Переименовать
                               </Button>
@@ -417,13 +654,22 @@ export function VoicesView({ isMac }: Props) {
                                     <MoreHorizontal className="h-3.5 w-3.5" />
                                   </Button>
                                 </DropdownMenuTrigger>
-                                <DropdownMenuContent align="end" className="w-44">
+                                <DropdownMenuContent align="end" className="w-48">
                                   <DropdownMenuItem
-                                    onSelect={() => openPerson(v.name, true)}
+                                    onSelect={() => openPerson(v.name, "rename")}
                                   >
                                     <Pencil className="h-3.5 w-3.5 text-muted" />
                                     Переименовать
                                   </DropdownMenuItem>
+                                  {voices.length > 1 && (
+                                    <DropdownMenuItem
+                                      onSelect={() => openPerson(v.name, "merge")}
+                                    >
+                                      <GitMerge className="h-3.5 w-3.5 text-muted" />
+                                      Объединить с…
+                                    </DropdownMenuItem>
+                                  )}
+                                  <DropdownMenuSeparator />
                                   <DropdownMenuItem
                                     destructive
                                     onSelect={() => setDeleteTarget(v.name)}
@@ -446,13 +692,17 @@ export function VoicesView({ isMac }: Props) {
         </div>
       </main>
 
-      {/* Правая панель человека (1-в-1 PersonCard из 0.6.8 на shadcn/ui) */}
+      {/* Правая панель человека (1-в-1 PersonCard из 0.6.8 на shadcn/ui с ресайзом) */}
       {selectedPerson && (
         <PersonDetailPane
           person={selectedPerson}
           others={voices.filter((v) => v.name !== selectedPerson.name)}
           recordings={personRecordings}
+          width={paneWidth}
+          resizing={resizingPane}
+          onStartResize={() => setResizingPane(true)}
           focusNameSignal={focusNameSignal}
+          focusMergeSignal={focusMergeSignal}
           error={cardError}
           busy={renameMut.isPending || roleMut.isPending || mergeMut.isPending}
           onClose={() => setSelectedName(null)}
@@ -467,6 +717,7 @@ export function VoicesView({ isMac }: Props) {
           }
           onDeleteRequest={() => setDeleteTarget(selectedPerson.name)}
           onOpenRecording={openRecording}
+          onOpenAllMeetings={() => openAllMeetingsForPerson(selectedPerson.name)}
         />
       )}
 
@@ -522,7 +773,11 @@ interface PersonDetailPaneProps {
     started_at: string;
     duration_s: number;
   }[];
+  width: number;
+  resizing: boolean;
+  onStartResize: () => void;
   focusNameSignal: number;
+  focusMergeSignal: number;
   error: string | null;
   busy: boolean;
   onClose: () => void;
@@ -531,13 +786,18 @@ interface PersonDetailPaneProps {
   onMergeRequest: (targetName: string) => void;
   onDeleteRequest: () => void;
   onOpenRecording: (id: string) => void;
+  onOpenAllMeetings: () => void;
 }
 
 function PersonDetailPane({
   person,
   others,
   recordings,
+  width,
+  resizing,
+  onStartResize,
   focusNameSignal,
+  focusMergeSignal,
   error,
   busy,
   onClose,
@@ -546,16 +806,25 @@ function PersonDetailPane({
   onMergeRequest,
   onDeleteRequest,
   onOpenRecording,
+  onOpenAllMeetings,
 }: PersonDetailPaneProps) {
   const [nameDraft, setNameDraft] = useState(person.name);
   const [roleDraft, setRoleDraft] = useState(person.role ?? "");
   const [roleSaved, setRoleSaved] = useState(false);
+  const [showAllMeetings, setShowAllMeetings] = useState(false);
+  const [mergeSelectKey, setMergeSelectKey] = useState(0);
   const nameRef = useRef<HTMLInputElement>(null);
+  const mergeBoxRef = useRef<HTMLDivElement>(null);
+  const nameCancelledRef = useRef(false);
+  const roleCancelledRef = useRef(false);
 
   useEffect(() => {
     setNameDraft(person.name);
     setRoleDraft(person.role ?? "");
     setRoleSaved(false);
+    setShowAllMeetings(false);
+    nameCancelledRef.current = false;
+    roleCancelledRef.current = false;
   }, [person.name, person.role]);
 
   useEffect(() => {
@@ -565,7 +834,22 @@ function PersonDetailPane({
     }
   }, [focusNameSignal]);
 
+  useEffect(() => {
+    if (focusMergeSignal > 0) {
+      const btn = mergeBoxRef.current?.querySelector<HTMLButtonElement>(
+        'button[role="combobox"]',
+      );
+      btn?.focus();
+      btn?.scrollIntoView({ block: "nearest" });
+    }
+  }, [focusMergeSignal]);
+
   const commitName = () => {
+    if (nameCancelledRef.current) {
+      nameCancelledRef.current = false;
+      setNameDraft(person.name);
+      return;
+    }
     const clean = nameDraft.trim();
     if (!clean) {
       setNameDraft(person.name);
@@ -577,6 +861,11 @@ function PersonDetailPane({
   };
 
   const commitRole = () => {
+    if (roleCancelledRef.current) {
+      roleCancelledRef.current = false;
+      setRoleDraft(person.role ?? "");
+      return;
+    }
     const clean = roleDraft.trim();
     if (clean !== (person.role ?? "")) {
       onSaveRole(clean);
@@ -584,8 +873,34 @@ function PersonDetailPane({
     }
   };
 
+  const lastDateLabel = formatLastDate(person.last_date);
+  const shownRecordings = showAllMeetings ? recordings : recordings.slice(0, 12);
+
   return (
-    <aside className="meet-drawer-enter absolute inset-y-0 right-0 z-20 flex h-full w-[340px] max-w-[90vw] shrink-0 flex-col border-l border-separator/80 bg-surface shadow-2xl xl:static xl:z-auto xl:bg-surface-secondary/35 xl:shadow-none">
+    <>
+      <div
+        aria-hidden="true"
+        onClick={onClose}
+        className="meet-fade-in fixed inset-0 z-10 bg-black/35 backdrop-blur-[1px] lg:hidden"
+      />
+      <aside
+        style={{ width: `${width}px` }}
+        className="meet-drawer-enter absolute inset-y-0 right-0 z-20 flex h-full max-w-[90vw] shrink-0 flex-col border-l border-separator/80 bg-surface shadow-2xl lg:static lg:z-auto lg:bg-surface-secondary/35 lg:shadow-none"
+      >
+      {/* Ручка изменения ширины панели */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Изменить ширину панели человека"
+        onMouseDown={(e) => {
+          e.preventDefault();
+          onStartResize();
+        }}
+        className={`absolute left-0 top-0 z-10 hidden h-full w-1.5 cursor-col-resize transition-colors lg:block ${
+          resizing ? "bg-accent/60" : "hover:bg-accent/35"
+        }`}
+      />
+
       {/* Шапка панели */}
       <div className="flex items-start gap-3 border-b border-separator/70 px-4 py-4">
         <span
@@ -603,8 +918,13 @@ function PersonDetailPane({
             onChange={(e) => setNameDraft(e.target.value)}
             onBlur={commitName}
             onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
-              if (e.key === "Escape") {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                nameCancelledRef.current = true;
                 setNameDraft(person.name);
                 e.currentTarget.blur();
               }
@@ -613,17 +933,22 @@ function PersonDetailPane({
           />
           <p className="mt-0.5 px-1.5 text-[11px] text-muted">
             Образцов: {person.sample_count}
-            {person.embedding_dim > 0 ? `, WeSpeaker ${person.embedding_dim}d` : ""}
+            {lastDateLabel ? `, обновлён ${lastDateLabel}` : ""}
           </p>
         </div>
-        <button
-          type="button"
-          onClick={onClose}
-          aria-label="Закрыть карточку человека"
-          className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-        >
-          <X className="h-4 w-4" />
-        </button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Закрыть карточку человека"
+              className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="left">Закрыть (Esc)</TooltipContent>
+        </Tooltip>
       </div>
 
       {/* Тело панели */}
@@ -653,8 +978,13 @@ function PersonDetailPane({
             }}
             onBlur={commitRole}
             onKeyDown={(e) => {
-              if (e.key === "Enter") e.currentTarget.blur();
-              if (e.key === "Escape") {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                e.currentTarget.blur();
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                roleCancelledRef.current = true;
                 setRoleDraft(person.role ?? "");
                 e.currentTarget.blur();
               }
@@ -671,56 +1001,87 @@ function PersonDetailPane({
 
         {/* Встречи с этим человеком */}
         <section className="space-y-2">
-          <div className="flex items-center justify-between">
-            <h3 className="text-[11.5px] font-semibold text-muted">Встречи</h3>
-            <span className="font-mono text-[11px] tabular-nums text-muted">
-              {recordings.length}
-            </span>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <h3 className="text-[11.5px] font-semibold text-muted">Встречи</h3>
+              <span className="font-mono text-[11px] tabular-nums text-muted">
+                {recordings.length}
+              </span>
+            </div>
+            {recordings.length > 0 && (
+              <button
+                type="button"
+                onClick={onOpenAllMeetings}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-accent transition-opacity hover:underline"
+              >
+                Открыть в списке
+                <ExternalLink className="h-3 w-3" />
+              </button>
+            )}
           </div>
           {recordings.length === 0 ? (
             <p className="rounded-xl border border-border/60 bg-surface/60 px-3 py-4 text-center text-xs text-muted">
               Пока нет встреч в загруженном списке
             </p>
           ) : (
-            <ul className="space-y-1.5">
-              {recordings.slice(0, 12).map((rec) => (
-                <li key={rec.id}>
-                  <button
-                    type="button"
-                    onClick={() => onOpenRecording(rec.id)}
-                    className="group flex w-full items-center justify-between gap-2 rounded-xl border border-border/60 bg-surface px-3 py-2 text-left transition-colors hover:border-accent/45 hover:bg-surface-secondary/50"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-xs font-medium text-foreground">
-                        {rec.title}
+            <>
+              <ul className="space-y-1.5">
+                {shownRecordings.map((rec) => (
+                  <li key={rec.id}>
+                    <button
+                      type="button"
+                      onClick={() => onOpenRecording(rec.id)}
+                      className="group flex w-full items-center justify-between gap-2 rounded-xl border border-border/60 bg-surface px-3 py-2 text-left transition-colors hover:border-accent/45 hover:bg-surface-secondary/50"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-foreground">
+                          {rec.title}
+                        </div>
+                        <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted">
+                          <span>{formatDateTime(rec.started_at)}</span>
+                          <span className="font-mono tabular-nums">
+                            {formatShortDuration(rec.duration_s)}
+                          </span>
+                        </div>
                       </div>
-                      <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted">
-                        <span>{formatDateTime(rec.started_at)}</span>
-                        <span className="font-mono tabular-nums">
-                          {formatShortDuration(rec.duration_s)}
-                        </span>
-                      </div>
-                    </div>
-                    <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
-                  </button>
-                </li>
-              ))}
-            </ul>
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
+                    </button>
+                  </li>
+                ))}
+              </ul>
+              {!showAllMeetings && recordings.length > 12 && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 w-full rounded-lg text-xs text-muted hover:text-foreground"
+                  onClick={() => setShowAllMeetings(true)}
+                >
+                  Показать все ({recordings.length})
+                </Button>
+              )}
+            </>
           )}
         </section>
       </div>
 
       {/* Нижняя зона: объединить с другим голосом + удалить */}
-      <div className="space-y-2 border-t border-separator/70 bg-surface px-4 py-3">
+      <div
+        ref={mergeBoxRef}
+        className="space-y-2 border-t border-separator/70 bg-surface px-4 py-3"
+      >
         {others.length > 0 && (
           <SelectField
+            key={mergeSelectKey}
             aria-label="Объединить с другим голосом"
             placeholder="Объединить с…"
             value=""
             disabled={busy}
             icon={<GitMerge className="h-3.5 w-3.5" />}
             onValueChange={(target) => {
-              if (target) onMergeRequest(target);
+              if (target) {
+                onMergeRequest(target);
+                setMergeSelectKey((k) => k + 1);
+              }
             }}
             options={others.map((o) => ({ value: o.name, label: o.name }))}
             className="w-full"
@@ -738,5 +1099,6 @@ function PersonDetailPane({
         </Button>
       </div>
     </aside>
+    </>
   );
 }

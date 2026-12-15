@@ -1,5 +1,31 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  BookOpen,
+  Check,
+  CheckCircle2,
+  CheckSquare,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Combine,
+  Filter,
+  FolderInput,
+  FolderOpen,
+  MoreHorizontal,
+  Pencil,
+  Plus,
+  Search,
+  Sparkles,
+  Tag,
+  Trash2,
+  Upload,
+  X,
+} from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
@@ -13,31 +39,7 @@ import {
 } from "../../components/ui/dropdown-menu";
 import { Kbd } from "../../components/ui/kbd";
 import { SelectField } from "../../components/ui/select";
-import { Spinner } from "../../components/ui/spinner";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useVirtualizer } from "@tanstack/react-virtual";
-import {
-  BookOpen,
-  Check,
-  CheckCircle2,
-  CheckSquare,
-  ChevronDown,
-  ChevronLeft,
-  ChevronRight,
-  Combine,
-  Filter,
-  FolderOpen,
-  MoreHorizontal,
-  Pencil,
-  Plus,
-  Search,
-  Sparkles,
-  Tag,
-  Trash2,
-  Upload,
-  X,
-} from "lucide-react";
-import { api } from "../../lib/ipc";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   CATEGORY_LABELS,
   categoryLabel,
@@ -45,11 +47,23 @@ import {
   formatShortDuration,
   speakerBadgeClass,
 } from "../../lib/format";
-import { useUiStore, type PeriodFilter } from "../../lib/store";
-import type { LibraryStats, RecordingSummary } from "../../lib/types";
+import { api } from "../../lib/ipc";
+import { useJobsStore } from "../../lib/jobsStore";
+import { useRecordingStore } from "../../lib/recordingStore";
+import { getRecordingBadge, recordingBadgeClass } from "../../lib/recordingStatus";
+import {
+  NO_GROUP_FILTER,
+  useUiStore,
+  type DurationFilter,
+  type HasFilter,
+  type PeriodFilter,
+} from "../../lib/store";
+import type { GroupDef, LibraryStats, RecordingSummary } from "../../lib/types";
+import { GroupDialog } from "./GroupDialog";
 
 interface Props {
   recordings: RecordingSummary[];
+  allRecordings: RecordingSummary[];
   loading: boolean;
   stats: LibraryStats | undefined;
   isMac: boolean;
@@ -74,8 +88,23 @@ const PERIOD_OPTIONS: { id: PeriodFilter; label: string }[] = [
   { id: "30d", label: "30 дней" },
 ];
 
+const HAS_OPTIONS: { id: HasFilter; label: string }[] = [
+  { id: "summary", label: "Итоги" },
+  { id: "analysis", label: "Анализ" },
+  { id: "transcript", label: "Расшифровка" },
+  { id: "no_transcript", label: "Без текста" },
+  { id: "kb", label: "В базе знаний" },
+];
+
+const DURATION_OPTIONS: { id: DurationFilter; label: string }[] = [
+  { id: "all", label: "Любая" },
+  { id: "short", label: "До 5 мин" },
+  { id: "medium", label: "5–30 мин" },
+  { id: "long", label: "От 30 мин" },
+];
+
 type SidebarRow =
-  | { type: "header"; key: string; label: string; count: number }
+  | { type: "header"; key: string; label: string; count: number; itemIds: string[] }
   | { type: "item"; rec: RecordingSummary };
 
 const MONTH_NAMES = [
@@ -117,7 +146,27 @@ function dateSectionFor(iso: string, now: Date): { key: string; label: string } 
   return { key: ym, label };
 }
 
-export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) {
+function makeGroupId(name: string, existing: GroupDef[]): string {
+  const base =
+    name
+      .toLowerCase()
+      .replace(/[^a-zа-яё0-9]+/gi, "_")
+      .replace(/^_+|_+$/g, "")
+      .slice(0, 24) || "group";
+  let candidate = `${base}_${Date.now().toString(36).slice(-4)}`;
+  while (existing.some((g) => g.id === candidate)) {
+    candidate = `${base}_${Math.random().toString(36).slice(2, 6)}`;
+  }
+  return candidate;
+}
+
+export function RecordingsSidebar({
+  recordings,
+  allRecordings,
+  loading,
+  stats,
+  isMac,
+}: Props) {
   const qc = useQueryClient();
   const selectedId = useUiStore((s) => s.selectedId);
   const selectRecording = useUiStore((s) => s.selectRecording);
@@ -129,8 +178,18 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   const setGroupFilter = useUiStore((s) => s.setGroupFilter);
   const periodFilter = useUiStore((s) => s.periodFilter);
   const setPeriodFilter = useUiStore((s) => s.setPeriodFilter);
+  const hasFilter = useUiStore((s) => s.hasFilter);
+  const setHasFilter = useUiStore((s) => s.setHasFilter);
+  const durationFilter = useUiStore((s) => s.durationFilter);
+  const setDurationFilter = useUiStore((s) => s.setDurationFilter);
   const speakerFilter = useUiStore((s) => s.speakerFilter);
   const setSpeakerFilter = useUiStore((s) => s.setSpeakerFilter);
+  const resetFilters = useUiStore((s) => s.resetFilters);
+  const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
+  const showToast = useUiStore((s) => s.showToast);
+
+  const jobs = useJobsStore((s) => s.jobs);
+  const activeRecording = useRecordingStore((s) => s.recording);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -141,10 +200,19 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
   const [batchDeleteOpen, setBatchDeleteOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<RecordingSummary | null>(null);
   const [menuOpenId, setMenuOpenId] = useState<string | null>(null);
-  const [menuCategoryMode, setMenuCategoryMode] = useState(false);
+  const [menuSubMode, setMenuSubMode] = useState<"main" | "category" | "group">("main");
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
+  const [groupDialog, setGroupDialog] = useState<
+    { mode: "create" } | { mode: "edit"; group: GroupDef } | null
+  >(null);
+  const [deleteGroupTarget, setDeleteGroupTarget] = useState<GroupDef | null>(null);
+  const [groupMenuOpenId, setGroupMenuOpenId] = useState<string | null>(null);
+
+  const sidebarRef = useRef<HTMLElement>(null);
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
   const listRef = useRef<HTMLDivElement>(null);
   const renameInputRef = useRef<HTMLInputElement>(null);
   const renameCancelledRef = useRef(false);
@@ -162,6 +230,18 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     staleTime: 60_000,
   });
 
+  const saveGroupsMut = useMutation({
+    mutationFn: (next: GroupDef[]) => api.saveGroups(next),
+    onSuccess: (_data, next) => {
+      qc.setQueryData(["groups"], next);
+      qc.invalidateQueries({ queryKey: ["groups"] });
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+    },
+    onError: (err) => {
+      showToast(`Не удалось сохранить группы: ${String(err)}`, "error");
+    },
+  });
+
   const mergeMut = useMutation({
     mutationFn: (ids: string[]) => api.mergeRecordings(ids),
     onSuccess: (merged) => {
@@ -170,6 +250,10 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
       selectRecording(merged.id);
+      showToast("Встречи объединены", "success");
+    },
+    onError: (err) => {
+      showToast(`Не удалось объединить встречи: ${String(err)}`, "error");
     },
   });
 
@@ -178,12 +262,17 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       for (const id of ids) {
         await api.deleteRecording(id);
       }
+      return ids.length;
     },
-    onSuccess: () => {
+    onSuccess: (count) => {
       setSelectMode(false);
       setCheckedIds([]);
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
+      showToast(`Удалено встреч: ${count}`, "success");
+    },
+    onError: (err) => {
+      showToast(`Ошибка при удалении: ${String(err)}`, "error");
     },
   });
 
@@ -195,6 +284,9 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       qc.invalidateQueries({ queryKey: ["recording-detail", vars.id] });
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
     },
+    onError: (err) => {
+      showToast(`Не удалось переименовать: ${String(err)}`, "error");
+    },
   });
 
   const setCategoryMut = useMutation({
@@ -205,13 +297,37 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       qc.invalidateQueries({ queryKey: ["recording-detail", vars.id] });
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
     },
+    onError: (err) => {
+      showToast(`Не удалось обновить категорию: ${String(err)}`, "error");
+    },
+  });
+
+  const setGroupMut = useMutation({
+    mutationFn: ({ id, groupId }: { id: string; groupId: string | null }) =>
+      api.setRecordingGroup(id, groupId),
+    onSuccess: (_data, vars) => {
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recording-detail", vars.id] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+    },
+    onError: (err) => {
+      showToast(`Не удалось переместить в группу: ${String(err)}`, "error");
+    },
   });
 
   const exportKbMut = useMutation({
     mutationFn: (id: string) => api.exportToKb(id, false),
-    onSuccess: (_data, id) => {
+    onSuccess: (res, id) => {
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["recording-detail", id] });
+      const written = res?.written_files?.length ?? 0;
+      showToast(
+        written > 0 ? "Выгружено в базу знаний" : "База знаний уже актуальна",
+        "success",
+      );
+    },
+    onError: (err) => {
+      showToast(`Не удалось выгрузить в базу знаний: ${String(err)}`, "error");
     },
   });
 
@@ -225,6 +341,10 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["recording-detail", id] });
       qc.invalidateQueries({ queryKey: ["bootstrap"] });
+      showToast("Встреча удалена", "success");
+    },
+    onError: (err) => {
+      showToast(`Не удалось удалить встречу: ${String(err)}`, "error");
     },
   });
 
@@ -234,6 +354,19 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     }
     return Object.entries(CATEGORY_LABELS).map(([id, label]) => ({ id, label }));
   }, [categories]);
+
+  const groupCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    let withoutGroup = 0;
+    for (const r of allRecordings) {
+      if (r.group_id) {
+        counts.set(r.group_id, (counts.get(r.group_id) ?? 0) + 1);
+      } else {
+        withoutGroup += 1;
+      }
+    }
+    return { counts, withoutGroup, total: allRecordings.length };
+  }, [allRecordings]);
 
   useEffect(() => {
     if (!renamingId) return;
@@ -250,7 +383,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     setRenamingId(rec.id);
     setRenameDraft(rec.title);
     setMenuOpenId(null);
-    setMenuCategoryMode(false);
+    setMenuSubMode("main");
   };
 
   const commitRename = (rec: RecordingSummary) => {
@@ -267,18 +400,19 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     }
   };
 
-  // Перетаскивание правой границы списка встреч (PaneResizer)
+  // Перетаскивание правой границы списка встреч (PaneResizer) без переподписки на каждый пиксель
   useEffect(() => {
     if (!resizing) return;
     const onMove = (e: MouseEvent) => {
-      // Учитываем ширину левой навигационной полосы AppRail (~56px)
-      const next = Math.min(460, Math.max(240, Math.round(e.clientX - 56)));
+      const left = sidebarRef.current?.getBoundingClientRect().left ?? 58;
+      const next = Math.min(460, Math.max(240, Math.round(e.clientX - left)));
+      sidebarWidthRef.current = next;
       setSidebarWidth(next);
     };
     const onUp = () => {
       setResizing(false);
       try {
-        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidth));
+        localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidthRef.current));
       } catch {
         // ignore
       }
@@ -289,7 +423,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
-  }, [resizing, sidebarWidth]);
+  }, [resizing]);
 
   // Нативный Drag & Drop аудиофайлов из Finder / Проводника (Tauri 2)
   useEffect(() => {
@@ -312,8 +446,8 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               try {
                 const imported = await api.importAudioFile(p, true);
                 selectRecording(imported.id);
-              } catch {
-                // Игнорируем неподдерживаемый файл
+              } catch (err) {
+                showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
               }
             }
           }
@@ -329,9 +463,9 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       cancelled = true;
       unlisten?.();
     };
-  }, [selectRecording]);
+  }, [selectRecording, showToast]);
 
-  const rows = useMemo<SidebarRow[]>(() => {
+  const { rows, sectionKeys } = useMemo(() => {
     const now = new Date();
     const groupsMap: { key: string; label: string; items: RecordingSummary[] }[] = [];
     const byKey = new Map<string, { key: string; label: string; items: RecordingSummary[] }>();
@@ -354,6 +488,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         key: grp.key,
         label: grp.label,
         count: grp.items.length,
+        itemIds: grp.items.map((i) => i.id),
       });
       if (!collapsedSections[grp.key]) {
         for (const rec of grp.items) {
@@ -361,25 +496,43 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         }
       }
     }
-    return flat;
+    return { rows: flat, sectionKeys: groupsMap.map((g) => g.key) };
   }, [collapsedSections, recordings]);
 
   const rowVirtualizer = useVirtualizer({
     count: rows.length,
     getScrollElement: () => listRef.current,
-    estimateSize: (i) => (rows[i]?.type === "header" ? 30 : 86),
+    estimateSize: (i) => (rows[i]?.type === "header" ? 30 : 90),
     overscan: 10,
   });
 
-  // Клавиатурная навигация ↑/↓ и J/K по списку встреч
+  const anyOverlayOpen =
+    commandPaletteOpen ||
+    groupDialog !== null ||
+    deleteGroupTarget !== null ||
+    deleteTarget !== null ||
+    batchDeleteOpen ||
+    menuOpenId !== null ||
+    groupMenuOpenId !== null;
+
+  // Клавиатурная навигация ↑/↓ и J/K по списку встреч, Esc для выхода из выбора
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && selectMode && !anyOverlayOpen) {
+        e.preventDefault();
+        setSelectMode(false);
+        setCheckedIds([]);
+        return;
+      }
+
+      if (anyOverlayOpen || renamingId) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          target.closest('[role="dialog"]'))
       ) {
         return;
       }
@@ -406,12 +559,23 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [recordings, rows, rowVirtualizer, selectRecording, selectedId]);
+  }, [
+    anyOverlayOpen,
+    recordings,
+    renamingId,
+    rows,
+    rowVirtualizer,
+    selectMode,
+    selectRecording,
+    selectedId,
+  ]);
 
   const activeFiltersCount =
     (categoryFilter ? 1 : 0) +
     (groupFilter ? 1 : 0) +
     (periodFilter !== "all" ? 1 : 0) +
+    (hasFilter ? 1 : 0) +
+    (durationFilter !== "all" ? 1 : 0) +
     (speakerFilter ? 1 : 0);
 
   const toggleChecked = (id: string) => {
@@ -420,19 +584,137 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
     );
   };
 
+  const toggleSectionChecked = (ids: string[]) => {
+    setCheckedIds((prev) => {
+      const allSelected = ids.every((id) => prev.includes(id));
+      if (allSelected) {
+        const drop = new Set(ids);
+        return prev.filter((id) => !drop.has(id));
+      }
+      const next = new Set(prev);
+      ids.forEach((id) => next.add(id));
+      return [...next];
+    });
+  };
+
+  const collapseAll = () => {
+    const next: Record<string, boolean> = {};
+    for (const key of sectionKeys) next[key] = true;
+    setCollapsedSections(next);
+  };
+
+  const expandAll = () => {
+    setCollapsedSections({});
+  };
+
+  const allCollapsed =
+    sectionKeys.length > 0 && sectionKeys.every((k) => Boolean(collapsedSections[k]));
+
   const catLabel = (id: string | null) => {
     if (!id) return null;
     const custom = categories.find((c) => c.id === id);
     return custom ? custom.label : categoryLabel(id);
   };
 
-  const groupLabel = (id: string | null) => {
+  const groupObj = (id: string | null) => {
     if (!id) return null;
-    return groups.find((g) => g.id === id)?.name ?? id;
+    return groups.find((g) => g.id === id) ?? null;
   };
+
+  const handleSaveGroupDialog = (name: string, color: string) => {
+    if (!groupDialog) return;
+    if (groupDialog.mode === "create") {
+      const newGroup: GroupDef = {
+        id: makeGroupId(name, groups),
+        name,
+        color,
+      };
+      saveGroupsMut.mutate([...groups, newGroup], {
+        onSuccess: () => {
+          setGroupDialog(null);
+          showToast(`Группа «${name}» создана`, "success");
+        },
+      });
+    } else {
+      const targetId = groupDialog.group.id;
+      const next = groups.map((g) =>
+        g.id === targetId ? { ...g, name, color } : g,
+      );
+      saveGroupsMut.mutate(next, {
+        onSuccess: () => {
+          setGroupDialog(null);
+          showToast(`Группа «${name}» обновлена`, "success");
+        },
+      });
+    }
+  };
+
+  const handleDeleteGroup = async (grp: GroupDef) => {
+    const next = groups.filter((g) => g.id !== grp.id);
+    if (groupFilter === grp.id) {
+      setGroupFilter(null);
+    }
+    const affected = allRecordings.filter((r) => r.group_id === grp.id);
+    for (const r of affected) {
+      await api.setRecordingGroup(r.id, null).catch(() => {});
+    }
+    saveGroupsMut.mutate(next, {
+      onSuccess: () => {
+        setDeleteGroupTarget(null);
+        showToast(`Группа «${grp.name}» удалена`, "success");
+      },
+    });
+  };
+
+  const activeChips: { key: string; label: string; onRemove: () => void }[] = [];
+  if (periodFilter !== "all") {
+    const p = PERIOD_OPTIONS.find((x) => x.id === periodFilter);
+    if (p) {
+      activeChips.push({
+        key: "period",
+        label: p.label,
+        onRemove: () => setPeriodFilter("all"),
+      });
+    }
+  }
+  if (hasFilter) {
+    const h = HAS_OPTIONS.find((x) => x.id === hasFilter);
+    if (h) {
+      activeChips.push({
+        key: "has",
+        label: h.label,
+        onRemove: () => setHasFilter(null),
+      });
+    }
+  }
+  if (durationFilter !== "all") {
+    const d = DURATION_OPTIONS.find((x) => x.id === durationFilter);
+    if (d) {
+      activeChips.push({
+        key: "duration",
+        label: d.label,
+        onRemove: () => setDurationFilter("all"),
+      });
+    }
+  }
+  if (categoryFilter) {
+    activeChips.push({
+      key: "category",
+      label: catLabel(categoryFilter) ?? categoryFilter,
+      onRemove: () => setCategoryFilter(null),
+    });
+  }
+  if (speakerFilter) {
+    activeChips.push({
+      key: "speaker",
+      label: speakerFilter,
+      onRemove: () => setSpeakerFilter(null),
+    });
+  }
 
   return (
     <section
+      ref={sidebarRef}
       aria-label="Список встреч"
       style={{ width: `${sidebarWidth}px` }}
       onDragOver={(e) => {
@@ -456,17 +738,21 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         <div className="flex items-center justify-between px-0.5">
           <div className="flex items-baseline gap-2">
             <h1 className="text-sm font-semibold tracking-tight">
-              <button
-                type="button"
-                onClick={() => selectRecording(null)}
-                title="Вернуться на главную"
-                className="rounded text-left transition-colors hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
-              >
-                Встречи
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={() => selectRecording(null)}
+                    className="rounded text-left transition-colors hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+                  >
+                    Встречи
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Вернуться на главную</TooltipContent>
+              </Tooltip>
             </h1>
             {stats && (
-              <span className="text-xs text-muted">
+              <span className="font-mono text-[11px] tabular-nums text-muted">
                 {recordings.length === stats.total_recordings
                   ? `${stats.total_recordings}`
                   : `${recordings.length} из ${stats.total_recordings}`}
@@ -474,32 +760,50 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             )}
           </div>
           <div className="flex items-center gap-1">
-            <Button
-              size="icon-sm"
-              variant={selectMode ? "secondary" : "ghost"}
-              aria-label="Выбрать несколько встреч"
-              title="Выбрать несколько встреч для объединения или удаления"
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-              onClick={() => {
-                setSelectMode((v) => !v);
-                setCheckedIds([]);
-              }}
-            >
-              <CheckSquare className="h-3.5 w-3.5" />
-            </Button>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Импортировать аудиофайл"
-              title="Импортировать аудиофайл"
-              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-              onClick={async () => {
-                const imported = await api.pickAndImportAudio();
-                if (imported) selectRecording(imported.id);
-              }}
-            >
-              <Plus className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={selectMode ? "secondary" : "ghost"}
+                  aria-label="Выбрать несколько встреч"
+                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                  onClick={() => {
+                    setSelectMode((v) => !v);
+                    setCheckedIds([]);
+                  }}
+                >
+                  <CheckSquare className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {selectMode
+                  ? "Выйти из режима выбора (Esc)"
+                  : "Выбрать встречи для объединения или удаления"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Импортировать аудиофайл"
+                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                  onClick={async () => {
+                    try {
+                      const imported = await api.pickAndImportAudio();
+                      if (imported) selectRecording(imported.id);
+                    } catch (err) {
+                      showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
+                    }
+                  }}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Импортировать аудиофайл</TooltipContent>
+            </Tooltip>
+
             <Button
               size="sm"
               variant={filtersOpen || activeFiltersCount > 0 ? "secondary" : "ghost"}
@@ -540,64 +844,194 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
           )}
         </div>
 
-        {/* Быстрый фильтр по группам в один клик */}
-        {groups.length > 0 && (
+        {/* Быстрый фильтр и управление группами */}
+        <div className="flex items-center gap-1">
           <div
             role="tablist"
             aria-label="Группы встреч"
-            className="flex items-center gap-1 overflow-x-auto pb-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            onWheel={(e) => {
+              if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                e.currentTarget.scrollLeft += e.deltaY;
+              }
+            }}
+            style={{
+              maskImage:
+                "linear-gradient(to right, black 0%, black calc(100% - 14px), transparent 100%)",
+              WebkitMaskImage:
+                "linear-gradient(to right, black 0%, black calc(100% - 14px), transparent 100%)",
+            }}
+            className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto pb-0.5 pr-3 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
           >
             <button
               type="button"
               role="tab"
               aria-selected={groupFilter === null}
               onClick={() => setGroupFilter(null)}
-              className={`shrink-0 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+              className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
                 groupFilter === null
                   ? "bg-accent text-accent-foreground shadow-2xs"
                   : "bg-surface text-muted ring-1 ring-border/50 hover:bg-surface-secondary hover:text-foreground"
               }`}
             >
-              Все
+              <span>Все</span>
+              {groupCounts.total > 0 && (
+                <span
+                  className={`font-mono text-[10px] tabular-nums ${
+                    groupFilter === null ? "opacity-80" : "text-muted/75"
+                  }`}
+                >
+                  {groupCounts.total}
+                </span>
+              )}
             </button>
+
             {groups.map((g) => {
               const isSelected = groupFilter === g.id;
+              const count = groupCounts.counts.get(g.id) ?? 0;
               return (
-                <button
+                <DropdownMenu
                   key={g.id}
+                  open={groupMenuOpenId === g.id}
+                  onOpenChange={(open) => setGroupMenuOpenId(open ? g.id : null)}
+                >
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={isSelected}
+                      onClick={(e) => {
+                        e.preventDefault();
+                        setGroupFilter(isSelected ? null : g.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setGroupMenuOpenId(g.id);
+                      }}
+                      className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                        isSelected
+                          ? "bg-accent text-accent-foreground shadow-2xs"
+                          : "bg-surface text-muted ring-1 ring-border/50 hover:bg-surface-secondary hover:text-foreground"
+                      }`}
+                    >
+                      {g.color && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 shrink-0 rounded-full"
+                          style={{
+                            backgroundColor: isSelected ? "currentColor" : g.color,
+                          }}
+                        />
+                      )}
+                      <span className="max-w-[110px] truncate">{g.name}</span>
+                      <span
+                        className={`font-mono text-[10px] tabular-nums ${
+                          isSelected ? "opacity-80" : "text-muted/75"
+                        }`}
+                      >
+                        {count}
+                      </span>
+                    </button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent align="start" className="w-44">
+                    <DropdownMenuLabel className="truncate">{g.name}</DropdownMenuLabel>
+                    <DropdownMenuItem
+                      onSelect={() => setGroupDialog({ mode: "edit", group: g })}
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-muted" />
+                      Изменить…
+                    </DropdownMenuItem>
+                    <DropdownMenuSeparator />
+                    <DropdownMenuItem
+                      destructive
+                      onSelect={() => setDeleteGroupTarget(g)}
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                      Удалить группу…
+                    </DropdownMenuItem>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              );
+            })}
+
+            {(groupCounts.withoutGroup > 0 || groupFilter === NO_GROUP_FILTER) &&
+              groups.length > 0 && (
+                <button
                   type="button"
                   role="tab"
-                  aria-selected={isSelected}
-                  onClick={() => setGroupFilter(isSelected ? null : g.id)}
-                  className={`flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                    isSelected
+                  aria-selected={groupFilter === NO_GROUP_FILTER}
+                  onClick={() =>
+                    setGroupFilter(
+                      groupFilter === NO_GROUP_FILTER ? null : NO_GROUP_FILTER,
+                    )
+                  }
+                  className={`flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                    groupFilter === NO_GROUP_FILTER
                       ? "bg-accent text-accent-foreground shadow-2xs"
                       : "bg-surface text-muted ring-1 ring-border/50 hover:bg-surface-secondary hover:text-foreground"
                   }`}
                 >
-                  {g.color && (
-                    <span
-                      aria-hidden="true"
-                      className="h-1.5 w-1.5 shrink-0 rounded-full"
-                      style={{
-                        backgroundColor: isSelected ? "currentColor" : g.color,
-                      }}
-                    />
-                  )}
-                  <span className="max-w-[120px] truncate">{g.name}</span>
+                  <span>Без группы</span>
+                  <span
+                    className={`font-mono text-[10px] tabular-nums ${
+                      groupFilter === NO_GROUP_FILTER ? "opacity-80" : "text-muted/75"
+                    }`}
+                  >
+                    {groupCounts.withoutGroup}
+                  </span>
                 </button>
-              );
-            })}
+              )}
+          </div>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Новая группа"
+                onClick={() => setGroupDialog({ mode: "create" })}
+                className="h-6 w-6 shrink-0 rounded-lg text-muted hover:text-foreground"
+              >
+                <Plus className="h-3 w-3" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">Создать группу (ПКМ по группе для правки)</TooltipContent>
+          </Tooltip>
+        </div>
+
+        {/* Активные чипы фильтров */}
+        {activeChips.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+            {activeChips.map((chip) => (
+              <span
+                key={chip.key}
+                className="inline-flex items-center gap-1 rounded-md bg-accent/12 px-2 py-0.5 text-[10.5px] font-medium text-accent"
+              >
+                <span className="max-w-[120px] truncate">{chip.label}</span>
+                <button
+                  type="button"
+                  onClick={chip.onRemove}
+                  aria-label={`Снять фильтр «${chip.label}»`}
+                  className="rounded hover:bg-accent/20"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </span>
+            ))}
+            <button
+              type="button"
+              onClick={resetFilters}
+              className="px-1 text-[10.5px] font-medium text-muted transition-colors hover:text-foreground"
+            >
+              Сбросить
+            </button>
           </div>
         )}
 
-        {/* Панель фильтров (раскрывается по клику, не загромождает экран) */}
+        {/* Панель фильтров (раскрывается по клику) */}
         {filtersOpen && stats && (
-          <div className="space-y-2.5 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
+          <div className="meet-popover space-y-2.5 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
             <div>
-              <div className="mb-1 text-[11px] font-medium text-muted">
-                Период
-              </div>
+              <div className="mb-1 text-[11px] font-medium text-muted">Период</div>
               <div className="flex flex-wrap gap-1">
                 {PERIOD_OPTIONS.map((p) => (
                   <button
@@ -617,71 +1051,74 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             </div>
 
             <div>
-              <div className="mb-1 text-[11px] font-medium text-muted">
-                Категория
-              </div>
+              <div className="mb-1 text-[11px] font-medium text-muted">Есть</div>
               <div className="flex flex-wrap gap-1">
-                <button
-                  type="button"
-                  onClick={() => setCategoryFilter(null)}
-                  className={`rounded-lg px-2 py-1 transition-colors ${
-                    categoryFilter === null
-                      ? "bg-accent text-accent-foreground"
-                      : "bg-surface-secondary text-muted hover:text-foreground"
-                  }`}
-                >
-                  Все
-                </button>
-                {stats.categories.map((cat) => (
+                {HAS_OPTIONS.map((h) => (
                   <button
-                    key={cat}
+                    key={h.id}
                     type="button"
-                    onClick={() =>
-                      setCategoryFilter(categoryFilter === cat ? null : cat)
-                    }
+                    onClick={() => setHasFilter(hasFilter === h.id ? null : h.id)}
                     className={`rounded-lg px-2 py-1 transition-colors ${
-                      categoryFilter === cat
+                      hasFilter === h.id
                         ? "bg-accent text-accent-foreground"
                         : "bg-surface-secondary text-muted hover:text-foreground"
                     }`}
                   >
-                    {catLabel(cat)}
+                    {h.label}
                   </button>
                 ))}
               </div>
             </div>
 
-            {groups.length > 0 && (
+            <div>
+              <div className="mb-1 text-[11px] font-medium text-muted">Длительность</div>
+              <div className="flex flex-wrap gap-1">
+                {DURATION_OPTIONS.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    onClick={() => setDurationFilter(d.id)}
+                    className={`rounded-lg px-2 py-1 transition-colors ${
+                      durationFilter === d.id
+                        ? "bg-accent text-accent-foreground"
+                        : "bg-surface-secondary text-muted hover:text-foreground"
+                    }`}
+                  >
+                    {d.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {stats.categories.length > 0 && (
               <div>
-                <div className="mb-1 text-[11px] font-medium text-muted">
-                  Группа
-                </div>
+                <div className="mb-1 text-[11px] font-medium text-muted">Категория</div>
                 <div className="flex flex-wrap gap-1">
                   <button
                     type="button"
-                    onClick={() => setGroupFilter(null)}
+                    onClick={() => setCategoryFilter(null)}
                     className={`rounded-lg px-2 py-1 transition-colors ${
-                      groupFilter === null
+                      categoryFilter === null
                         ? "bg-accent text-accent-foreground"
                         : "bg-surface-secondary text-muted hover:text-foreground"
                     }`}
                   >
                     Все
                   </button>
-                  {groups.map((g) => (
+                  {stats.categories.map((cat) => (
                     <button
-                      key={g.id}
+                      key={cat}
                       type="button"
                       onClick={() =>
-                        setGroupFilter(groupFilter === g.id ? null : g.id)
+                        setCategoryFilter(categoryFilter === cat ? null : cat)
                       }
                       className={`rounded-lg px-2 py-1 transition-colors ${
-                        groupFilter === g.id
+                        categoryFilter === cat
                           ? "bg-accent text-accent-foreground"
                           : "bg-surface-secondary text-muted hover:text-foreground"
                       }`}
                     >
-                      {g.name}
+                      {catLabel(cat)}
                     </button>
                   ))}
                 </div>
@@ -690,9 +1127,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
 
             {stats.speakers.length > 0 && (
               <div>
-                <div className="mb-1 text-[11px] font-medium text-muted">
-                  Участник
-                </div>
+                <div className="mb-1 text-[11px] font-medium text-muted">Участник</div>
                 <SelectField
                   compact
                   aria-label="Фильтр по участнику"
@@ -708,18 +1143,15 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
             )}
 
             {activeFiltersCount > 0 && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPeriodFilter("all");
-                  setCategoryFilter(null);
-                  setGroupFilter(null);
-                  setSpeakerFilter(null);
-                }}
-                className="text-[11px] font-medium text-accent hover:underline"
-              >
-                Сбросить все фильтры
-              </button>
+              <div className="flex justify-end pt-0.5">
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="text-[11px] font-medium text-accent hover:underline"
+                >
+                  Сбросить все фильтры
+                </button>
+              </div>
             )}
           </div>
         )}
@@ -728,14 +1160,40 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       {/* Виртуализованный список записей */}
       <div ref={listRef} className="flex-1 overflow-y-auto px-2 pb-3">
         {loading && recordings.length === 0 ? (
-          <div className="flex h-40 items-center justify-center">
-            <Spinner size="sm" />
+          <div className="space-y-2 px-1 pt-2" aria-busy="true" aria-label="Загрузка встреч">
+            {[74, 58, 68, 52, 64].map((w, i) => (
+              <div
+                key={i}
+                className="space-y-2 rounded-xl border border-border/40 bg-surface/60 px-3 py-3"
+              >
+                <div
+                  className="h-3 animate-pulse rounded bg-surface-tertiary"
+                  style={{ width: `${w}%` }}
+                />
+                <div className="h-2.5 w-2/5 animate-pulse rounded bg-surface-secondary" />
+              </div>
+            ))}
           </div>
         ) : recordings.length === 0 ? (
-          <div className="px-4 py-12 text-center text-xs text-muted">
-            {searchQuery || activeFiltersCount > 0
-              ? "Нет встреч по заданным условиям"
-              : "Библиотека пока пуста"}
+          <div className="flex flex-col items-center gap-2.5 px-4 py-12 text-center">
+            <p className="text-xs text-muted">
+              {searchQuery || activeFiltersCount > 0
+                ? "Нет встреч по заданным условиям"
+                : "Библиотека пока пуста"}
+            </p>
+            {(searchQuery || activeFiltersCount > 0) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                className="h-7 rounded-lg px-3 text-[11px]"
+                onClick={() => {
+                  setSearchQuery("");
+                  resetFilters();
+                }}
+              >
+                Сбросить поиск и фильтры
+              </Button>
+            )}
           </div>
         ) : (
           <div
@@ -751,6 +1209,16 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
 
               if (row.type === "header") {
                 const isCollapsed = Boolean(collapsedSections[row.key]);
+                const selectedInSection = row.itemIds.filter((id) =>
+                  checkedIds.includes(id),
+                ).length;
+                const sectionChecked: boolean | "indeterminate" =
+                  selectedInSection === 0
+                    ? false
+                    : selectedInSection === row.itemIds.length
+                      ? true
+                      : "indeterminate";
+
                 return (
                   <div
                     key={`h-${row.key}`}
@@ -763,30 +1231,60 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                       width: "100%",
                       transform: `translateY(${vRow.start}px)`,
                     }}
-                    className="pb-1 pt-2 first:pt-0.5"
+                    className="group/sec pb-1 pt-2 first:pt-0.5"
                   >
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setCollapsedSections((prev) => ({
-                          ...prev,
-                          [row.key]: !prev[row.key],
-                        }))
-                      }
-                      className="flex w-full items-center justify-between rounded-lg px-2 py-1 text-[11px] font-semibold tracking-tight text-muted transition-colors hover:bg-surface/60 hover:text-foreground"
-                    >
-                      <span className="flex items-center gap-1">
-                        {isCollapsed ? (
-                          <ChevronRight className="h-3 w-3" />
-                        ) : (
-                          <ChevronDown className="h-3 w-3" />
-                        )}
-                        {row.label}
-                      </span>
-                      <span className="font-mono text-[10px] font-normal tabular-nums text-muted/80">
-                        {row.count}
-                      </span>
-                    </button>
+                    <div className="flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors hover:bg-surface/60">
+                      {selectMode && (
+                        <Checkbox
+                          checked={sectionChecked}
+                          onCheckedChange={() => toggleSectionChecked(row.itemIds)}
+                          aria-label={`Выбрать секцию «${row.label}»`}
+                        />
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setCollapsedSections((prev) => ({
+                            ...prev,
+                            [row.key]: !prev[row.key],
+                          }))
+                        }
+                        className="flex min-w-0 flex-1 items-center justify-between py-0.5 text-[11px] font-semibold tracking-tight text-muted transition-colors hover:text-foreground"
+                      >
+                        <span className="flex items-center gap-1 truncate">
+                          {isCollapsed ? (
+                            <ChevronRight className="h-3 w-3 shrink-0" />
+                          ) : (
+                            <ChevronDown className="h-3 w-3 shrink-0" />
+                          )}
+                          <span className="truncate">{row.label}</span>
+                        </span>
+                        <span className="font-mono text-[10px] font-normal tabular-nums text-muted/80">
+                          {row.count}
+                        </span>
+                      </button>
+                      {sectionKeys.length > 1 && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label={allCollapsed ? "Развернуть все секции" : "Свернуть все секции"}
+                              onClick={() => (allCollapsed ? expandAll() : collapseAll())}
+                              className="flex h-5 w-5 shrink-0 items-center justify-center rounded text-muted opacity-0 transition-opacity hover:bg-surface-secondary hover:text-foreground group-hover/sec:opacity-100 focus-visible:opacity-100"
+                            >
+                              {allCollapsed ? (
+                                <ChevronsUpDown className="h-3 w-3" />
+                              ) : (
+                                <ChevronsDownUp className="h-3 w-3" />
+                              )}
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="right">
+                            {allCollapsed ? "Развернуть все секции" : "Свернуть все секции"}
+                          </TooltipContent>
+                        </Tooltip>
+                      )}
+                    </div>
                   </div>
                 );
               }
@@ -797,7 +1295,9 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               const isRenaming = renamingId === rec.id;
               const menuOpen = menuOpenId === rec.id;
               const cat = catLabel(rec.category_id);
-              const grp = groupLabel(rec.group_id);
+              const grp = groupObj(rec.group_id);
+              const statusBadge = getRecordingBadge(rec, jobs[rec.id], activeRecording);
+
               return (
                 <div
                   key={rec.id}
@@ -828,7 +1328,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         if (selectMode || isRenaming) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        setMenuCategoryMode(false);
+                        setMenuSubMode("main");
                         setMenuOpenId(rec.id);
                       }}
                       onKeyDown={(e) => {
@@ -917,23 +1417,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
 
                       <div className="flex items-center justify-between gap-2 text-[11px] text-muted">
                         <span className="shrink-0">{formatDateTime(rec.started_at)}</span>
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {grp && (
-                            <span
-                              title={grp}
-                              className="max-w-[104px] truncate whitespace-nowrap rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent"
-                            >
-                              {grp}
-                            </span>
-                          )}
-                          {cat && (
-                            <span
-                              title={cat}
-                              className="max-w-[92px] truncate whitespace-nowrap rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted"
-                            >
-                              {cat}
-                            </span>
-                          )}
+                        <div className="flex shrink-0 items-center gap-1.5">
                           {rec.speakers.length > 0 && (
                             <span
                               className="flex shrink-0 items-center -space-x-1"
@@ -949,6 +1433,11 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                                   {spk.slice(0, 1).toUpperCase()}
                                 </span>
                               ))}
+                              {rec.speakers.length > 3 && (
+                                <span className="flex h-4 min-w-4 items-center justify-center rounded-full bg-surface-secondary px-1 text-[8.5px] font-medium text-muted ring-1 ring-surface">
+                                  +{rec.speakers.length - 3}
+                                </span>
+                              )}
                             </span>
                           )}
                           {rec.has_summary && (
@@ -966,6 +1455,45 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         </div>
                       </div>
 
+                      {(statusBadge || grp || cat) && (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {statusBadge && (
+                            <span
+                              className={`max-w-[160px] truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium ${recordingBadgeClass(
+                                statusBadge.tone,
+                              )}`}
+                            >
+                              {statusBadge.text}
+                            </span>
+                          )}
+                          {grp && (
+                            <span
+                              title={grp.name}
+                              className="inline-flex max-w-[150px] items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] text-accent"
+                            >
+                              {grp.color && (
+                                <span
+                                  aria-hidden="true"
+                                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                                  style={{ backgroundColor: grp.color }}
+                                />
+                              )}
+                              <span className="truncate whitespace-nowrap">
+                                {grp.name}
+                              </span>
+                            </span>
+                          )}
+                          {cat && (
+                            <span
+                              title={cat}
+                              className="max-w-[130px] truncate whitespace-nowrap rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted"
+                            >
+                              {cat}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
                       {rec.snippet && (
                         <p
                           className="line-clamp-2 text-[11px] leading-relaxed text-muted"
@@ -979,7 +1507,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         open={menuOpen}
                         onOpenChange={(open) => {
                           setMenuOpenId(open ? rec.id : null);
-                          if (!open) setMenuCategoryMode(false);
+                          if (!open) setMenuSubMode("main");
                         }}
                       >
                         <DropdownMenuTrigger asChild>
@@ -999,7 +1527,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                         </DropdownMenuTrigger>
                         <DropdownMenuContent
                           align="end"
-                          className="w-48"
+                          className="w-52"
                           onClick={(e) => e.stopPropagation()}
                           onCloseAutoFocus={(e) => {
                             if (focusRenameRef.current) {
@@ -1008,7 +1536,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                             }
                           }}
                         >
-                          {!menuCategoryMode ? (
+                          {menuSubMode === "main" && (
                             <>
                               <DropdownMenuItem onSelect={() => startRename(rec)}>
                                 <Pencil className="h-3.5 w-3.5 text-muted" />
@@ -1017,11 +1545,21 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                               <DropdownMenuItem
                                 onSelect={(e) => {
                                   e.preventDefault();
-                                  setMenuCategoryMode(true);
+                                  setMenuSubMode("category");
                                 }}
                               >
                                 <Tag className="h-3.5 w-3.5 text-muted" />
                                 <span className="flex-1">Категория</span>
+                                <ChevronRight className="h-3 w-3 text-muted" />
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  setMenuSubMode("group");
+                                }}
+                              >
+                                <FolderInput className="h-3.5 w-3.5 text-muted" />
+                                <span className="flex-1">Переместить в группу</span>
                                 <ChevronRight className="h-3 w-3 text-muted" />
                               </DropdownMenuItem>
                               <DropdownMenuItem
@@ -1048,12 +1586,14 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                                 Удалить…
                               </DropdownMenuItem>
                             </>
-                          ) : (
+                          )}
+
+                          {menuSubMode === "category" && (
                             <>
                               <DropdownMenuItem
                                 onSelect={(e) => {
                                   e.preventDefault();
-                                  setMenuCategoryMode(false);
+                                  setMenuSubMode("main");
                                 }}
                               >
                                 <ChevronLeft className="h-3.5 w-3.5 text-muted" />
@@ -1092,6 +1632,65 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
                               ))}
                             </>
                           )}
+
+                          {menuSubMode === "group" && (
+                            <>
+                              <DropdownMenuItem
+                                onSelect={(e) => {
+                                  e.preventDefault();
+                                  setMenuSubMode("main");
+                                }}
+                              >
+                                <ChevronLeft className="h-3.5 w-3.5 text-muted" />
+                                Назад
+                              </DropdownMenuItem>
+                              <DropdownMenuSeparator />
+                              <DropdownMenuLabel>Группа</DropdownMenuLabel>
+                              <DropdownMenuItem
+                                onSelect={() =>
+                                  setGroupMut.mutate({
+                                    id: rec.id,
+                                    groupId: null,
+                                  })
+                                }
+                              >
+                                <span className="flex-1">Без группы</span>
+                                {rec.group_id === null && (
+                                  <Check className="h-3.5 w-3.5 text-accent" />
+                                )}
+                              </DropdownMenuItem>
+                              {groups.map((g) => (
+                                <DropdownMenuItem
+                                  key={g.id}
+                                  onSelect={() =>
+                                    setGroupMut.mutate({
+                                      id: rec.id,
+                                      groupId: g.id,
+                                    })
+                                  }
+                                >
+                                  {g.color && (
+                                    <span
+                                      aria-hidden="true"
+                                      className="h-2 w-2 shrink-0 rounded-full"
+                                      style={{ backgroundColor: g.color }}
+                                    />
+                                  )}
+                                  <span className="flex-1 truncate">{g.name}</span>
+                                  {rec.group_id === g.id && (
+                                    <Check className="h-3.5 w-3.5 text-accent" />
+                                  )}
+                                </DropdownMenuItem>
+                              ))}
+                              <DropdownMenuSeparator />
+                              <DropdownMenuItem
+                                onSelect={() => setGroupDialog({ mode: "create" })}
+                              >
+                                <Plus className="h-3.5 w-3.5 text-muted" />
+                                Новая группа…
+                              </DropdownMenuItem>
+                            </>
+                          )}
                         </DropdownMenuContent>
                       </DropdownMenu>
                     )}
@@ -1106,7 +1705,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
       {/* Нижняя панель массовых действий (Объединить / Удалить) */}
       {selectMode && (
         <div className="flex items-center justify-between gap-1.5 border-t border-separator/70 bg-surface px-3 py-2 text-xs">
-          <span className="text-[11px] text-muted">
+          <span className="text-[11px] font-medium text-muted">
             Выбрано: {checkedIds.length}
           </span>
           <div className="flex items-center gap-1">
@@ -1118,21 +1717,80 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
               onClick={() => mergeMut.mutate(checkedIds)}
             >
               <Combine className="h-3 w-3" />
-              {mergeMut.isPending ? "Склеиваю…" : "Объединить"}
+              {mergeMut.isPending
+                ? "Склеиваю…"
+                : checkedIds.length >= 2
+                  ? `Объединить (${checkedIds.length})`
+                  : "Объединить"}
             </Button>
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Удалить выбранные"
-              disabled={checkedIds.length === 0 || batchDeleteMut.isPending}
-              className="h-7 w-7 rounded-lg text-muted hover:text-danger"
-              onClick={() => setBatchDeleteOpen(true)}
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Удалить выбранные"
+                  disabled={checkedIds.length === 0 || batchDeleteMut.isPending}
+                  className="h-7 w-7 rounded-lg text-muted hover:text-danger"
+                  onClick={() => setBatchDeleteOpen(true)}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">Удалить выбранные встречи</TooltipContent>
+            </Tooltip>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Отменить выбор"
+                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                  onClick={() => {
+                    setSelectMode(false);
+                    setCheckedIds([]);
+                  }}
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="top">Отменить выбор (Esc)</TooltipContent>
+            </Tooltip>
           </div>
         </div>
       )}
+
+      <GroupDialog
+        open={groupDialog !== null}
+        mode={groupDialog?.mode ?? "create"}
+        initial={groupDialog?.mode === "edit" ? groupDialog.group : null}
+        existing={groups}
+        pending={saveGroupsMut.isPending}
+        onOpenChange={(open) => {
+          if (!open) setGroupDialog(null);
+        }}
+        onSubmit={handleSaveGroupDialog}
+      />
+
+      <ConfirmDialog
+        open={deleteGroupTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setDeleteGroupTarget(null);
+        }}
+        title="Удалить группу?"
+        description={
+          deleteGroupTarget
+            ? `Группа «${deleteGroupTarget.name}» будет удалена. Встречи останутся в библиотеке без группы.`
+            : ""
+        }
+        confirmLabel="Удалить группу"
+        destructive
+        pending={saveGroupsMut.isPending}
+        onConfirm={() => {
+          if (deleteGroupTarget) {
+            handleDeleteGroup(deleteGroupTarget).catch(() => {});
+          }
+        }}
+      />
 
       <ConfirmDialog
         open={batchDeleteOpen}
@@ -1164,7 +1822,7 @@ export function RecordingsSidebar({ recordings, loading, stats, isMac }: Props) 
         }}
       />
 
-      {/* Аккуратный overlay при перетаскивании файла вместо постоянной пунктирной коробки */}
+      {/* Аккуратный overlay при перетаскивании файла */}
       {dragging && (
         <div className="pointer-events-none absolute inset-2 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl bg-surface/95 text-center ring-2 ring-accent">
           <Upload className="h-6 w-6 text-accent" />

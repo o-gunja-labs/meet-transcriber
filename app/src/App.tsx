@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { Spinner } from "./components/ui/spinner";
-import { TooltipProvider } from "./components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { AppRail } from "./components/AppRail";
@@ -16,7 +16,7 @@ import { VoicesView } from "./features/voices/VoicesView";
 import { api } from "./lib/ipc";
 import { useJobsStore } from "./lib/jobsStore";
 import { useRecordingStore } from "./lib/recordingStore";
-import { useUiStore } from "./lib/store";
+import { NO_GROUP_FILTER, useUiStore } from "./lib/store";
 import type {
   DownloadProgress,
   JobInfo,
@@ -35,14 +35,25 @@ export function App() {
   const categoryFilter = useUiStore((s) => s.categoryFilter);
   const groupFilter = useUiStore((s) => s.groupFilter);
   const periodFilter = useUiStore((s) => s.periodFilter);
+  const hasFilter = useUiStore((s) => s.hasFilter);
+  const durationFilter = useUiStore((s) => s.durationFilter);
   const speakerFilter = useUiStore((s) => s.speakerFilter);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
+  const toast = useUiStore((s) => s.toast);
+  const showToast = useUiStore((s) => s.showToast);
+  const clearToast = useUiStore((s) => s.clearToast);
 
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
-  const [toastError, setToastError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!toast) return;
+    const ms = toast.kind === "error" ? 7000 : 4000;
+    const timer = window.setTimeout(() => clearToast(), ms);
+    return () => window.clearTimeout(timer);
+  }, [clearToast, toast]);
 
   useEffect(() => {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
@@ -63,7 +74,7 @@ export function App() {
       api.listRecordings({
         q: searchQuery.trim() || null,
         category_id: categoryFilter,
-        group_id: groupFilter,
+        group_id: groupFilter === NO_GROUP_FILTER ? null : groupFilter,
         speaker: speakerFilter,
         limit: 500,
       }),
@@ -71,22 +82,69 @@ export function App() {
     staleTime: 15_000,
   });
 
+  // Общий список без фильтра по группе для точных счётчиков в ленте групп
+  const { data: allRecordings = [] } = useQuery({
+    queryKey: ["recordings", "", null, null, null],
+    queryFn: () => api.listRecordings({ limit: 500 }),
+    enabled: Boolean(bootstrap),
+    staleTime: 30_000,
+  });
+
   const recordings = useMemo(() => {
-    if (periodFilter === "all") return rawRecordings;
-    const now = Date.now();
-    const startOfToday = new Date();
-    startOfToday.setHours(0, 0, 0, 0);
-    const cutoff =
-      periodFilter === "today"
-        ? startOfToday.getTime()
-        : periodFilter === "7d"
-          ? now - 7 * 86400 * 1000
-          : now - 30 * 86400 * 1000;
-    return rawRecordings.filter((r) => {
-      const ts = Date.parse(r.started_at);
-      return Number.isNaN(ts) || ts >= cutoff;
-    });
-  }, [periodFilter, rawRecordings]);
+    let list = rawRecordings;
+
+    if (groupFilter === NO_GROUP_FILTER) {
+      list = list.filter((r) => !r.group_id);
+    }
+
+    if (periodFilter !== "all") {
+      const now = Date.now();
+      const startOfToday = new Date();
+      startOfToday.setHours(0, 0, 0, 0);
+      const cutoff =
+        periodFilter === "today"
+          ? startOfToday.getTime()
+          : periodFilter === "7d"
+            ? now - 7 * 86400 * 1000
+            : now - 30 * 86400 * 1000;
+      list = list.filter((r) => {
+        const ts = Date.parse(r.started_at);
+        return Number.isNaN(ts) || ts >= cutoff;
+      });
+    }
+
+    if (hasFilter) {
+      list = list.filter((r) => {
+        switch (hasFilter) {
+          case "summary":
+            return r.has_summary;
+          case "analysis":
+            return r.has_analysis;
+          case "transcript":
+            return r.has_transcript;
+          case "no_transcript":
+            return !r.has_transcript;
+          case "kb":
+            return Boolean(r.kb_export_path);
+        }
+      });
+    }
+
+    if (durationFilter !== "all") {
+      list = list.filter((r) => {
+        switch (durationFilter) {
+          case "short":
+            return r.duration_s < 300;
+          case "medium":
+            return r.duration_s >= 300 && r.duration_s <= 1800;
+          case "long":
+            return r.duration_s > 1800;
+        }
+      });
+    }
+
+    return list;
+  }, [durationFilter, groupFilter, hasFilter, periodFilter, rawRecordings]);
 
   // Подписка на живые события бэкенда (прогресс ML-задач, загрузки моделей, обновления архива)
   useEffect(() => {
@@ -129,7 +187,7 @@ export function App() {
             cur ? { ...cur, settings: e.payload } : cur,
           );
         });
-        // Первоначальная синхронизация статуса записи и вотчера
+        // Первоначальная синхронизация статуса записи, вотчера и очереди задач
         api
           .getRecordingStatus()
           .then((s) => useRecordingStore.getState().setRecording(s))
@@ -137,6 +195,10 @@ export function App() {
         api
           .getWatcherStatus()
           .then((w) => useRecordingStore.getState().setWatcher(w))
+          .catch(() => {});
+        api
+          .listJobs()
+          .then((jobs) => useJobsStore.getState().setJobs(jobs))
           .catch(() => {});
         if (cancelled) {
           u1();
@@ -167,11 +229,19 @@ export function App() {
   useEffect(() => {
     if (selectedId && !listLoading && recordings.length > 0 && !recordings.some((r) => r.id === selectedId)) {
       // Не сбрасываем при активном поиске или фильтрах, чтобы не терять открытую карточку
-      if (!searchQuery && !categoryFilter && !groupFilter && !speakerFilter && periodFilter === "all") {
+      if (
+        !searchQuery &&
+        !categoryFilter &&
+        !groupFilter &&
+        !speakerFilter &&
+        !hasFilter &&
+        durationFilter === "all" &&
+        periodFilter === "all"
+      ) {
         selectRecording(null);
       }
     }
-  }, [categoryFilter, groupFilter, listLoading, periodFilter, recordings, searchQuery, selectRecording, selectedId, speakerFilter]);
+  }, [categoryFilter, durationFilter, groupFilter, hasFilter, listLoading, periodFilter, recordings, searchQuery, selectRecording, selectedId, speakerFilter]);
 
   const patchSettingsMut = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.patchSettings(patch),
@@ -190,6 +260,10 @@ export function App() {
       );
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast("Индекс библиотеки обновлён", "success");
+    },
+    onError: (err) => {
+      showToast(`Не удалось обновить индекс: ${String(err)}`, "error");
     },
   });
 
@@ -241,19 +315,22 @@ export function App() {
       const active = useRecordingStore.getState().recording.active;
       if (active) {
         const fin = await api.stopRecording(false);
+        const snap = await api.getRecordingStatus().catch(() => null);
+        if (snap) useRecordingStore.getState().setRecording(snap);
         if (!fin.discarded) {
           qc.invalidateQueries({ queryKey: ["recordings"] });
           selectRecording(fin.id);
           setSection("recordings");
         }
       } else {
-        await api.startRecording(null, false);
+        const snap = await api.startRecording(null, false);
+        if (snap) useRecordingStore.getState().setRecording(snap);
       }
-      setToastError(null);
+      clearToast();
     } catch (err) {
-      setToastError(String(err));
+      showToast(String(err), "error");
     }
-  }, [qc, selectRecording, setSection]);
+  }, [clearToast, qc, selectRecording, setSection, showToast]);
 
   // Горячая клавиша ⌘R / Ctrl+R для старта/остановки записи
   useEffect(() => {
@@ -277,7 +354,6 @@ export function App() {
 
   return (
     <ErrorBoundary scope="root">
-      <TooltipProvider delayDuration={300}>
       <div className="flex h-full w-full overflow-hidden bg-background text-foreground">
         <AppRail
           isMac={isMac}
@@ -304,6 +380,7 @@ export function App() {
               <div className="flex h-full min-w-0 flex-1 overflow-hidden">
                 <RecordingsSidebar
                   recordings={recordings}
+                  allRecordings={allRecordings}
                   loading={listLoading}
                   stats={bootstrap.stats}
                   isMac={isMac}
@@ -319,7 +396,7 @@ export function App() {
                     <LibraryHome
                       recordings={recordings}
                       totalCount={bootstrap.stats.total_recordings}
-                      autoRecordEnabled={bootstrap.settings.auto_record.enabled}
+                      autoRecord={bootstrap.settings.auto_record}
                       onStartRecord={() => {
                         handleToggleRecord().catch(() => {});
                       }}
@@ -379,20 +456,39 @@ export function App() {
           }}
         />
 
-        {toastError && (
-          <div className="fixed bottom-4 right-4 z-50 flex max-w-md items-center gap-3 rounded-2xl border border-rose-500/35 bg-surface px-4 py-2.5 text-xs text-rose-600 shadow-xl dark:text-rose-300">
-            <span className="flex-1">{toastError}</span>
+        {toast && (
+          <div
+            role="status"
+            aria-live="polite"
+            className={`meet-popover fixed right-5 z-50 flex max-w-md items-center gap-2.5 rounded-2xl border bg-surface px-3.5 py-2.5 text-xs shadow-xl ${
+              section === "recordings" && selectedId ? "bottom-24" : "bottom-5"
+            } ${
+              toast.kind === "error"
+                ? "border-danger/40 text-danger"
+                : toast.kind === "success"
+                  ? "border-emerald-500/35 text-foreground"
+                  : "border-border/80 text-foreground"
+            }`}
+          >
+            {toast.kind === "error" ? (
+              <AlertCircle className="h-4 w-4 shrink-0 text-danger" />
+            ) : toast.kind === "success" ? (
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-500" />
+            ) : (
+              <Info className="h-4 w-4 shrink-0 text-accent" />
+            )}
+            <span className="flex-1 leading-snug">{toast.message}</span>
             <button
               type="button"
-              onClick={() => setToastError(null)}
-              className="shrink-0 font-medium text-muted hover:text-foreground"
+              onClick={clearToast}
+              aria-label="Закрыть уведомление"
+              className="shrink-0 rounded-md p-0.5 text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
             >
-              Закрыть
+              <X className="h-3.5 w-3.5" />
             </button>
           </div>
         )}
       </div>
-      </TooltipProvider>
     </ErrorBoundary>
   );
 }

@@ -286,6 +286,7 @@ html[data-motion="off"] *::before,
 html[data-motion="off"] *::after {
   animation-duration: 0.01ms !important;
   transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -294,5 +295,6 @@ html[data-motion="off"] *::after {
   *::after {
     animation-duration: 0.01ms !important;
     transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }

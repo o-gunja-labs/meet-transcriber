@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  AlertTriangle,
   AudioLines,
   ChevronRight,
   Clock,
@@ -13,9 +14,12 @@ import {
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { Switch } from "../components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { formatDateTime, formatDuration, formatShortDuration } from "../lib/format";
 import { api } from "../lib/ipc";
+import { getRecordingBadge, recordingBadgeClass } from "../lib/recordingStatus";
 import type {
+  JobInfo,
   RecordingSnapshot,
   RecordingSummary,
   Settings,
@@ -27,10 +31,19 @@ export function TrayPanel() {
   const [rec, setRec] = useState<RecordingSnapshot | null>(null);
   const [watcher, setWatcher] = useState<WatcherSnapshot | null>(null);
   const [latestRec, setLatestRec] = useState<RecordingSummary | null>(null);
+  const [jobs, setJobs] = useState<Record<string, JobInfo>>({});
   const [busy, setBusy] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [stopTempOpen, setStopTempOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const wasActiveRef = useRef(false);
+
+  const loadLatest = () => {
+    api
+      .listRecordings({ limit: 1 })
+      .then((rows) => setLatestRec(rows[0] ?? null))
+      .catch(() => {});
+  };
 
   useEffect(() => {
     const applyTheme = (s: Settings) => {
@@ -42,13 +55,6 @@ export function TrayPanel() {
       document.documentElement.dataset.motion = s.ui.motion ? "on" : "off";
     };
 
-    const loadLatest = () => {
-      api
-        .listRecordings({ limit: 1 })
-        .then((rows) => setLatestRec(rows[0] ?? null))
-        .catch(() => {});
-    };
-
     api.getSettings().then((s) => {
       setSettings(s);
       applyTheme(s);
@@ -58,6 +64,14 @@ export function TrayPanel() {
       setRec(snap);
     }).catch(() => {});
     api.getWatcherStatus().then(setWatcher).catch(() => {});
+    api
+      .listJobs()
+      .then((list) => {
+        const map: Record<string, JobInfo> = {};
+        for (const j of list) map[j.recording_id] = j;
+        setJobs(map);
+      })
+      .catch(() => {});
     loadLatest();
 
     const cleanups: (() => void)[] = [];
@@ -81,10 +95,13 @@ export function TrayPanel() {
         const u5 = await listen("library:updated", () => {
           loadLatest();
         });
+        const u6 = await listen<JobInfo>("job:updated", (e) => {
+          setJobs((prev) => ({ ...prev, [e.payload.recording_id]: e.payload }));
+        });
         if (cancelled) {
-          u1(); u2(); u3(); u4(); u5();
+          u1(); u2(); u3(); u4(); u5(); u6();
         } else {
-          cleanups.push(u1, u2, u3, u4, u5);
+          cleanups.push(u1, u2, u3, u4, u5, u6);
         }
       } catch {
         // вне Tauri
@@ -97,6 +114,17 @@ export function TrayPanel() {
     };
   }, []);
 
+  // Esc прячет панель трея, если не открыт ConfirmDialog
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !discardOpen && !stopTempOpen) {
+        api.hideTrayPanel().catch(() => {});
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [discardOpen, stopTempOpen]);
+
   const isRec = Boolean(rec?.active);
 
   const run = async (fn: () => Promise<unknown>, hideAfter = true) => {
@@ -105,7 +133,13 @@ export function TrayPanel() {
     setErr(null);
     try {
       await fn();
-      if (hideAfter) await api.hideTrayPanel();
+      const snap = await api.getRecordingStatus().catch(() => null);
+      if (snap) {
+        wasActiveRef.current = snap.active;
+        setRec(snap);
+      }
+      loadLatest();
+      if (hideAfter) await api.hideTrayPanel().catch(() => {});
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -119,6 +153,10 @@ export function TrayPanel() {
       : settings?.auto_record.enabled
         ? "Автозапись включена"
         : "Запись не идёт";
+
+  const latestBadge = latestRec
+    ? getRecordingBadge(latestRec, jobs[latestRec.id], rec ?? undefined)
+    : null;
 
   return (
     <div className="h-full w-full p-2 select-none">
@@ -153,7 +191,7 @@ export function TrayPanel() {
             )}
           </div>
 
-          {/* Уровни звука при активной записи */}
+          {/* Уровни звука и предупреждения при активной записи */}
           {isRec && (
             <div className="space-y-1.5 rounded-xl bg-surface-secondary/70 p-2.5 text-[11px]">
               <div className="flex items-center gap-2">
@@ -174,6 +212,12 @@ export function TrayPanel() {
                   />
                 </div>
               </div>
+              {rec && rec.warnings.length > 0 && (
+                <div className="flex items-start gap-1.5 pt-0.5 text-[10.5px] text-amber-700 dark:text-amber-300">
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" />
+                  <span className="line-clamp-2 leading-snug">{rec.warnings[0]}</span>
+                </div>
+              )}
             </div>
           )}
 
@@ -230,21 +274,31 @@ export function TrayPanel() {
                     variant="destructive"
                     className="flex-1"
                     disabled={busy}
-                    onClick={() => run(() => api.stopRecording(false))}
+                    onClick={() => {
+                      if (rec?.temporary) {
+                        setStopTempOpen(true);
+                      } else {
+                        run(() => api.stopRecording(false));
+                      }
+                    }}
                   >
                     <Square className="h-3 w-3 fill-current" />
                     Остановить
                   </Button>
-                  <Button
-                    size="icon-sm"
-                    variant="secondary"
-                    aria-label="Удалить без сохранения"
-                    title="Удалить без сохранения"
-                    disabled={busy}
-                    onClick={() => setDiscardOpen(true)}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </Button>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        size="icon-sm"
+                        variant="secondary"
+                        aria-label="Удалить без сохранения"
+                        disabled={busy}
+                        onClick={() => setDiscardOpen(true)}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="left">Удалить без сохранения</TooltipContent>
+                  </Tooltip>
                 </div>
                 <Button
                   size="sm"
@@ -269,8 +323,17 @@ export function TrayPanel() {
           {/* Последняя запись */}
           {!isRec && latestRec && (
             <div className="space-y-1 pt-0.5">
-              <div className="px-0.5 text-[10.5px] font-medium text-muted">
-                Последняя запись
+              <div className="flex items-center justify-between px-0.5 text-[10.5px] font-medium text-muted">
+                <span>Последняя запись</span>
+                {latestBadge && (
+                  <span
+                    className={`rounded px-1.5 py-0 text-[9.5px] font-medium ${recordingBadgeClass(
+                      latestBadge.tone,
+                    )}`}
+                  >
+                    {latestBadge.text}
+                  </span>
+                )}
               </div>
               <button
                 type="button"
@@ -333,6 +396,17 @@ export function TrayPanel() {
         destructive
         pending={busy}
         onConfirm={() => run(() => api.stopRecording(true))}
+      />
+
+      <ConfirmDialog
+        open={stopTempOpen}
+        onOpenChange={setStopTempOpen}
+        title="Завершить временную встречу?"
+        description="Временная встреча не сохраняется на диск после остановки."
+        confirmLabel="Завершить"
+        destructive
+        pending={busy}
+        onConfirm={() => run(() => api.stopRecording(false))}
       />
     </div>
   );

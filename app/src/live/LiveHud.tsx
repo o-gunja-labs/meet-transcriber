@@ -35,6 +35,7 @@ import {
   DropdownMenuTrigger,
 } from "../components/ui/dropdown-menu";
 import { Spinner } from "../components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { formatDuration, speakerBadgeClass } from "../lib/format";
 import { api } from "../lib/ipc";
 import type { ChatEntry, LiveSegment, RecordingSnapshot, Settings } from "../lib/types";
@@ -88,6 +89,18 @@ const QUICK_CHIPS = [
 
 type HudTab = "chat" | "transcript" | "summary";
 
+const HUD_FEED_WIDTH_KEY = "meet.hud.feed.width";
+
+function loadFeedWidth(): number {
+  try {
+    const v = Number(localStorage.getItem(HUD_FEED_WIDTH_KEY));
+    if (Number.isFinite(v) && v >= 220 && v <= 420) return v;
+  } catch {
+    // ignore
+  }
+  return 280;
+}
+
 function fileBasename(p: string): string {
   const parts = p.split(/[\\/]/);
   return parts[parts.length - 1] || p;
@@ -100,6 +113,7 @@ export function LiveHud() {
   const [chat, setChat] = useState<ChatEntry[]>([]);
   const [mode, setMode] = useState<"pill" | "chat" | "wide">("chat");
   const [tab, setTab] = useState<HudTab>("chat");
+  const [wideRightTab, setWideRightTab] = useState<"chat" | "summary">("chat");
   const [pinned, setPinned] = useState(true);
   const [dnd, setDnd] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
@@ -110,9 +124,17 @@ export function LiveHud() {
   const [liveSummary, setLiveSummary] = useState<string | null>(null);
   const [summaryBusy, setSummaryBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedFeed, setCopiedFeed] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [stopTempOpen, setStopTempOpen] = useState(false);
+  const [clearChatOpen, setClearChatOpen] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [feedWidth, setFeedWidth] = useState<number>(loadFeedWidth);
+  const [resizingFeed, setResizingFeed] = useState(false);
 
+  const feedWidthRef = useRef(feedWidth);
+  feedWidthRef.current = feedWidth;
+  const splitContainerRef = useRef<HTMLDivElement>(null);
   const chatEndRef = useRef<HTMLDivElement>(null);
   const feedEndRef = useRef<HTMLDivElement>(null);
 
@@ -172,6 +194,33 @@ export function LiveHud() {
     };
   }, []);
 
+  // Перетаскиваемый разделитель ширины колонки живой расшифровки в wide-режиме
+  useEffect(() => {
+    if (!resizingFeed) return;
+    const onMove = (e: MouseEvent) => {
+      const left = splitContainerRef.current?.getBoundingClientRect().left ?? 0;
+      const total = splitContainerRef.current?.getBoundingClientRect().width ?? 800;
+      const maxW = Math.min(420, Math.max(240, Math.round(total * 0.52)));
+      const next = Math.min(maxW, Math.max(220, Math.round(e.clientX - left)));
+      feedWidthRef.current = next;
+      setFeedWidth(next);
+    };
+    const onUp = () => {
+      setResizingFeed(false);
+      try {
+        localStorage.setItem(HUD_FEED_WIDTH_KEY, String(feedWidthRef.current));
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+    return () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+  }, [resizingFeed]);
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [chat.length, thinking]);
@@ -216,6 +265,45 @@ export function LiveHud() {
     }
   };
 
+  const startRec = async (title: string | null, temporary: boolean) => {
+    setErr(null);
+    try {
+      const snap = await api.startRecording(title, temporary);
+      if (snap) setRec(snap);
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+
+  const stopRec = async (discard: boolean) => {
+    setErr(null);
+    try {
+      await api.stopRecording(discard);
+      const snap = await api.getRecordingStatus().catch(() => null);
+      if (snap) setRec(snap);
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+
+  const handleRequestStop = () => {
+    if (rec?.temporary) {
+      setStopTempOpen(true);
+    } else {
+      stopRec(false);
+    }
+  };
+
+  const copyLiveTranscript = () => {
+    if (segments.length === 0) return;
+    const text = segments
+      .map((s) => `[${formatDuration(s.start)}] ${s.speaker}: ${s.text}`)
+      .join("\n");
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedFeed(true);
+    setTimeout(() => setCopiedFeed(false), 1400);
+  };
+
   const refreshLiveSummary = async () => {
     if (summaryBusy) return;
     setSummaryBusy(true);
@@ -241,8 +329,7 @@ export function LiveHud() {
     const matchCmd = SLASH_COMMANDS.find((c) => c.name === raw.toLowerCase());
     if (matchCmd?.action === "clear") {
       setInput("");
-      await api.clearLiveChat().catch(() => {});
-      setChat([]);
+      setClearChatOpen(true);
       return;
     }
 
@@ -279,6 +366,40 @@ export function LiveHud() {
     }
     return null;
   }, [chat]);
+
+  const renderSummaryBody = () => (
+    <div className="meet-panel-enter flex-1 overflow-y-auto px-4 py-4">
+      {summaryBusy && !liveSummary ? (
+        <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
+          <Spinner size="sm" />
+          Собираю промежуточную сводку…
+        </div>
+      ) : liveSummary ? (
+        <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+          <MarkdownView content={liveSummary} />
+        </div>
+      ) : (
+        <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
+          <Sparkles className="h-6 w-6 text-accent/70" />
+          <p className="text-xs font-medium">
+            Промежуточная сводка по ходу встречи
+          </p>
+          <p className="max-w-xs text-[11px] text-muted">
+            Нажмите «Обновить», чтобы получить суть обсуждения, принятые решения и открытые вопросы.
+          </p>
+          <Button
+            size="sm"
+            variant="default"
+            disabled={summaryBusy}
+            onClick={refreshLiveSummary}
+            className="mt-2 h-7 rounded-lg px-3 text-xs"
+          >
+            Собрать сводку сейчас
+          </Button>
+        </div>
+      )}
+    </div>
+  );
 
   // Компактный режим пилюли (чистая капсула без внешнего квадрата и обрезки тени)
   if (mode === "pill") {
@@ -318,28 +439,48 @@ export function LiveHud() {
             </button>
           </div>
           <div className="flex shrink-0 items-center gap-1">
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Развернуть ассистента"
-              className="h-7 w-7 rounded-full"
-              onClick={() => switchMode("chat")}
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Развернуть ассистента"
+                  className="h-7 w-7 rounded-full"
+                  onClick={() => switchMode("chat")}
+                >
+                  <Maximize2 className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Развернуть ассистента</TooltipContent>
+            </Tooltip>
             {isRecording && (
-              <Button
-                size="icon-sm"
-                variant="destructive"
-                aria-label="Остановить запись"
-                className="h-7 w-7 rounded-full"
-                onClick={() => api.stopRecording(false).catch(() => {})}
-              >
-                <Square className="h-3 w-3 fill-current" />
-              </Button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button
+                    size="icon-sm"
+                    variant="destructive"
+                    aria-label="Остановить запись"
+                    className="h-7 w-7 rounded-full"
+                    onClick={handleRequestStop}
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">Остановить запись</TooltipContent>
+              </Tooltip>
             )}
           </div>
         </div>
+
+        <ConfirmDialog
+          open={stopTempOpen}
+          onOpenChange={setStopTempOpen}
+          title="Завершить временную встречу?"
+          description="Аудиодорожки и живой чат временной встречи не сохраняются на диск после остановки."
+          confirmLabel="Завершить"
+          destructive
+          onConfirm={() => stopRec(false)}
+        />
       </div>
     );
   }
@@ -372,27 +513,31 @@ export function LiveHud() {
             </span>
 
             {isRecording && (
-              <div
-                className="hidden shrink-0 items-center gap-1 @[380px]:flex"
-                title="Уровни микрофона и собеседников"
-              >
-                <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
-                  <div
-                    className="h-full rounded-full bg-emerald-500 transition-[width] duration-75"
-                    style={{
-                      width: `${Math.min(100, Math.round((rec?.mic_level ?? 0) * 100))}%`,
-                    }}
-                  />
-                </div>
-                <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
-                  <div
-                    className="h-full rounded-full bg-accent transition-[width] duration-75"
-                    style={{
-                      width: `${Math.min(100, Math.round((rec?.sys_level ?? 0) * 100))}%`,
-                    }}
-                  />
-                </div>
-              </div>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <div className="hidden shrink-0 cursor-default items-center gap-1 @[380px]:flex">
+                    <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
+                      <div
+                        className="h-full rounded-full bg-emerald-500 transition-[width] duration-75"
+                        style={{
+                          width: `${Math.min(100, Math.round((rec?.mic_level ?? 0) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                    <div className="h-1.5 w-5 overflow-hidden rounded-full bg-surface-tertiary">
+                      <div
+                        className="h-full rounded-full bg-accent transition-[width] duration-75"
+                        style={{
+                          width: `${Math.min(100, Math.round((rec?.sys_level ?? 0) * 100))}%`,
+                        }}
+                      />
+                    </div>
+                  </div>
+                </TooltipTrigger>
+                <TooltipContent side="bottom">
+                  Уровни микрофона и собеседников
+                </TooltipContent>
+              </Tooltip>
             )}
 
             <span className="hidden shrink-0 whitespace-nowrap rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted @[360px]:inline-flex">
@@ -412,9 +557,7 @@ export function LiveHud() {
                 size="sm"
                 variant="default"
                 className="mr-0.5 h-6.5 rounded-lg px-2 text-[11px]"
-                onClick={() =>
-                  api.startRecording(null, false).catch((e) => setErr(String(e)))
-                }
+                onClick={() => startRec(null, false)}
               >
                 <Mic className="h-3 w-3" />
                 Записать
@@ -424,66 +567,88 @@ export function LiveHud() {
                 size="sm"
                 variant="destructive"
                 className="mr-0.5 h-6.5 rounded-lg px-2 text-[11px]"
-                onClick={() =>
-                  api.stopRecording(false).catch((e) => setErr(String(e)))
-                }
+                onClick={handleRequestStop}
               >
                 <Square className="h-2.5 w-2.5 fill-current" />
                 Стоп
               </Button>
             )}
 
-            <Button
-              size="icon-sm"
-              variant={pinned ? "secondary" : "ghost"}
-              aria-label={pinned ? "Открепить поверх окон" : "Закрепить поверх окон"}
-              title={pinned ? "Закреплено поверх всех окон" : "Закрепить поверх всех окон"}
-              onClick={togglePin}
-              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
-            >
-              {pinned ? (
-                <Pin className="h-3.5 w-3.5 text-accent" />
-              ) : (
-                <PinOff className="h-3.5 w-3.5" />
-              )}
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={pinned ? "secondary" : "ghost"}
+                  aria-label={pinned ? "Открепить поверх окон" : "Закрепить поверх окон"}
+                  onClick={togglePin}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  {pinned ? (
+                    <Pin className="h-3.5 w-3.5 text-accent" />
+                  ) : (
+                    <PinOff className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {pinned ? "Закреплено поверх всех окон" : "Закрепить поверх всех окон"}
+              </TooltipContent>
+            </Tooltip>
 
-            <Button
-              size="icon-sm"
-              variant={dnd ? "secondary" : "ghost"}
-              aria-label={dnd ? "Выключить режим «Не отвлекать»" : "Не отвлекать"}
-              title={dnd ? "Режим «Не отвлекать» включён" : "Не отвлекать"}
-              onClick={() => setDnd((v) => !v)}
-              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
-            >
-              {dnd ? (
-                <BellOff className="h-3.5 w-3.5 text-amber-500" />
-              ) : (
-                <Bell className="h-3.5 w-3.5" />
-              )}
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={dnd ? "secondary" : "ghost"}
+                  aria-label={dnd ? "Выключить режим «Не отвлекать»" : "Не отвлекать"}
+                  onClick={() => setDnd((v) => !v)}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  {dnd ? (
+                    <BellOff className="h-3.5 w-3.5 text-amber-500" />
+                  ) : (
+                    <Bell className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {dnd ? "Режим «Не отвлекать» включён" : "Не отвлекать"}
+              </TooltipContent>
+            </Tooltip>
 
-            <Button
-              size="icon-sm"
-              variant={mode === "wide" ? "secondary" : "ghost"}
-              aria-label="Две колонки (расшифровка + чат)"
-              title="Две колонки (расшифровка + чат)"
-              onClick={() => switchMode(mode === "wide" ? "chat" : "wide")}
-              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
-            >
-              <PanelLeft className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={mode === "wide" ? "secondary" : "ghost"}
+                  aria-label="Две колонки (расшифровка и чат)"
+                  onClick={() => switchMode(mode === "wide" ? "chat" : "wide")}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  <PanelLeft className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                {mode === "wide"
+                  ? "Вернуть одноколоночный вид"
+                  : "Две колонки: расшифровка слева, чат справа"}
+              </TooltipContent>
+            </Tooltip>
 
-            <Button
-              size="icon-sm"
-              variant={prefsOpen ? "secondary" : "ghost"}
-              aria-label="Параметры сессии"
-              title="Профиль, права и частота"
-              onClick={() => setPrefsOpen((v) => !v)}
-              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={prefsOpen ? "secondary" : "ghost"}
+                  aria-label="Параметры сессии"
+                  onClick={() => setPrefsOpen((v) => !v)}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Профиль, права и частота</TooltipContent>
+            </Tooltip>
 
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -498,13 +663,7 @@ export function LiveHud() {
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
                 {!isRecording && (
-                  <DropdownMenuItem
-                    onSelect={() =>
-                      api
-                        .startRecording("Временная встреча", true)
-                        .catch((e) => setErr(String(e)))
-                    }
-                  >
+                  <DropdownMenuItem onSelect={() => startRec("Временная встреча", true)}>
                     <Clock className="h-3.5 w-3.5 text-muted" />
                     Временная запись (без сохранения)
                   </DropdownMenuItem>
@@ -538,16 +697,20 @@ export function LiveHud() {
               </DropdownMenuContent>
             </DropdownMenu>
 
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Скрыть окно HUD"
-              title="Скрыть окно (запись продолжится)"
-              onClick={() => api.closeLiveHud()}
-              className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
-            >
-              <X className="h-3.5 w-3.5" />
-            </Button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  aria-label="Скрыть окно HUD"
+                  onClick={() => api.closeLiveHud()}
+                  className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Скрыть окно (запись продолжится)</TooltipContent>
+            </Tooltip>
           </div>
         </header>
 
@@ -593,12 +756,32 @@ export function LiveHud() {
                 {summaryBusy ? "Обновляю…" : "Обновить"}
               </Button>
             )}
+            {tab === "transcript" && segments.length > 0 && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={copyLiveTranscript}
+                className="h-6 gap-1 rounded-md px-2 text-[11px] text-muted hover:text-foreground"
+              >
+                {copiedFeed ? (
+                  <>
+                    <Check className="h-3 w-3 text-emerald-500" />
+                    Скопировано
+                  </>
+                ) : (
+                  <>
+                    <Copy className="h-3 w-3" />
+                    Копировать
+                  </>
+                )}
+              </Button>
+            )}
           </div>
         )}
 
         {/* Выдвижная панель параметров сессии */}
         {prefsOpen && settings && (
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator/70 bg-surface px-3.5 py-2 text-xs">
+          <div className="meet-popover flex flex-wrap items-center justify-between gap-2 border-b border-separator/70 bg-surface px-3.5 py-2 text-xs">
             <div className="flex items-center gap-1">
               <span className="text-[11px] text-muted">Профиль:</span>
               {(
@@ -675,7 +858,6 @@ export function LiveHud() {
           <button
             type="button"
             onClick={() => setTab("transcript")}
-            title="Открыть полную живую расшифровку"
             className="flex shrink-0 items-center gap-2 border-b border-separator/60 bg-surface-secondary/40 px-3.5 py-1.5 text-left text-[11px] text-muted transition-colors hover:bg-surface-secondary/70 hover:text-foreground"
           >
             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
@@ -687,41 +869,13 @@ export function LiveHud() {
         )}
 
         {/* Основная область */}
-        <div className="@container flex min-h-0 flex-1 overflow-hidden">
+        <div
+          ref={splitContainerRef}
+          className="@container flex min-h-0 flex-1 overflow-hidden"
+        >
+          <div className="flex h-full min-h-0 w-full flex-col overflow-hidden @[540px]:flex-row">
           {/* Вкладка «Сводка» (в одноколоночном режиме) */}
-          {mode !== "wide" && tab === "summary" && (
-            <div className="meet-panel-enter flex-1 overflow-y-auto px-4 py-4">
-              {summaryBusy && !liveSummary ? (
-                <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
-                  <Spinner size="sm" />
-                  Собираю промежуточную сводку…
-                </div>
-              ) : liveSummary ? (
-                <div className="rounded-xl border border-border/60 bg-surface p-3.5">
-                  <MarkdownView content={liveSummary} />
-                </div>
-              ) : (
-                <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
-                  <Sparkles className="h-6 w-6 text-accent/70" />
-                  <p className="text-xs font-medium">
-                    Промежуточная сводка по ходу встречи
-                  </p>
-                  <p className="max-w-xs text-[11px] text-muted">
-                    Нажмите «Обновить», чтобы получить суть обсуждения, принятые решения и открытые вопросы.
-                  </p>
-                  <Button
-                    size="sm"
-                    variant="default"
-                    disabled={summaryBusy}
-                    onClick={refreshLiveSummary}
-                    className="mt-2 h-7 rounded-lg px-3 text-xs"
-                  >
-                    Собрать сводку сейчас
-                  </Button>
-                </div>
-              )}
-            </div>
-          )}
+          {mode !== "wide" && tab === "summary" && renderSummaryBody()}
 
           {/* Вкладка «Расшифровка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "transcript" && (
@@ -770,299 +924,409 @@ export function LiveHud() {
             </div>
           )}
 
-          {/* Левая колонка живой расшифровки в широком режиме (адаптивная ширина без сжатия чата) */}
+          {/* Левая колонка живой расшифровки в широком режиме (всегда СЛЕВА; на узком <540px — компактная верхняя полоса) */}
           {mode === "wide" && (
-            <aside className="hidden w-[42%] min-w-[220px] max-w-[330px] shrink-0 flex-col border-r border-separator/70 bg-surface-secondary/30 @[540px]:flex">
-              <div className="flex items-center justify-between border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
-                <span>Живая расшифровка</span>
-                <span className="tabular-nums">{segments.length}</span>
-              </div>
-              <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
-                {segments.length === 0 ? (
-                  <p className="py-10 text-center text-[11px] text-muted">
-                    {isRecording
-                      ? "Реплики появятся через несколько секунд после начала речи…"
-                      : "Начните запись, чтобы видеть речь в реальном времени"}
-                  </p>
-                ) : (
-                  segments.map((s) => (
-                    <div
-                      key={s.id}
-                      className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
-                    >
-                      <div className="mb-0.5 flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
-                              s.speaker,
-                            )}`}
-                          >
-                            {s.speaker}
-                          </span>
-                          <span className="font-mono text-[10px] tabular-nums text-muted">
-                            {formatDuration(s.start)}
-                          </span>
-                        </div>
+            <>
+              <aside
+                style={{ ["--hud-feed-w" as string]: `${feedWidth}px` }}
+                className="relative flex h-[32%] shrink-0 flex-col border-b border-separator/70 bg-surface-secondary/30 @[540px]:h-full @[540px]:w-[var(--hud-feed-w)] @[540px]:border-b-0 @[540px]:border-r"
+              >
+                <div className="flex items-center justify-between gap-2 border-b border-separator/60 px-3 py-2 text-[11px] font-semibold text-muted">
+                  <div className="flex items-center gap-1.5">
+                    <span>Живая расшифровка</span>
+                    <span className="font-mono text-[10px] font-normal tabular-nums">
+                      {segments.length}
+                    </span>
+                  </div>
+                  {segments.length > 0 && (
+                    <Tooltip>
+                      <TooltipTrigger asChild>
                         <button
                           type="button"
-                          onClick={() => setInput(`По реплике «${s.text}»: `)}
-                          className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                          aria-label="Копировать живую расшифровку"
+                          onClick={copyLiveTranscript}
+                          className="rounded-md p-1 text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
                         >
-                          Спросить
+                          {copiedFeed ? (
+                            <Check className="h-3 w-3 text-emerald-500" />
+                          ) : (
+                            <Copy className="h-3 w-3" />
+                          )}
                         </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="bottom">Копировать расшифровку</TooltipContent>
+                    </Tooltip>
+                  )}
+                </div>
+                <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+                  {segments.length === 0 ? (
+                    <p className="py-10 text-center text-[11px] text-muted">
+                      {isRecording
+                        ? "Реплики появятся через несколько секунд после начала речи…"
+                        : "Начните запись, чтобы видеть речь в реальном времени"}
+                    </p>
+                  ) : (
+                    segments.map((s) => (
+                      <div
+                        key={s.id}
+                        className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
+                      >
+                        <div className="mb-0.5 flex items-center justify-between gap-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <span
+                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                                s.speaker,
+                              )}`}
+                            >
+                              {s.speaker}
+                            </span>
+                            <span className="font-mono text-[10px] tabular-nums text-muted">
+                              {formatDuration(s.start)}
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setWideRightTab("chat");
+                              setInput(`По реплике «${s.text}»: `);
+                            }}
+                            className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                          >
+                            Спросить
+                          </button>
+                        </div>
+                        <p className="leading-relaxed text-foreground/95">{s.text}</p>
                       </div>
-                      <p className="leading-relaxed text-foreground/95">{s.text}</p>
-                    </div>
-                  ))
-                )}
-                <div ref={feedEndRef} />
-              </div>
-            </aside>
+                    ))
+                  )}
+                  <div ref={feedEndRef} />
+                </div>
+
+                {/* Разделитель ширины колонок (только при >=540px) */}
+                <div
+                  role="separator"
+                  aria-orientation="vertical"
+                  aria-label="Изменить ширину живой расшифровки"
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    setResizingFeed(true);
+                  }}
+                  className={`absolute right-0 top-0 z-10 hidden h-full w-1.5 cursor-col-resize transition-colors @[540px]:block ${
+                    resizingFeed ? "bg-accent/60" : "hover:bg-accent/35"
+                  }`}
+                />
+              </aside>
+            </>
           )}
 
-          {/* Живой чат (справа в wide и на вкладке chat) */}
+          {/* Правая колонка: Чат или Сводка (в wide) / Чат (в chat) */}
           {(mode === "wide" || tab === "chat") && (
-            <div className="flex min-w-0 flex-1 flex-col">
-              <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
-                {chat.length === 0 && !thinking && (
-                  <div className="py-8 text-center">
-                    <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                      <Sparkles className="h-4 w-4" />
-                    </div>
-                    <p className="text-xs font-medium">
-                      Спросите ассистента прямо по ходу звонка
-                    </p>
-                    <p className="mt-1 text-[11px] text-muted">
-                      Наберите «/» для быстрых команд или выберите подсказку
-                    </p>
-                    <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                      {QUICK_CHIPS.map((c) => (
-                        <button
-                          key={c.label}
-                          type="button"
-                          onClick={() => send(c.prompt)}
-                          className="rounded-lg border border-border/70 bg-surface px-2.5 py-1 text-[11px] text-foreground/90 transition-colors hover:bg-surface-secondary"
-                        >
-                          {c.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {chat
-                  .filter((m) => m.text && m.text.trim())
-                  .map((m) => {
-                    const isUser = m.kind === "user";
-                    return (
-                      <div
-                        key={m.id}
-                        className={`group flex gap-2 ${isUser ? "justify-end" : "justify-start"}`}
-                      >
-                        {!isUser && (
-                          <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
-                            <Bot className="h-3.5 w-3.5" />
-                          </div>
-                        )}
-                        <div
-                          className={`relative max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
-                            isUser
-                              ? "bg-accent text-accent-foreground"
-                              : "border border-border/50 bg-surface text-foreground shadow-2xs"
-                          }`}
-                        >
-                          {isUser ? (
-                            <p className="whitespace-pre-wrap">{m.text}</p>
-                          ) : (
-                            <>
-                              <MarkdownView content={m.text ?? ""} />
-                              <div className="mt-1.5 flex justify-end opacity-0 transition-opacity group-hover:opacity-100">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    navigator.clipboard
-                                      ?.writeText(m.text ?? "")
-                                      .catch(() => {});
-                                    setCopiedId(m.id);
-                                    setTimeout(
-                                      () =>
-                                        setCopiedId((cur) =>
-                                          cur === m.id ? null : cur,
-                                        ),
-                                      1200,
-                                    );
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
-                                >
-                                  {copiedId === m.id ? (
-                                    <>
-                                      <Check className="h-3 w-3 text-emerald-500" />
-                                      Скопировано
-                                    </>
-                                  ) : (
-                                    <>
-                                      <Copy className="h-3 w-3" />
-                                      Копировать
-                                    </>
-                                  )}
-                                </button>
-                              </div>
-                            </>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })}
-
-                {thinking && (
-                  <div className="flex items-center gap-2 text-xs text-muted">
-                    <Spinner size="sm" />
-                    Готовлю ответ по ходу встречи…
-                  </div>
-                )}
-
-                {err && (
-                  <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
-                    {err}
-                  </div>
-                )}
-                <div ref={chatEndRef} />
-              </div>
-
-              {/* Композер с вложениями и интерактивным слэш-меню */}
-              <div className="relative border-t border-separator/70 bg-surface/75 px-3 py-2.5">
-                {slashSuggestions.length > 0 && (
-                  <div className="meet-popover absolute bottom-full left-3 right-3 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 p-1 shadow-xl backdrop-blur-md">
-                    {slashSuggestions.map((cmd, i) => (
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+              {mode === "wide" && (
+                <div className="flex shrink-0 items-center justify-between border-b border-separator/60 bg-surface/50 px-3 py-1.5">
+                  <div className="inline-flex items-center gap-0.5 rounded-lg bg-surface-secondary/70 p-0.5 text-[11px]">
+                    {(
+                      [
+                        ["chat", "Чат", chat.length],
+                        ["summary", "Сводка", 0],
+                      ] as const
+                    ).map(([id, label, count]) => (
                       <button
-                        key={cmd.name}
+                        key={id}
                         type="button"
-                        onMouseDown={(e) => {
-                          e.preventDefault();
-                          send(cmd.name);
-                        }}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                          i === slashIdx
-                            ? "bg-surface-secondary text-foreground"
-                            : "text-foreground/85 hover:bg-surface-secondary/70"
+                        onClick={() => setWideRightTab(id)}
+                        className={`flex items-center gap-1 rounded-md px-2.5 py-0.5 font-medium transition-colors ${
+                          wideRightTab === id
+                            ? "bg-surface text-foreground shadow-2xs"
+                            : "text-muted hover:text-foreground"
                         }`}
                       >
-                        <span className="font-mono font-medium text-accent">
-                          {cmd.name}
-                        </span>
-                        <span className="truncate text-[11px] text-muted">
-                          {cmd.desc}
-                        </span>
+                        {label}
+                        {count > 0 && (
+                          <span className="text-[10px] tabular-nums text-muted">
+                            {count}
+                          </span>
+                        )}
                       </button>
                     ))}
                   </div>
-                )}
-
-                {attachments.length > 0 && (
-                  <div className="mb-2 flex flex-wrap gap-1">
-                    {attachments.map((p) => (
-                      <span
-                        key={p}
-                        className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-surface-secondary px-2 py-0.5 text-[11px]"
-                      >
-                        <FileText className="h-3 w-3 text-muted" />
-                        <span className="max-w-[160px] truncate">
-                          {fileBasename(p)}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setAttachments((prev) => prev.filter((x) => x !== p))
-                          }
-                          className="text-muted hover:text-danger"
-                        >
-                          <X className="h-3 w-3" />
-                        </button>
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div className="flex items-end gap-1.5">
-                  <Button
-                    size="icon"
-                    variant="ghost"
-                    aria-label="Приложить файл"
-                    title="Приложить файл к вопросу"
-                    onClick={attachFile}
-                    className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-foreground"
-                  >
-                    <Paperclip className="h-3.5 w-3.5" />
-                  </Button>
-                  <textarea
-                    rows={1}
-                    value={input}
-                    onChange={(e) => setInput(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (slashSuggestions.length > 0) {
-                        if (e.key === "ArrowDown") {
-                          e.preventDefault();
-                          setSlashIdx((i) => (i + 1) % slashSuggestions.length);
-                          return;
-                        }
-                        if (e.key === "ArrowUp") {
-                          e.preventDefault();
-                          setSlashIdx(
-                            (i) =>
-                              (i - 1 + slashSuggestions.length) %
-                              slashSuggestions.length,
-                          );
-                          return;
-                        }
-                        if (e.key === "Tab") {
-                          e.preventDefault();
-                          setInput(slashSuggestions[slashIdx].name);
-                          return;
-                        }
-                        if (e.key === "Escape") {
-                          e.preventDefault();
-                          setInput("");
-                          return;
-                        }
-                        if (e.key === "Enter" && !e.shiftKey) {
-                          e.preventDefault();
-                          send(slashSuggestions[slashIdx].name);
-                          return;
-                        }
-                      }
-                      if (e.key === "Enter" && !e.shiftKey) {
-                        e.preventDefault();
-                        send();
-                      }
-                    }}
-                    placeholder="Спросить или / для команд…"
-                    className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs outline-none placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
-                  />
-                  {chat.length > 0 && (
+                  {wideRightTab === "summary" && (
                     <Button
-                      size="icon"
-                      variant="ghost"
-                      aria-label="Очистить чат"
-                      onClick={() => api.clearLiveChat().then(() => setChat([]))}
-                      className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-danger"
+                      size="sm"
+                      variant="secondary"
+                      disabled={summaryBusy}
+                      onClick={refreshLiveSummary}
+                      className="h-6 gap-1 rounded-md px-2 text-[11px]"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Sparkles className="h-3 w-3 text-accent" />
+                      {summaryBusy ? "Обновляю…" : "Обновить"}
                     </Button>
                   )}
-                  <Button
-                    size="icon"
-                    variant="default"
-                    aria-label="Отправить"
-                    disabled={(!input.trim() && attachments.length === 0) || thinking}
-                    onClick={() => send()}
-                    className="h-8 w-8 shrink-0 rounded-xl"
-                  >
-                    <Send className="h-3.5 w-3.5" />
-                  </Button>
                 </div>
-              </div>
+              )}
+
+              {mode === "wide" && wideRightTab === "summary" ? (
+                renderSummaryBody()
+              ) : (
+                <>
+                  <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
+                    {chat.length === 0 && !thinking && (
+                      <div className="py-8 text-center">
+                        <div className="mx-auto mb-2.5 flex h-9 w-9 items-center justify-center rounded-xl bg-accent/15 text-accent">
+                          <Sparkles className="h-4 w-4" />
+                        </div>
+                        <p className="text-xs font-medium">
+                          Спросите ассистента прямо по ходу звонка
+                        </p>
+                        <p className="mt-1 text-[11px] text-muted">
+                          Наберите «/» для быстрых команд или выберите подсказку
+                        </p>
+                        <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+                          {QUICK_CHIPS.map((c) => (
+                            <button
+                              key={c.label}
+                              type="button"
+                              onClick={() => send(c.prompt)}
+                              className="rounded-lg border border-border/70 bg-surface px-2.5 py-1 text-[11px] text-foreground/90 transition-colors hover:bg-surface-secondary"
+                            >
+                              {c.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {chat
+                      .filter((m) => m.text && m.text.trim())
+                      .map((m) => {
+                        const isUser = m.kind === "user";
+                        return (
+                          <div
+                            key={m.id}
+                            className={`group flex gap-2 ${isUser ? "justify-end" : "justify-start"}`}
+                          >
+                            {!isUser && (
+                              <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
+                                <Bot className="h-3.5 w-3.5" />
+                              </div>
+                            )}
+                            <div
+                              className={`relative max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                                isUser
+                                  ? "bg-accent text-accent-foreground"
+                                  : "border border-border/50 bg-surface text-foreground shadow-2xs"
+                              }`}
+                            >
+                              {isUser ? (
+                                <p className="whitespace-pre-wrap">{m.text}</p>
+                              ) : (
+                                <>
+                                  <MarkdownView content={m.text ?? ""} />
+                                  <div className="mt-1.5 flex justify-end opacity-0 transition-opacity group-hover:opacity-100">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        navigator.clipboard
+                                          ?.writeText(m.text ?? "")
+                                          .catch(() => {});
+                                        setCopiedId(m.id);
+                                        setTimeout(
+                                          () =>
+                                            setCopiedId((cur) =>
+                                              cur === m.id ? null : cur,
+                                            ),
+                                          1200,
+                                        );
+                                      }}
+                                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
+                                    >
+                                      {copiedId === m.id ? (
+                                        <>
+                                          <Check className="h-3 w-3 text-emerald-500" />
+                                          Скопировано
+                                        </>
+                                      ) : (
+                                        <>
+                                          <Copy className="h-3 w-3" />
+                                          Копировать
+                                        </>
+                                      )}
+                                    </button>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                    {thinking && (
+                      <div className="flex items-center gap-2 text-xs text-muted">
+                        <Spinner size="sm" />
+                        Готовлю ответ по ходу встречи…
+                      </div>
+                    )}
+
+                    {err && (
+                      <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
+                        {err}
+                      </div>
+                    )}
+                    <div ref={chatEndRef} />
+                  </div>
+
+                  {/* Композер с вложениями и интерактивным слэш-меню */}
+                  <div className="relative border-t border-separator/70 bg-surface/75 px-3 py-2.5">
+                    {slashSuggestions.length > 0 && (
+                      <div className="meet-popover absolute bottom-full left-3 right-3 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 p-1 shadow-xl backdrop-blur-md">
+                        {slashSuggestions.map((cmd, i) => (
+                          <button
+                            key={cmd.name}
+                            type="button"
+                            onMouseDown={(e) => {
+                              e.preventDefault();
+                              send(cmd.name);
+                            }}
+                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                              i === slashIdx
+                                ? "bg-surface-secondary text-foreground"
+                                : "text-foreground/85 hover:bg-surface-secondary/70"
+                            }`}
+                          >
+                            <span className="font-mono font-medium text-accent">
+                              {cmd.name}
+                            </span>
+                            <span className="truncate text-[11px] text-muted">
+                              {cmd.desc}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {attachments.length > 0 && (
+                      <div className="mb-2 flex flex-wrap gap-1">
+                        {attachments.map((p) => (
+                          <span
+                            key={p}
+                            className="inline-flex items-center gap-1 rounded-lg border border-border/60 bg-surface-secondary px-2 py-0.5 text-[11px]"
+                          >
+                            <FileText className="h-3 w-3 text-muted" />
+                            <span className="max-w-[160px] truncate">
+                              {fileBasename(p)}
+                            </span>
+                            <button
+                              type="button"
+                              aria-label={`Удалить вложение ${fileBasename(p)}`}
+                              onClick={() =>
+                                setAttachments((prev) => prev.filter((x) => x !== p))
+                              }
+                              className="text-muted hover:text-danger"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="flex items-end gap-1.5">
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            aria-label="Приложить файл"
+                            onClick={attachFile}
+                            className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-foreground"
+                          >
+                            <Paperclip className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">Приложить файл к вопросу</TooltipContent>
+                      </Tooltip>
+                      <textarea
+                        rows={1}
+                        value={input}
+                        onChange={(e) => setInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (slashSuggestions.length > 0) {
+                            if (e.key === "ArrowDown") {
+                              e.preventDefault();
+                              setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+                              return;
+                            }
+                            if (e.key === "ArrowUp") {
+                              e.preventDefault();
+                              setSlashIdx(
+                                (i) =>
+                                  (i - 1 + slashSuggestions.length) %
+                                  slashSuggestions.length,
+                              );
+                              return;
+                            }
+                            if (e.key === "Tab") {
+                              e.preventDefault();
+                              setInput(slashSuggestions[slashIdx].name);
+                              return;
+                            }
+                            if (e.key === "Escape") {
+                              e.preventDefault();
+                              setInput("");
+                              return;
+                            }
+                            if (e.key === "Enter" && !e.shiftKey) {
+                              e.preventDefault();
+                              send(slashSuggestions[slashIdx].name);
+                              return;
+                            }
+                          }
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            send();
+                          }
+                        }}
+                        placeholder="Спросить или / для команд…"
+                        className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs outline-none placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
+                      />
+                      {chat.length > 0 && (
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <Button
+                              size="icon"
+                              variant="ghost"
+                              aria-label="Очистить чат"
+                              onClick={() => setClearChatOpen(true)}
+                              className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-danger"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">Очистить живой чат</TooltipContent>
+                        </Tooltip>
+                      )}
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="icon"
+                            variant="default"
+                            aria-label="Отправить"
+                            disabled={(!input.trim() && attachments.length === 0) || thinking}
+                            onClick={() => send()}
+                            className="h-8 w-8 shrink-0 rounded-xl"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">Отправить (Enter)</TooltipContent>
+                      </Tooltip>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           )}
+          </div>
         </div>
       </div>
 
@@ -1073,8 +1337,28 @@ export function LiveHud() {
         description="Аудиодорожки и живой чат этой встречи будут удалены без сохранения на диск."
         confirmLabel="Удалить запись"
         destructive
+        onConfirm={() => stopRec(true)}
+      />
+
+      <ConfirmDialog
+        open={stopTempOpen}
+        onOpenChange={setStopTempOpen}
+        title="Завершить временную встречу?"
+        description="Аудиодорожки и живой чат временной встречи не сохраняются на диск после остановки."
+        confirmLabel="Завершить"
+        destructive
+        onConfirm={() => stopRec(false)}
+      />
+
+      <ConfirmDialog
+        open={clearChatOpen}
+        onOpenChange={setClearChatOpen}
+        title="Очистить живой чат?"
+        description="Вся переписка текущей сессии с ассистентом будет удалена."
+        confirmLabel="Очистить"
+        destructive
         onConfirm={() => {
-          api.stopRecording(true).catch((e) => setErr(String(e)));
+          api.clearLiveChat().then(() => setChat([])).catch(() => {});
         }}
       />
     </div>

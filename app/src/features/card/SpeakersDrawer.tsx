@@ -1,24 +1,54 @@
 import { useMemo, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Check,
+  Filter,
+  Play,
+  RefreshCw,
+  Scissors,
+  Undo2,
+  UserCheck,
+  Users,
+  X,
+} from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, RefreshCw, Scissors, Undo2, UserCheck, Users, X } from "lucide-react";
-import { formatShortDuration, speakerBadgeClass } from "../../lib/format";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
+import { formatDuration, formatShortDuration, speakerBadgeClass } from "../../lib/format";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
+import { playClock, useUiStore } from "../../lib/store";
+import type { Segment } from "../../lib/types";
 
 interface Props {
   recordingId: string;
   open: boolean;
+  hasAudio?: boolean;
+  segments?: Segment[];
   onClose: () => void;
 }
 
-export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
+export function SpeakersDrawer({
+  recordingId,
+  open,
+  hasAudio = false,
+  segments = [],
+  onClose,
+}: Props) {
   const qc = useQueryClient();
+  const speakerFilter = useUiStore((s) => s.transcriptSpeakerFilter);
+  const setSpeakerFilter = useUiStore((s) => s.setTranscriptSpeakerFilter);
+  const setCardTab = useUiStore((s) => s.setCardTab);
+  const showToast = useUiStore((s) => s.showToast);
+
   const [editing, setEditing] = useState<string | null>(null);
   const [draftName, setDraftName] = useState("");
   const [saveVoice, setSaveVoice] = useState(true);
   const [notice, setNotice] = useState<string | null>(null);
+  const [rediarizeConfirmOpen, setRediarizeConfirmOpen] = useState(false);
+  const [splitTarget, setSplitTarget] = useState<string | null>(null);
+
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
@@ -44,6 +74,17 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
       .slice(0, 6);
   }, [draftName, editing, voices]);
 
+  const sampleStartBySpeaker = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const seg of segments) {
+      const name = seg.speaker || "Собеседник";
+      if (!map.has(name)) {
+        map.set(name, seg.start);
+      }
+    }
+    return map;
+  }, [segments]);
+
   const refresh = () => {
     qc.invalidateQueries({ queryKey: ["recording-speakers", recordingId] });
     qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
@@ -54,9 +95,12 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
   const renameMut = useMutation({
     mutationFn: (p: { oldName: string; newName: string; save: boolean }) =>
       api.renameRecordingSpeaker(recordingId, p.oldName, p.newName, p.save),
-    onSuccess: () => {
+    onSuccess: (_count, vars) => {
       setEditing(null);
       setNotice(null);
+      if (speakerFilter === vars.oldName) {
+        setSpeakerFilter(vars.newName);
+      }
       refresh();
     },
     onError: (e) => setNotice(String(e)),
@@ -66,10 +110,14 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
     mutationFn: (speakerName: string) =>
       api.splitRecordingSpeaker(recordingId, speakerName),
     onSuccess: (res) => {
+      setSplitTarget(null);
       setNotice(`Разделено на «${res.name_a}» и «${res.name_b}»`);
       refresh();
     },
-    onError: (e) => setNotice(String(e)),
+    onError: (e) => {
+      setSplitTarget(null);
+      setNotice(String(e));
+    },
   });
 
   const rediarizeMut = useMutation({
@@ -77,6 +125,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
     onSuccess: (job) => {
       useJobsStore.getState().upsertJob(job);
       setNotice("Запущено переразделение спикеров без повторной расшифровки");
+      showToast("Запущено переразделение спикеров", "info");
     },
     onError: (e) => setNotice(String(e)),
   });
@@ -86,6 +135,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
     onSuccess: () => {
       setNotice(null);
       refresh();
+      showToast("Последнее изменение спикеров отменено", "success");
     },
   });
 
@@ -99,6 +149,11 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
         <div className="flex min-w-0 items-center gap-2">
           <Users className="h-4 w-4 shrink-0 text-accent" />
           <h3 className="whitespace-nowrap text-xs font-semibold">Спикеры</h3>
+          {speakers.length > 0 && (
+            <span className="rounded-md bg-surface-secondary px-1.5 py-0.5 font-mono text-[10px] tabular-nums text-muted">
+              {speakers.length}
+            </span>
+          )}
         </div>
         <div className="flex shrink-0 items-center gap-1">
           {data?.can_undo && (
@@ -113,14 +168,19 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
               Отменить
             </Button>
           )}
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Закрыть панель спикеров"
-            className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={onClose}
+                aria-label="Закрыть панель спикеров"
+                className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="left">Закрыть панель спикеров</TooltipContent>
+          </Tooltip>
         </div>
       </div>
 
@@ -130,6 +190,7 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
           <button
             type="button"
             onClick={() => setNotice(null)}
+            aria-label="Скрыть сообщение"
             className="shrink-0 text-muted hover:text-foreground"
           >
             <X className="h-3 w-3" />
@@ -146,10 +207,15 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
           speakers.map((spk) => {
             const isEditing = editing === spk.name;
             const suggestions = spk.suggestions ?? [];
+            const sampleStart = sampleStartBySpeaker.get(spk.name);
+            const isFiltered = speakerFilter === spk.name;
+
             return (
               <div
                 key={spk.name}
-                className="rounded-xl border border-border/60 bg-surface p-3 shadow-2xs"
+                className={`rounded-xl border bg-surface p-3 shadow-2xs transition-colors ${
+                  isFiltered ? "border-accent/60 ring-1 ring-accent/25" : "border-border/60"
+                }`}
               >
                 <div className="flex items-center justify-between gap-2">
                   <span
@@ -159,9 +225,37 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                   >
                     {spk.name}
                   </span>
-                  <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
-                    {spk.share_pct}%
-                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          aria-label={
+                            isFiltered
+                              ? `Снять фильтр по «${spk.name}»`
+                              : `Показать только реплики «${spk.name}»`
+                          }
+                          onClick={() => {
+                            setSpeakerFilter(isFiltered ? null : spk.name);
+                            setCardTab("transcript");
+                          }}
+                          className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
+                            isFiltered
+                              ? "bg-accent/15 text-accent"
+                              : "text-muted hover:bg-surface-secondary hover:text-foreground"
+                          }`}
+                        >
+                          <Filter className="h-3 w-3" />
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="left">
+                        {isFiltered ? "Снять фильтр реплик" : "Показать только реплики спикера"}
+                      </TooltipContent>
+                    </Tooltip>
+                    <span className="font-mono text-[11px] tabular-nums text-muted">
+                      {spk.share_pct}%
+                    </span>
+                  </div>
                 </div>
 
                 {/* Полоса доли речи */}
@@ -184,9 +278,28 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                 </div>
 
                 {spk.sample_quote && (
-                  <p className="mt-2 line-clamp-2 text-[11px] italic text-muted">
-                    «{spk.sample_quote}»
-                  </p>
+                  <div className="mt-2 flex items-start gap-2 rounded-lg bg-surface-secondary/45 px-2 py-1.5">
+                    {hasAudio && sampleStart !== undefined && (
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={`Прослушать голос «${spk.name}»`}
+                            onClick={() => playClock.seek(sampleStart)}
+                            className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent transition-colors hover:bg-accent hover:text-accent-foreground"
+                          >
+                            <Play className="h-2.5 w-2.5 translate-x-[0.5px] fill-current" />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="left">
+                          Прослушать фрагмент ({formatDuration(sampleStart)})
+                        </TooltipContent>
+                      </Tooltip>
+                    )}
+                    <p className="line-clamp-2 flex-1 text-[11px] italic leading-relaxed text-muted">
+                      «{spk.sample_quote}»
+                    </p>
+                  </div>
                 )}
 
                 {/* Подсказки похожих голосов из базы (в 1 клик) */}
@@ -306,16 +419,22 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
                       Переименовать или объединить
                     </button>
                     {spk.segment_count >= 2 && (
-                      <button
-                        type="button"
-                        disabled={splitMut.isPending}
-                        title="Разделить реплики этого спикера на два голоса"
-                        onClick={() => splitMut.mutate(spk.name)}
-                        className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
-                      >
-                        <Scissors className="h-3 w-3" />
-                        Разделить
-                      </button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            disabled={splitMut.isPending}
+                            onClick={() => setSplitTarget(spk.name)}
+                            className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
+                          >
+                            <Scissors className="h-3 w-3" />
+                            Разделить
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="left">
+                          Разделить реплики этого спикера на два голоса
+                        </TooltipContent>
+                      </Tooltip>
                     )}
                   </div>
                 )}
@@ -326,18 +445,52 @@ export function SpeakersDrawer({ recordingId, open, onClose }: Props) {
       </div>
 
       <div className="shrink-0 border-t border-separator/70 bg-surface px-3 py-2.5">
-        <Button
-          size="sm"
-          variant="outline"
-          title="Переразделить спикеров и переузнать голоса без повторного ASR"
-          disabled={rediarizeMut.isPending || isJobRunning}
-          onClick={() => rediarizeMut.mutate()}
-          className="h-8 w-full gap-1.5 rounded-xl text-xs"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
-          Переразделить спикеров
-        </Button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={rediarizeMut.isPending || isJobRunning}
+              onClick={() => setRediarizeConfirmOpen(true)}
+              className="h-8 w-full gap-1.5 rounded-xl text-xs"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`} />
+              Переразделить спикеров
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="top">
+            Переразделить спикеров и переузнать голоса без повторного ASR
+          </TooltipContent>
+        </Tooltip>
       </div>
+
+      <ConfirmDialog
+        open={rediarizeConfirmOpen}
+        onOpenChange={setRediarizeConfirmOpen}
+        title="Переразделить спикеров?"
+        description="Разметка спикеров будет пересчитана заново без повторной расшифровки текста. Несохранённые в базе голосов имена могут быть заменены."
+        confirmLabel="Переразделить"
+        pending={rediarizeMut.isPending}
+        onConfirm={() => rediarizeMut.mutate()}
+      />
+
+      <ConfirmDialog
+        open={splitTarget !== null}
+        onOpenChange={(v) => {
+          if (!v) setSplitTarget(null);
+        }}
+        title="Разделить спикера на два голоса?"
+        description={
+          splitTarget
+            ? `Реплики «${splitTarget}» будут разделены на два отдельных голоса по сходству речи. При необходимости изменение можно отменить кнопкой «Отменить».`
+            : ""
+        }
+        confirmLabel="Разделить"
+        pending={splitMut.isPending}
+        onConfirm={() => {
+          if (splitTarget) splitMut.mutate(splitTarget);
+        }}
+      />
     </aside>
   );
 }

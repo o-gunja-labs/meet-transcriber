@@ -3,6 +3,7 @@ import { Kbd } from "./ui/kbd";
 import { useQuery } from "@tanstack/react-query";
 import {
   FileText,
+  Home,
   Mic,
   Moon,
   RefreshCw,
@@ -34,12 +35,14 @@ export function CommandPalette({
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const setSection = useUiStore((s) => s.setSection);
+  const selectedId = useUiStore((s) => s.selectedId);
   const selectRecording = useUiStore((s) => s.selectRecording);
   const isRecording = useRecordingStore((s) => s.recording.active);
 
   const [query, setQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const { data: hits = [] } = useQuery({
     queryKey: ["cmd-search", query],
@@ -57,12 +60,28 @@ export function CommandPalette({
       {
         id: "act-record",
         label: isRecording ? "Остановить текущую запись" : "Начать новую запись",
+        shortcut: "⌘R",
         icon: isRecording ? Square : Mic,
         run: onToggleRecord,
       },
+      ...(selectedId
+        ? [
+            {
+              id: "act-home",
+              label: "Перейти на главную встреч",
+              shortcut: "⌘1",
+              icon: Home,
+              run: () => {
+                setSection("recordings");
+                selectRecording(null);
+              },
+            },
+          ]
+        : []),
       {
         id: "act-hud",
         label: "Открыть плавающий ассистент (HUD)",
+        shortcut: null,
         icon: Sparkles,
         run: () => {
           api.openLiveHud().catch(() => {});
@@ -71,29 +90,33 @@ export function CommandPalette({
       {
         id: "act-voices",
         label: "Открыть базу голосов",
+        shortcut: "⌘2",
         icon: Users,
         run: () => setSection("voices"),
       },
       {
         id: "act-settings",
         label: "Открыть настройки",
+        shortcut: "⌘,",
         icon: SettingsIcon,
         run: () => setSection("settings"),
       },
       {
         id: "act-theme",
         label: isDark ? "Переключить на светлую тему" : "Переключить на тёмную тему",
+        shortcut: null,
         icon: isDark ? Sun : Moon,
         run: onToggleTheme,
       },
       {
         id: "act-sync",
         label: "Обновить индекс библиотеки",
+        shortcut: null,
         icon: RefreshCw,
         run: onSync,
       },
     ],
-    [isDark, isRecording, onSync, onToggleRecord, onToggleTheme, setSection],
+    [isDark, isRecording, onSync, onToggleRecord, onToggleTheme, selectRecording, selectedId, setSection],
   );
 
   const filteredActions = useMemo(() => {
@@ -116,6 +139,11 @@ export function CommandPalette({
     setCursor(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!open) return;
+    itemRefs.current[cursor]?.scrollIntoView({ block: "nearest" });
+  }, [cursor, open]);
+
   if (!open) return null;
 
   const executeAt = (idx: number) => {
@@ -135,7 +163,7 @@ export function CommandPalette({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-[14vh] backdrop-blur-xs"
+      className="meet-fade-in fixed inset-0 z-50 flex items-start justify-center bg-black/45 pt-[14vh] backdrop-blur-xs"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setOpen(false);
       }}
@@ -144,7 +172,7 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label="Палитра команд"
-        className="w-full max-w-xl overflow-hidden rounded-2xl border border-border/80 bg-surface shadow-2xl"
+        className="meet-popover w-full max-w-xl overflow-hidden rounded-2xl border border-border/80 bg-surface shadow-2xl"
       >
         <div className="flex items-center gap-3 border-b border-separator/80 px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-muted" />
@@ -186,6 +214,9 @@ export function CommandPalette({
                 return (
                   <button
                     key={rec.id}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setCursor(idx)}
                     onClick={() => executeAt(idx)}
@@ -235,15 +266,23 @@ export function CommandPalette({
                 return (
                   <button
                     key={act.id}
+                    ref={(el) => {
+                      itemRefs.current[idx] = el;
+                    }}
                     type="button"
                     onMouseEnter={() => setCursor(idx)}
                     onClick={() => executeAt(idx)}
-                    className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
+                    className={`flex w-full items-center justify-between gap-2.5 rounded-xl px-2.5 py-2 text-left text-sm transition-colors ${
                       active ? "bg-surface-secondary text-foreground" : "text-foreground/90"
                     }`}
                   >
-                    <Icon className="h-4 w-4 text-muted" />
-                    <span>{act.label}</span>
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <Icon className="h-4 w-4 shrink-0 text-muted" />
+                      <span className="truncate">{act.label}</span>
+                    </span>
+                    {act.shortcut && (
+                      <Kbd className="shrink-0 text-[10px]">{act.shortcut}</Kbd>
+                    )}
                   </button>
                 );
               })}

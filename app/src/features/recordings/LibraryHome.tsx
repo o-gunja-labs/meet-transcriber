@@ -1,14 +1,24 @@
+import { useEffect, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AudioLines, ChevronRight, Circle, Upload } from "lucide-react";
 import { Button } from "../../components/ui/button";
-import { formatDateTime, formatShortDuration } from "../../lib/format";
+import { categoryLabel, formatDateTime, formatShortDuration } from "../../lib/format";
 import { api } from "../../lib/ipc";
+import { useJobsStore } from "../../lib/jobsStore";
 import { useRecordingStore } from "../../lib/recordingStore";
-import type { RecordingSummary } from "../../lib/types";
+import {
+  formatAutoRecordSummary,
+  getRecordingBadge,
+  recordingBadgeClass,
+} from "../../lib/recordingStatus";
+import { useUiStore } from "../../lib/store";
+import type { RecordingSummary, Settings } from "../../lib/types";
 
 interface Props {
   recordings: RecordingSummary[];
   totalCount: number;
-  autoRecordEnabled: boolean;
+  autoRecord: Settings["auto_record"];
   onStartRecord: () => void;
   onSelectRecording: (id: string) => void;
 }
@@ -22,23 +32,172 @@ function pluralRecordings(n: number): string {
 }
 
 /**
- * Домашний экран раздела «Записи» (по структуре 0.6.8 в shadcn/ui),
- * показывается, когда в списке не выбрана конкретная встреча.
+ * Домашний экран раздела «Записи» (по структуре 0.6.8 в shadcn/ui):
+ * при пустой библиотеке показывает приветственный экран с drag-and-drop,
+ * при наличии записей — карточку «Новая встреча» и блок «Последняя».
  */
 export function LibraryHome({
   recordings,
   totalCount,
-  autoRecordEnabled,
+  autoRecord,
   onStartRecord,
   onSelectRecording,
 }: Props) {
   const recording = useRecordingStore((s) => s.recording);
+  const jobs = useJobsStore((s) => s.jobs);
+  const showToast = useUiStore((s) => s.showToast);
+  const [dragging, setDragging] = useState(false);
+
+  const { data: groups = [] } = useQuery({
+    queryKey: ["groups"],
+    queryFn: api.listGroups,
+    staleTime: 60_000,
+  });
+
+  const { data: categories = [] } = useQuery({
+    queryKey: ["categories"],
+    queryFn: api.listCategories,
+    staleTime: 60_000,
+  });
+
+  // Поддержка перетаскивания аудиофайла на пустой домашний экран (в Tauri webview)
+  useEffect(() => {
+    if (totalCount > 0) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    const supported = /\.(opus|wav|mp3|m4a|ogg|flac|webm)$/i;
+
+    const attach = async () => {
+      try {
+        const fn = await getCurrentWebview().onDragDropEvent(async (event) => {
+          const t = event.payload.type;
+          if (t === "enter" || t === "over") {
+            setDragging(true);
+          } else if (t === "leave") {
+            setDragging(false);
+          } else if (t === "drop") {
+            setDragging(false);
+            const paths = event.payload.paths.filter((p) => supported.test(p));
+            for (const p of paths) {
+              try {
+                const imported = await api.importAudioFile(p, true);
+                onSelectRecording(imported.id);
+              } catch (err) {
+                showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
+              }
+            }
+          }
+        });
+        if (cancelled) fn();
+        else unlisten = fn;
+      } catch {
+        // Вне Tauri webview
+      }
+    };
+    attach();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [onSelectRecording, showToast, totalCount]);
+
   const latest = recordings[0] ?? null;
+  const autoSummary = formatAutoRecordSummary(autoRecord);
 
   const handleImport = async () => {
-    const imported = await api.pickAndImportAudio().catch(() => null);
-    if (imported) onSelectRecording(imported.id);
+    try {
+      const imported = await api.pickAndImportAudio();
+      if (imported) onSelectRecording(imported.id);
+    } catch (err) {
+      showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
+    }
   };
+
+  // Пустая библиотека — экран «Записей пока нет»
+  if (totalCount === 0) {
+    return (
+      <main
+        onDragOver={(e) => {
+          e.preventDefault();
+          setDragging(true);
+        }}
+        onDragLeave={(e) => {
+          if (e.currentTarget === e.target) setDragging(false);
+        }}
+        onDrop={(e) => {
+          e.preventDefault();
+          setDragging(false);
+        }}
+        className="meet-panel-enter relative flex h-full flex-1 flex-col items-center justify-center overflow-y-auto bg-background px-8 py-12"
+      >
+        <div className="flex w-full max-w-md flex-col items-center rounded-2xl border border-border/75 bg-surface px-7 py-8 text-center shadow-2xs">
+          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-surface-secondary text-accent">
+            <AudioLines className="h-5 w-5" />
+          </div>
+          <h2 className="mt-4 text-lg font-semibold tracking-tight text-foreground">
+            Записей пока нет
+          </h2>
+          <p className="mt-1.5 text-xs leading-relaxed text-muted">
+            {autoRecord.enabled
+              ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать вручную, импортировать аудиофайл или перетащить его прямо сюда."
+              : "Начните запись вручную, импортируйте готовый аудиофайл или перетащите его прямо в это окно."}
+          </p>
+
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+            <Button
+              size="default"
+              variant="default"
+              disabled={recording.active}
+              className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
+              onClick={onStartRecord}
+            >
+              <Circle className="h-2.5 w-2.5 fill-current" />
+              {recording.active ? "Запись уже идёт" : "Начать запись"}
+            </Button>
+            <Button
+              size="default"
+              variant="outline"
+              className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
+              onClick={handleImport}
+            >
+              <Upload className="h-3.5 w-3.5 text-muted" />
+              Импортировать файл
+            </Button>
+          </div>
+
+          <div className="mt-5 flex w-full items-center justify-center gap-2 border-t border-separator/60 pt-4 text-xs text-muted">
+            <span
+              aria-hidden="true"
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                autoRecord.enabled ? "bg-emerald-500" : "bg-muted/40"
+              }`}
+            />
+            <span className="leading-snug">{autoSummary}</span>
+          </div>
+        </div>
+
+        {dragging && (
+          <div className="pointer-events-none absolute inset-4 z-20 flex flex-col items-center justify-center gap-2 rounded-2xl bg-surface/95 text-center ring-2 ring-accent">
+            <Upload className="h-6 w-6 text-accent" />
+            <p className="text-xs font-medium text-foreground">
+              Отпустите аудиофайл для импорта и расшифровки
+            </p>
+          </div>
+        )}
+      </main>
+    );
+  }
+
+  const latestBadge = latest
+    ? getRecordingBadge(latest, jobs[latest.id], recording)
+    : null;
+  const latestGroup = latest?.group_id
+    ? groups.find((g) => g.id === latest.group_id) ?? null
+    : null;
+  const latestCategory = latest?.category_id
+    ? categories.find((c) => c.id === latest.category_id)?.label ??
+      categoryLabel(latest.category_id)
+    : null;
 
   return (
     <main className="meet-panel-enter flex h-full flex-1 flex-col overflow-y-auto bg-background px-8 py-12">
@@ -52,14 +211,14 @@ export function LibraryHome({
           </span>
         </header>
 
-        {/* Карточка быстрого старта новой встречи (как в 0.6.8) */}
+        {/* Карточка быстрого старта новой встречи */}
         <section className="rounded-2xl border border-border/75 bg-surface p-6 shadow-2xs">
           <div className="space-y-1.5">
             <h3 className="text-base font-semibold tracking-tight text-foreground">
               Новая встреча
             </h3>
             <p className="text-xs leading-relaxed text-muted">
-              {autoRecordEnabled
+              {autoRecord.enabled
                 ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать и вручную или импортировать готовый аудиофайл."
                 : "Начните запись вручную или импортируйте готовый аудиофайл с диска."}
             </p>
@@ -91,14 +250,10 @@ export function LibraryHome({
             <span
               aria-hidden="true"
               className={`h-2 w-2 shrink-0 rounded-full ${
-                autoRecordEnabled ? "bg-emerald-500" : "bg-muted/40"
+                autoRecord.enabled ? "bg-emerald-500" : "bg-muted/40"
               }`}
             />
-            <span>
-              {autoRecordEnabled
-                ? "Автозапись звонков включена"
-                : "Автозапись звонков выключена"}
-            </span>
+            <span className="leading-snug">{autoSummary}</span>
           </div>
         </section>
 
@@ -118,22 +273,43 @@ export function LibraryHome({
                 <div className="truncate text-sm font-medium text-foreground">
                   {latest.title}
                 </div>
-                <div className="mt-0.5 flex items-center gap-2 text-xs text-muted">
+                <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted">
                   <span>{formatDateTime(latest.started_at)}</span>
                   <span className="font-mono tabular-nums">
                     {formatShortDuration(latest.duration_s)}
                   </span>
+                  {latestGroup && (
+                    <span className="inline-flex items-center gap-1 rounded-md bg-accent/10 px-1.5 py-0.5 text-[10.5px] font-medium text-accent">
+                      {latestGroup.color && (
+                        <span
+                          aria-hidden="true"
+                          className="h-1.5 w-1.5 rounded-full"
+                          style={{ backgroundColor: latestGroup.color }}
+                        />
+                      )}
+                      <span className="max-w-[120px] truncate">{latestGroup.name}</span>
+                    </span>
+                  )}
+                  {latestCategory && (
+                    <span className="max-w-[110px] truncate rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10.5px] text-muted">
+                      {latestCategory}
+                    </span>
+                  )}
                 </div>
               </div>
-              <span
-                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                  latest.has_transcript
-                    ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                    : "bg-surface-secondary text-muted"
-                }`}
-              >
-                {latest.has_transcript ? "Готово" : "Без текста"}
-              </span>
+              {latestBadge ? (
+                <span
+                  className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${recordingBadgeClass(
+                    latestBadge.tone,
+                  )}`}
+                >
+                  {latestBadge.text}
+                </span>
+              ) : (
+                <span className="shrink-0 rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+                  Готово
+                </span>
+              )}
               <ChevronRight className="h-4 w-4 shrink-0 text-muted transition-transform group-hover:translate-x-0.5 group-hover:text-foreground" />
             </button>
           </section>

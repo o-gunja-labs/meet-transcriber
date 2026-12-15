@@ -7,8 +7,12 @@ import {
   DropdownMenuTrigger,
 } from "../../components/ui/dropdown-menu";
 import { Slider } from "../../components/ui/slider";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
+  AudioLines,
+  Check,
   ChevronRight,
+  HelpCircle,
   ListVideo,
   Pause,
   Play,
@@ -120,6 +124,9 @@ export function AudioPlayer({
   const setTrackMode = useUiStore((s) => s.setTrackMode);
   const onlyImportant = useUiStore((s) => s.onlyImportant);
   const setOnlyImportant = useUiStore((s) => s.setOnlyImportant);
+  const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
+  const isMac =
+    typeof navigator !== "undefined" && /mac/i.test(navigator.platform);
 
   const audioRef = useRef<HTMLAudioElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
@@ -306,9 +313,50 @@ export function AudioPlayer({
     }
   }, []);
 
-  // Горячие клавиши плеера (Space/K, J/L, ←/→, M, 0..9)
+  const jumpChapter = useCallback(
+    (dir: -1 | 1) => {
+      if (chapterSpans.length === 0) return;
+      const cur = audioRef.current?.currentTime ?? playClock.getTime();
+      let idx = 0;
+      for (let i = chapterSpans.length - 1; i >= 0; i--) {
+        if (chapterSpans[i].start <= cur + 0.5) {
+          idx = i;
+          break;
+        }
+      }
+      const next = Math.max(0, Math.min(chapterSpans.length - 1, idx + dir));
+      const target = chapterSpans[next].start;
+      if (audioRef.current) audioRef.current.currentTime = target;
+      playClock.setTime(target);
+    },
+    [chapterSpans],
+  );
+
+  const jumpTurn = useCallback(
+    (dir: -1 | 1) => {
+      if (segments.length === 0) return;
+      const cur = audioRef.current?.currentTime ?? playClock.getTime();
+      let idx = 0;
+      for (let i = segments.length - 1; i >= 0; i--) {
+        if (segments[i].start <= cur + 0.25) {
+          idx = i;
+          break;
+        }
+      }
+      const next = Math.max(0, Math.min(segments.length - 1, idx + dir));
+      const target = segments[next].start;
+      if (audioRef.current) audioRef.current.currentTime = target;
+      playClock.setTime(target);
+    },
+    [segments],
+  );
+
+  // Горячие клавиши плеера (Space/K, J/L, ←/→, Shift+←/→, ⌥/Ctrl+←/→, M, 0..9)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (commandPaletteOpen) return;
+      if (document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -320,11 +368,36 @@ export function AudioPlayer({
       ) {
         return;
       }
+
+      // Соседняя реплика: Option+←/→ на macOS, Ctrl+←/→ на Windows/Linux
+      const turnMod = isMac
+        ? e.altKey && !e.metaKey && !e.ctrlKey
+        : e.ctrlKey && !e.altKey && !e.metaKey;
+      if (turnMod && !e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        jumpTurn(e.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
+
       if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-      if (e.code === "Space") {
+      if (e.shiftKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+        e.preventDefault();
+        jumpChapter(e.key === "ArrowLeft" ? -1 : 1);
+        return;
+      }
+
+      if (e.shiftKey) return;
+
+      if (e.code === "Space" || e.code === "KeyK") {
         e.preventDefault();
         togglePlay();
+      } else if (e.code === "KeyJ") {
+        e.preventDefault();
+        skip(-10);
+      } else if (e.code === "KeyL") {
+        e.preventDefault();
+        skip(10);
       } else if (e.key === "ArrowLeft") {
         e.preventDefault();
         skip(-5);
@@ -344,7 +417,7 @@ export function AudioPlayer({
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [duration, skip, toggleMute, togglePlay]);
+  }, [commandPaletteOpen, duration, isMac, jumpChapter, jumpTurn, skip, toggleMute, togglePlay]);
 
   const cycleSpeed = () => {
     const next = (speedIdx + 1) % SPEEDS.length;
@@ -458,7 +531,18 @@ export function AudioPlayer({
         onMouseLeave={() => {
           if (!scrubbing) setHoverInfo(null);
         }}
-        className="group relative flex h-5 cursor-pointer select-none items-center"
+        onKeyDown={(e) => {
+          if (e.key === "Home") {
+            e.preventDefault();
+            if (audioRef.current) audioRef.current.currentTime = 0;
+            playClock.setTime(0);
+          } else if (e.key === "End" && duration > 0) {
+            e.preventDefault();
+            if (audioRef.current) audioRef.current.currentTime = duration;
+            playClock.setTime(duration);
+          }
+        }}
+        className="group relative flex h-5 cursor-pointer select-none items-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
       >
         {/* SVG-кривая важности («самые пересматриваемые»), появляется при наведении */}
         {importanceCurve && (
@@ -599,26 +683,34 @@ export function AudioPlayer({
             )}
           </Button>
 
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Назад на 10 секунд"
-            title="Назад 10 с"
-            className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
-            onClick={() => skip(-10)}
-          >
-            <RotateCcw className="h-3.5 w-3.5" />
-          </Button>
-          <Button
-            size="icon-sm"
-            variant="ghost"
-            aria-label="Вперёд на 10 секунд"
-            title="Вперёд 10 с"
-            className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
-            onClick={() => skip(10)}
-          >
-            <RotateCw className="h-3.5 w-3.5" />
-          </Button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Назад на 10 секунд"
+                className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
+                onClick={() => skip(-10)}
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top">Назад 10 с (J)</TooltipContent>
+          </Tooltip>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                aria-label="Вперёд на 10 секунд"
+                className="h-7 w-7 shrink-0 rounded-lg text-muted hover:text-foreground"
+                onClick={() => skip(10)}
+              >
+                <RotateCw className="h-3.5 w-3.5" />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="top">Вперёд 10 с (L)</TooltipContent>
+          </Tooltip>
 
           {/* Громкость с плавно раскрывающимся слайдером */}
           <div className="group/vol flex shrink-0 items-center">
@@ -694,53 +786,112 @@ export function AudioPlayer({
           )}
         </div>
 
-        {/* Правая группа: Только важное, скорость, дорожки */}
+        {/* Правая группа: Только важное, скорость, дорожки, клавиши */}
         <div className="flex shrink-0 items-center gap-1.5">
           {importantRanges.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setOnlyImportant(!onlyImportant)}
-              title="Воспроизводить только важные моменты"
-              className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition-colors @[780px]:px-2.5 ${
-                onlyImportant
-                  ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                  : "border-border/60 bg-surface-secondary/60 text-muted hover:text-foreground"
-              }`}
-            >
-              <Sparkles className="h-3 w-3 shrink-0" />
-              <span className="hidden @[780px]:inline">Только важное</span>
-            </button>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <button
+                  type="button"
+                  onClick={() => setOnlyImportant(!onlyImportant)}
+                  className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition-colors @[780px]:px-2.5 ${
+                    onlyImportant
+                      ? "border-amber-500/40 bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      : "border-border/60 bg-surface-secondary/60 text-muted hover:text-foreground"
+                  }`}
+                >
+                  <Sparkles className="h-3 w-3 shrink-0" />
+                  <span className="hidden @[780px]:inline">Только важное</span>
+                </button>
+              </TooltipTrigger>
+              <TooltipContent side="top">Воспроизводить только важные моменты</TooltipContent>
+            </Tooltip>
           )}
 
-          <button
-            type="button"
-            onClick={cycleSpeed}
-            title="Скорость воспроизведения"
-            className="rounded-lg border border-border/60 bg-surface-secondary/60 px-2 py-1 text-[11.5px] font-medium tabular-nums text-foreground/85 transition-colors hover:bg-surface-secondary"
-          >
-            {SPEEDS[speedIdx]}×
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={cycleSpeed}
+                className="rounded-lg border border-border/60 bg-surface-secondary/60 px-2 py-1 text-[11.5px] font-medium tabular-nums text-foreground/85 transition-colors hover:bg-surface-secondary"
+              >
+                {SPEEDS[speedIdx]}×
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top">Скорость воспроизведения</TooltipContent>
+          </Tooltip>
 
           {tracks.sys && tracks.mic && (
-            <div className="hidden items-center gap-0.5 rounded-lg border border-border/60 bg-surface-secondary/60 p-0.5 text-[11px] @[540px]:flex">
-              {trackButtons
-                .filter((b) => b.available)
-                .map((b) => (
-                  <button
-                    key={b.id}
-                    type="button"
-                    onClick={() => handleTrackSwitch(b.id)}
-                    className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
-                      trackMode === b.id
-                        ? "bg-surface font-medium text-foreground shadow-2xs"
-                        : "text-muted hover:text-foreground"
-                    }`}
-                  >
-                    {b.label}
-                  </button>
-                ))}
-            </div>
+            <>
+              <div className="hidden items-center gap-0.5 rounded-lg border border-border/60 bg-surface-secondary/60 p-0.5 text-[11px] @[540px]:flex">
+                {trackButtons
+                  .filter((b) => b.available)
+                  .map((b) => (
+                    <button
+                      key={b.id}
+                      type="button"
+                      onClick={() => handleTrackSwitch(b.id)}
+                      className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
+                        trackMode === b.id
+                          ? "bg-surface font-medium text-foreground shadow-2xs"
+                          : "text-muted hover:text-foreground"
+                      }`}
+                    >
+                      {b.label}
+                    </button>
+                  ))}
+              </div>
+              <div className="@[540px]:hidden">
+                <DropdownMenu>
+                  <DropdownMenuTrigger asChild>
+                    <Button
+                      size="icon-sm"
+                      variant="outline"
+                      aria-label="Выбрать аудиодорожку"
+                      className="h-7 w-7 rounded-lg border-border/60 bg-surface-secondary/60 text-muted hover:text-foreground"
+                    >
+                      <AudioLines className="h-3.5 w-3.5" />
+                    </Button>
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent side="top" align="end" className="w-40">
+                    {trackButtons
+                      .filter((b) => b.available)
+                      .map((b) => (
+                        <DropdownMenuItem
+                          key={b.id}
+                          onSelect={() => handleTrackSwitch(b.id)}
+                        >
+                          <span className="flex-1">{b.label}</span>
+                          {trackMode === b.id && (
+                            <Check className="h-3.5 w-3.5 text-accent" />
+                          )}
+                        </DropdownMenuItem>
+                      ))}
+                  </DropdownMenuContent>
+                </DropdownMenu>
+              </div>
+            </>
           )}
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-label="Клавиши плеера"
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
+              >
+                <HelpCircle className="h-3.5 w-3.5" />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top" align="end" className="max-w-xs space-y-1 p-2.5 text-[11px] leading-relaxed">
+              <div className="font-semibold text-foreground">Клавиши плеера</div>
+              <div>Пробел или K — пауза и пуск</div>
+              <div>J / L — назад и вперёд на 10 с, ← / → — на 5 с</div>
+              <div>Shift+← / → — соседняя глава</div>
+              <div>{isMac ? "⌥← / ⌥→" : "Ctrl+← / Ctrl+→"} — соседняя реплика</div>
+              <div>M — звук, 0–9 — перейти к 0–90 %</div>
+            </TooltipContent>
+          </Tooltip>
         </div>
       </div>
     </footer>
