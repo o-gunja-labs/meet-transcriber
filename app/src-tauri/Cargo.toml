@@ -1,6 +1,6 @@
 [package]
 name = "meet-desktop"
-version = "0.6.7"
+version = "0.6.8"
 description = "Оболочка Meet: трей, уведомления, окно приложения"
 authors = ["Andrey Aleynikov", "Nikita Reznikov", "Andrey Sivukha"]
 license = "Apache-2.0"

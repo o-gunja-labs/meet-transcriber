@@ -52,3 +52,12 @@ def test_v067_notes_cover_heroui_macos_models_and_codex():
                  "Codex",
                  "Настройки нейросети"):
         assert part in text
+
+
+def test_v068_notes_cover_antigravity_summary_fix():
+    text = " ".join((NOTES / "v0.6.8.md").read_text(encoding="utf-8").split())
+    for part in ("Antigravity CLI",
+                 "agy acp",
+                 "модель вернула пустой ответ",
+                 "продолжает тот же сеанс"):
+        assert part in text
