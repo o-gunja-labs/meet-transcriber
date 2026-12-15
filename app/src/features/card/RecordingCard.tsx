@@ -1595,14 +1595,14 @@ export function RecordingCard({ recordingId, mediaPort, mediaToken }: Props) {
                           onClick={() => {
                             if (!isEditingSeg) playClock.seek(seg.start);
                           }}
-                          className={`group relative grid cursor-pointer grid-cols-[56px_minmax(0,1fr)] gap-3 rounded-xl border-l-2 px-3 py-2 transition-colors ${
+                          className={`group relative grid cursor-pointer grid-cols-[56px_minmax(0,1fr)] gap-3 rounded-xl px-3 py-2 transition-colors ${
                             isPlayingNow
-                              ? "meet-active-turn border-accent"
+                              ? "bg-accent/10 ring-1 ring-accent/25"
                               : isCurrentSearchRow
-                                ? "border-amber-500 bg-amber-500/8"
+                                ? "bg-amber-500/10 ring-1 ring-amber-500/30"
                                 : importance >= 0.7
-                                  ? "border-amber-400/80 hover:bg-surface-secondary/50"
-                                  : "border-transparent hover:bg-surface-secondary/50"
+                                  ? "bg-amber-500/[0.06] ring-1 ring-amber-500/18 hover:bg-amber-500/[0.1]"
+                                  : "hover:bg-surface-secondary/55"
                           }`}
                         >
                           {/* Левая таймлайн-колонка: время + живой эквалайзер при воспроизведении */}

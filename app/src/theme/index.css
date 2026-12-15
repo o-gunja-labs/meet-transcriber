@@ -214,16 +214,6 @@
     0 -8px 24px -16px color-mix(in oklab, black 22%, transparent);
 }
 
-/* Подсветка активной (играющей) реплики */
-.meet-active-turn {
-  background: linear-gradient(
-    90deg,
-    color-mix(in oklab, var(--accent) 11%, transparent) 0%,
-    color-mix(in oklab, var(--accent) 3%, transparent) 70%,
-    transparent 100%
-  );
-}
-
 /* Мини-эквалайзер у активной реплики */
 @keyframes meet-eq {
   0%, 100% { transform: scaleY(0.35); }

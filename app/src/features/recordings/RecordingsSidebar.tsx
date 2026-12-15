@@ -1346,16 +1346,10 @@ export function RecordingsSidebar({
                         selectMode && isChecked
                           ? "bg-accent/12 text-foreground ring-1 ring-accent/45"
                           : active
-                            ? "bg-surface text-foreground shadow-xs ring-1 ring-border/70"
+                            ? "bg-surface text-foreground shadow-xs ring-1 ring-accent/35"
                             : "text-foreground/90 hover:bg-surface/65"
                       }`}
                     >
-                      {active && !selectMode && (
-                        <span
-                          aria-hidden="true"
-                          className="absolute bottom-2.5 left-1 top-2.5 w-[2.5px] rounded-full bg-accent"
-                        />
-                      )}
                       <div className="flex items-start justify-between gap-2">
                         <div className="flex min-w-0 flex-1 items-center gap-2">
                           {selectMode && (
