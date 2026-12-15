@@ -9,7 +9,7 @@ pub mod diarize;
 pub mod models;
 pub mod post;
 
-use crate::asr::{AsrEngine, AsrError};
+use crate::asr::{AsrEngine, AsrError, TrackVadInput};
 use crate::audio::{decode_to_mono_16k, AudioDecodeError, TARGET_SAMPLE_RATE};
 use crate::diarize::{
     assign_speaker_for_span, build_diarization_result_from_cached, extract_voice_embeddings_batch,
@@ -17,8 +17,9 @@ use crate::diarize::{
     DiarizationResult, DiarizeOptions, Diarizer,
 };
 use crate::models::{
-    download_model, list_models, DownloadProgress, ModelError, ModelStatus, MODEL_GIGAAM_V4,
-    MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34, MODEL_WHISPER_TURBO,
+    download_model, has_cuda_driver, list_models, DownloadProgress, ModelError, ModelStatus,
+    MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
+    MODEL_WHISPER_TURBO,
 };
 use crate::post::{
     dedupe_mic_echo_with_pcm, interleave_and_merge, write_transcript_outputs, AttributedSegment,
@@ -176,12 +177,16 @@ impl MlEngine {
             }
             _ => {
                 // "auto" | "gpu" | ""
-                if cfg!(target_os = "macos") {
+                if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
                     self.set_asr_provider("cpu");
                     self.set_diarize_providers("cpu", "coreml");
-                } else {
+                } else if has_cuda_driver() {
                     self.set_asr_provider("cuda");
                     self.set_diarize_providers("cuda", "cuda");
+                } else {
+                    // Windows / Linux / Intel Mac без NVIDIA GPU — сразу чистый CPU без задержек на CUDA init
+                    self.set_asr_provider("cpu");
+                    self.set_diarize_providers("cpu", "cpu");
                 }
             }
         }
@@ -368,8 +373,8 @@ impl MlEngine {
             return Err(MlError::Cancelled);
         }
 
-        // 3–4. Параллельный конвейер: ASR (CPU) и диаризация (CoreML GPU+ANE / CUDA / CPU)
-        // работают одновременно на независимых ресурсах, так как диаризации нужен только `sys_pcm`.
+        // 3–4. Однократный Silero VAD (~0.15 с), затем параллельный конвейер:
+        // единая LPT-очередь ASR (`sys` + `mic`, CPU) || VAD-компактизированная диаризация (`sys`, CoreML GPU+ANE / CUDA).
         let asr = self.asr.as_ref().unwrap();
         let diar_opt = if need_diar { self.diar.as_ref() } else { None };
         let diar_opts = DiarizeOptions {
@@ -377,6 +382,12 @@ impl MlEngine {
             owner_name: Some(opts.owner_name.clone()),
         };
 
+        let (sys_vad, mic_vad) = asr.detect_speech_spans_pair(&sys_pcm, &mic_pcm);
+        if is_cancelled(cancel_ref) {
+            return Err(MlError::Cancelled);
+        }
+
+        let run_diar_parallel = diar_opt.map(|d| d.uses_gpu()).unwrap_or(false);
         let asr_pct_atomic = std::sync::atomic::AtomicU8::new(0);
         let diar_pct_atomic = std::sync::atomic::AtomicU8::new(0);
         let diar_done_atomic = AtomicBool::new(!need_diar);
@@ -392,76 +403,65 @@ impl MlEngine {
 
         let ((sys_segs, mic_segs, echo_dropped, asr_s), (diar_res, diar_s)) =
             std::thread::scope(|s| -> Result<_, MlError> {
-                let diar_handle = diar_opt.map(|diar| {
-                    let sys_ref = &sys_pcm;
-                    let opts_ref = &diar_opts;
-                    let diar_pct_ref = &diar_pct_atomic;
-                    let diar_done_ref = &diar_done_atomic;
-                    let tx = diar_tx;
-                    s.spawn(move || {
-                        let t0 = Instant::now();
-                        let res = diar.diarize_with_options(
-                            sys_ref,
-                            voices_dir,
-                            opts_ref,
-                            |done, total| {
-                                let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
-                                diar_pct_ref.store(p.min(100), Ordering::Relaxed);
-                                let _ = tx.send((done, total));
-                            },
-                        );
-                        diar_pct_ref.store(100, Ordering::Relaxed);
-                        diar_done_ref.store(true, Ordering::Release);
-                        drop(tx);
-                        (res, t0.elapsed().as_secs_f64())
+                // Если доступен GPU/ANE (CoreML на Apple Silicon или CUDA на NVIDIA) — запускаем
+                // диаризацию параллельно с ASR на разных вычислительных блоках.
+                // Если машина работает на чистом CPU (Windows/Linux без GPU) — выполняем фазы
+                // последовательно: обе получают 100% ядер без конкуренции, а текст готов уже через ~7 с.
+                let diar_handle = if run_diar_parallel {
+                    diar_opt.map(|diar| {
+                        let sys_ref = &sys_pcm;
+                        let vad_ref = &sys_vad;
+                        let opts_ref = &diar_opts;
+                        let diar_pct_ref = &diar_pct_atomic;
+                        let diar_done_ref = &diar_done_atomic;
+                        let tx = diar_tx;
+                        s.spawn(move || {
+                            let t0 = Instant::now();
+                            let res = diar.diarize_with_vad(
+                                sys_ref,
+                                Some(vad_ref.as_slice()),
+                                voices_dir,
+                                opts_ref,
+                                |done, total| {
+                                    let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                    diar_pct_ref.store(p.min(100), Ordering::Relaxed);
+                                    let _ = tx.send((done, total));
+                                },
+                            );
+                            diar_pct_ref.store(100, Ordering::Relaxed);
+                            diar_done_ref.store(true, Ordering::Release);
+                            drop(tx);
+                            (res, t0.elapsed().as_secs_f64())
+                        })
                     })
-                });
+                } else {
+                    drop(diar_tx);
+                    None
+                };
 
-                // Основной поток: ASR `sys` + `mic`
+                // Основной поток: единая LPT-очередь ASR для `sys` и `mic`
                 let t_asr = Instant::now();
-                let sys_segs = if !sys_pcm.is_empty() {
-                    match asr.transcribe_pcm_cancellable(
-                        &sys_pcm,
-                        "sys",
-                        opts.hotwords.as_deref(),
-                        cancel_ref,
-                        |done, total| {
-                            let share = if mic_pcm.is_empty() { 100.0 } else { 75.0 };
-                            let p = ((done as f64 / total.max(1) as f64) * share) as u8;
-                            asr_pct_atomic.store(p.min(100), Ordering::Relaxed);
-                            let dp = diar_pct_atomic.load(Ordering::Relaxed);
-                            on_progress(ProgressUpdate {
-                                stage: "asr".into(),
-                                percent: calc_pct(p.min(100), dp),
-                                message: format!("Распознаю речь собеседников ({done}/{total})…"),
-                                text_ready: false,
-                            });
-                        },
-                    ) {
-                        Ok(v) => v,
-                        Err(AsrError::Cancelled) => return Err(MlError::Cancelled),
-                        Err(e) => return Err(MlError::Asr(e)),
-                    }
-                } else {
-                    Vec::new()
-                };
+                let mut tracks_input: Vec<TrackVadInput<'_>> = Vec::with_capacity(2);
+                if !sys_pcm.is_empty() && !sys_vad.is_empty() {
+                    tracks_input.push(("sys", sys_pcm.as_slice(), sys_vad.clone()));
+                }
+                if !mic_pcm.is_empty() && !mic_vad.is_empty() {
+                    tracks_input.push(("mic", mic_pcm.as_slice(), mic_vad.clone()));
+                }
 
-                let raw_mic_segs = if !mic_pcm.is_empty() {
-                    match asr.transcribe_pcm_cancellable(
-                        &mic_pcm,
-                        "mic",
+                let mut by_track = if !tracks_input.is_empty() {
+                    match asr.transcribe_tracks_with_vad_cancellable(
+                        &tracks_input,
                         opts.hotwords.as_deref(),
                         cancel_ref,
                         |done, total| {
-                            let base = if sys_pcm.is_empty() { 0.0 } else { 75.0 };
-                            let span = 100.0 - base;
-                            let p = (base + (done as f64 / total.max(1) as f64) * span) as u8;
+                            let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
                             asr_pct_atomic.store(p.min(100), Ordering::Relaxed);
                             let dp = diar_pct_atomic.load(Ordering::Relaxed);
                             on_progress(ProgressUpdate {
                                 stage: "asr".into(),
                                 percent: calc_pct(p.min(100), dp),
-                                message: format!("Распознаю вашу дорожку ({done}/{total})…"),
+                                message: format!("Распознаю речь ({done}/{total})…"),
                                 text_ready: false,
                             });
                         },
@@ -471,8 +471,10 @@ impl MlEngine {
                         Err(e) => return Err(MlError::Asr(e)),
                     }
                 } else {
-                    Vec::new()
+                    HashMap::new()
                 };
+                let sys_segs = by_track.remove("sys").unwrap_or_default();
+                let raw_mic_segs = by_track.remove("mic").unwrap_or_default();
                 asr_pct_atomic.store(100, Ordering::Relaxed);
                 let asr_s = t_asr.elapsed().as_secs_f64();
 
@@ -551,6 +553,27 @@ impl MlEngine {
                             h.join().unwrap_or((Err(DiarError::RunFailed), 0.0));
                         (Some(r?), elapsed)
                     }
+                    None if need_diar => {
+                        // Чистый CPU-режим: отдаём диаризации все производительные ядра без конкуренции с ASR
+                        let diar = diar_opt.unwrap();
+                        let t0 = Instant::now();
+                        let res = diar.diarize_with_vad(
+                            &sys_pcm,
+                            Some(sys_vad.as_slice()),
+                            voices_dir,
+                            &diar_opts,
+                            |done, total| {
+                                let dp = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                on_progress(ProgressUpdate {
+                                    stage: "diarize".into(),
+                                    percent: calc_pct(100, dp.min(100)),
+                                    message: format!("Определяю голоса спикеров ({done}/{total})…"),
+                                    text_ready: false,
+                                });
+                            },
+                        )?;
+                        (Some(res), t0.elapsed().as_secs_f64())
+                    }
                     None => (None, 0.0),
                 };
 
@@ -604,19 +627,11 @@ impl MlEngine {
             .unwrap_or_default();
         write_transcript_outputs(recording_dir, &merged_final, &clusters, &opts.preset, None)?;
 
-        // Сохраняем компактный кэш эмбеддингов `seg_embeddings.json` для мгновенных
-        // `split_speaker_in_recording` и `rediarize_recording` без повторного декодирования аудио.
-        if let (Some(dr), Some(diar)) = (&diar_res, self.diar.as_ref()) {
-            let _ = save_cached_embeddings(
-                recording_dir,
-                dr,
-                &merged_final
-                    .iter()
-                    .map(|it| it.seg.clone())
-                    .collect::<Vec<_>>(),
-                &sys_pcm,
-                diar,
-            );
+        // Сохраняем компактный кэш `turns` + `centroids` в `seg_embeddings.json` за <1 мс
+        // (мгновенный `rediarize_recording` без аудио; порепликовые эмбеддинги для редкого
+        // `split_speaker_in_recording` вычисляются лениво по требованию без лишнего прохода WeSpeaker).
+        if let Some(dr) = &diar_res {
+            let _ = save_cached_diarization(recording_dir, dr);
         }
 
         let mut speakers: Vec<String> = Vec::new();
@@ -846,37 +861,77 @@ impl MlEngine {
         let decode_s = t_dec.elapsed().as_secs_f64();
         let audio_duration_s = sys_pcm.len() as f64 / TARGET_SAMPLE_RATE as f64;
 
+        let sys_spans: Vec<(f64, f64)> = existing_segments
+            .iter()
+            .filter(|s| s.track.as_deref() != Some("mic") && s.end > s.start)
+            .map(|s| (s.start, s.end))
+            .collect();
+        let vad_opt = (!sys_spans.is_empty()).then_some(sys_spans.as_slice());
+
         let t_diar = Instant::now();
         let diar = self.diar.as_ref().unwrap();
-        let diar_res = diar.diarize(&sys_pcm, voices_dir, voice_threshold, |done, total| {
-            let pct = 25 + ((done as f64 / total.max(1) as f64) * 70.0) as u8;
-            on_progress(ProgressUpdate {
-                stage: "diarize".into(),
-                percent: pct.min(95),
-                message: format!("Переразделяю спикеров и сверяю голоса ({done}/{total})…"),
-                text_ready: false,
-            });
-        })?;
+        let diar_res = diar.diarize_with_vad(
+            &sys_pcm,
+            vad_opt,
+            voices_dir,
+            &DiarizeOptions {
+                voice_threshold,
+                owner_name: None,
+            },
+            |done, total| {
+                let pct = 25 + ((done as f64 / total.max(1) as f64) * 70.0) as u8;
+                on_progress(ProgressUpdate {
+                    stage: "diarize".into(),
+                    percent: pct.min(95),
+                    message: format!("Переразделяю спикеров и сверяю голоса ({done}/{total})…"),
+                    text_ready: false,
+                });
+            },
+        )?;
         let diar_s = t_diar.elapsed().as_secs_f64();
 
-        let _ = save_cached_embeddings(recording_dir, &diar_res, existing_segments, &sys_pcm, diar);
+        let _ = save_cached_diarization(recording_dir, &diar_res);
 
         Ok((diar_res, audio_duration_s, load_s, decode_s, diar_s))
     }
 }
 
-/// Разделить реплики одного спикера на двух (`<имя> (А)` и `<имя> (Б)`) с использованием
-/// взвешенного AHC (average-linkage) + k-means++ по 256-dim WeSpeaker-эмбеддингам сегментов.
-/// При наличии кэша `seg_embeddings.json` переиспользует эмбеддинги без декодирования аудио.
-pub fn split_speaker_in_recording(
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SplitSample {
+    pub index: usize,
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SplitGroupPreview {
+    pub key: String,
+    pub default_name: String,
+    pub segment_indices: Vec<usize>,
+    pub segment_count: usize,
+    pub duration_s: f64,
+    pub share_pct: u8,
+    pub samples: Vec<SplitSample>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct SplitPreview {
+    pub speaker_name: String,
+    pub total_segments: usize,
+    pub groups: Vec<SplitGroupPreview>,
+}
+
+/// Предпросмотр разделения одного спикера на два голоса без записи в `transcript.json`.
+pub fn preview_split_speaker(
     models_dir: &Path,
     recording_dir: &Path,
     speaker_name: &str,
-) -> Result<(String, String, usize), MlError> {
+) -> Result<SplitPreview, MlError> {
     let target_nfc: String = speaker_name.trim().nfc().collect();
     let tr_path = recording_dir.join("transcript.json");
     let raw_tr = std::fs::read_to_string(&tr_path)?;
-    let mut tr: Transcript = serde_json::from_str(&raw_tr)
+    let tr: Transcript = serde_json::from_str(&raw_tr)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
 
     let target_indices: Vec<usize> = tr
@@ -894,7 +949,6 @@ pub fn split_speaker_in_recording(
         )));
     }
 
-    // 1. Сначала пробуем переиспользовать кэшированные эмбеддинги из `seg_embeddings.json`
     let mut weighted_embs: Vec<(usize, Vec<f32>, f32)> = Vec::new();
     let eligible_count = target_indices
         .iter()
@@ -917,7 +971,6 @@ pub fn split_speaker_in_recording(
         }
     }
 
-    // 2. Если кэш неполный (< 2 сегментов или меньше половины подходящих) — доизвлекаем из аудио
     let cache_sufficient =
         weighted_embs.len() >= 2 && weighted_embs.len() * 2 >= eligible_count.max(2);
     if !cache_sufficient {
@@ -962,14 +1015,12 @@ pub fn split_speaker_in_recording(
         HashMap::new()
     };
 
-    // Назначаем метки сегментам без эмбеддинга (или всем пополам, если эмбеддингов < 2)
     if groups.len() < 2 {
         let mid = target_indices.len() / 2;
         for (pos, &idx) in target_indices.iter().enumerate() {
             groups.insert(idx, if pos < mid { 0 } else { 1 });
         }
     } else {
-        // Короткие сегменты получают кластер ближайшего по времени размеченного сегмента
         let anchored: Vec<(f64, u8)> = groups
             .iter()
             .map(|(&idx, &g)| {
@@ -996,19 +1047,93 @@ pub fn split_speaker_in_recording(
         }
     }
 
-    // Сохраняем бэкап для Undo
+    let mut idx_a = Vec::new();
+    let mut idx_b = Vec::new();
+    for &idx in &target_indices {
+        if groups.get(&idx).copied().unwrap_or(0) == 0 {
+            idx_a.push(idx);
+        } else {
+            idx_b.push(idx);
+        }
+    }
+
+    let total_dur: f64 = target_indices
+        .iter()
+        .map(|&i| (tr.segments[i].end - tr.segments[i].start).max(0.1))
+        .sum::<f64>()
+        .max(0.1);
+
+    let build_group = |key: &str, default_name: String, idxs: Vec<usize>| -> SplitGroupPreview {
+        let dur: f64 = idxs
+            .iter()
+            .map(|&i| (tr.segments[i].end - tr.segments[i].start).max(0.1))
+            .sum();
+        let share_pct = ((dur / total_dur) * 100.0).round().clamp(1.0, 99.0) as u8;
+        let mut by_len = idxs.clone();
+        by_len.sort_by(|&i1, &i2| {
+            let l1 = tr.segments[i1].text.chars().count();
+            let l2 = tr.segments[i2].text.chars().count();
+            l2.cmp(&l1)
+        });
+        let mut samples: Vec<SplitSample> = by_len
+            .into_iter()
+            .take(3)
+            .map(|i| SplitSample {
+                index: i,
+                start: tr.segments[i].start,
+                end: tr.segments[i].end,
+                text: tr.segments[i].text.clone(),
+            })
+            .collect();
+        samples.sort_by_key(|s| s.index);
+
+        SplitGroupPreview {
+            key: key.to_string(),
+            default_name,
+            segment_count: idxs.len(),
+            segment_indices: idxs,
+            duration_s: dur,
+            share_pct,
+            samples,
+        }
+    };
+
+    let group_a = build_group("a", target_nfc.clone(), idx_a);
+    let group_b = build_group("b", format!("{target_nfc} (Б)"), idx_b);
+
+    Ok(SplitPreview {
+        speaker_name: target_nfc,
+        total_segments: target_indices.len(),
+        groups: vec![group_a, group_b],
+    })
+}
+
+/// Применить разбиение спикера с именами, выбранными пользователем (с бэкапом для Undo).
+pub fn apply_split_speaker(
+    recording_dir: &Path,
+    assignments: &[(usize, String)],
+) -> Result<usize, MlError> {
+    if assignments.is_empty() {
+        return Ok(0);
+    }
+    let tr_path = recording_dir.join("transcript.json");
+    let raw_tr = std::fs::read_to_string(&tr_path)?;
+    let mut tr: Transcript = serde_json::from_str(&raw_tr)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+
     write_atomic(&recording_dir.join("transcript.json.bak"), raw_tr.as_bytes())?;
 
-    let name_a = format!("{target_nfc} (А)");
-    let name_b = format!("{target_nfc} (Б)");
-    let mut moved = 0usize;
-    for &idx in &target_indices {
-        let g = groups.get(&idx).copied().unwrap_or(0);
-        if g == 0 {
-            tr.segments[idx].speaker = name_a.clone();
-        } else {
-            tr.segments[idx].speaker = name_b.clone();
-            moved += 1;
+    let mut changed = 0usize;
+    for (idx, raw_name) in assignments {
+        let clean: String = raw_name.trim().nfc().collect();
+        if clean.is_empty() {
+            continue;
+        }
+        if let Some(seg) = tr.segments.get_mut(*idx) {
+            if seg.speaker != clean {
+                seg.speaker = clean;
+                changed += 1;
+            }
         }
     }
 
@@ -1016,45 +1141,41 @@ pub fn split_speaker_in_recording(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     write_atomic(&tr_path, &out_bytes)?;
 
+    Ok(changed)
+}
+
+/// Разделить реплики одного спикера на двух (`<имя> (А)` и `<имя> (Б)`) с использованием
+/// взвешенного AHC (average-linkage) + k-means++ по 256-dim WeSpeaker-эмбеддингам сегментов.
+/// При наличии кэша `seg_embeddings.json` переиспользует эмбеддинги без декодирования аудио.
+pub fn split_speaker_in_recording(
+    models_dir: &Path,
+    recording_dir: &Path,
+    speaker_name: &str,
+) -> Result<(String, String, usize), MlError> {
+    let preview = preview_split_speaker(models_dir, recording_dir, speaker_name)?;
+    let name_a = format!("{} (А)", preview.speaker_name);
+    let name_b = format!("{} (Б)", preview.speaker_name);
+    let mut assignments = Vec::new();
+    let mut moved = 0usize;
+    if let Some(ga) = preview.groups.first() {
+        for &idx in &ga.segment_indices {
+            assignments.push((idx, name_a.clone()));
+        }
+    }
+    if let Some(gb) = preview.groups.get(1) {
+        moved = gb.segment_count;
+        for &idx in &gb.segment_indices {
+            assignments.push((idx, name_b.clone()));
+        }
+    }
+    apply_split_speaker(recording_dir, &assignments)?;
     Ok((name_a, name_b, moved))
 }
 
-fn save_cached_embeddings(
+fn save_cached_diarization(
     recording_dir: &Path,
     diar_res: &DiarizationResult,
-    segments: &[Segment],
-    sys_pcm: &[f32],
-    diar: &Diarizer,
 ) -> std::io::Result<()> {
-    let mut seg_embs = Vec::new();
-    let sr = TARGET_SAMPLE_RATE as f64;
-    let max_samples = (TARGET_SAMPLE_RATE as usize) * 10;
-
-    if !sys_pcm.is_empty() {
-        for s in segments {
-            if s.track.as_deref() == Some("mic") {
-                continue;
-            }
-            if (s.end - s.start) < 0.6 {
-                continue;
-            }
-            let i0 = ((s.start * sr).floor() as usize).min(sys_pcm.len());
-            let i1 = ((s.end * sr).ceil() as usize).min(sys_pcm.len());
-            if i1 <= i0 + 8000 {
-                continue;
-            }
-            let capped_i1 = i1.min(i0 + max_samples);
-            if let Some(emb) = diar.extract_embedding(&sys_pcm[i0..capped_i1]) {
-                seg_embs.push(CachedSegmentEmbedding {
-                    start: round2(s.start),
-                    end: round2(s.end),
-                    track: s.track.clone(),
-                    embedding: round_vec4(&emb),
-                });
-            }
-        }
-    }
-
     let rounded_centroids: HashMap<i32, Vec<f32>> = diar_res
         .centroids
         .iter()
@@ -1066,7 +1187,7 @@ fn save_cached_embeddings(
         model: "wespeaker_en_voxceleb_resnet34_LM.onnx".to_string(),
         turns: diar_res.turns.clone(),
         centroids: rounded_centroids,
-        segments: seg_embs,
+        segments: Vec::new(),
     };
 
     let bytes = serde_json::to_vec(&payload)
@@ -1077,10 +1198,6 @@ fn save_cached_embeddings(
 fn load_cached_embeddings(recording_dir: &Path) -> Option<CachedEmbeddingsFile> {
     let raw = std::fs::read_to_string(recording_dir.join(SEG_EMBEDDINGS_FILE)).ok()?;
     serde_json::from_str::<CachedEmbeddingsFile>(&raw).ok()
-}
-
-fn round2(v: f64) -> f64 {
-    (v * 100.0).round() / 100.0
 }
 
 fn round_vec4(v: &[f32]) -> Vec<f32> {
@@ -1295,12 +1412,15 @@ mod tests {
     fn configure_accelerator_selects_platform_optimal_providers() {
         let dir = tempdir().unwrap();
         let mut engine = MlEngine::new(dir.path());
-        if cfg!(target_os = "macos") {
+        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
             assert_eq!(engine.asr_provider(), "cpu");
             assert_eq!(engine.diarize_provider(), "coreml");
-        } else {
+        } else if has_cuda_driver() {
             assert_eq!(engine.asr_provider(), "cuda");
             assert_eq!(engine.diarize_provider(), "cuda");
+        } else {
+            assert_eq!(engine.asr_provider(), "cpu");
+            assert_eq!(engine.diarize_provider(), "cpu");
         }
         engine.configure_accelerator("cpu");
         assert_eq!(engine.asr_provider(), "cpu");

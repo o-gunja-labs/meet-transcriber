@@ -257,9 +257,50 @@ where
 }
 
 static PERF_CORES: OnceLock<i32> = OnceLock::new();
+static LOGICAL_CORES: OnceLock<i32> = OnceLock::new();
+static HAS_CUDA: OnceLock<bool> = OnceLock::new();
 
-/// Оптимальное число потоков CPU (на Apple Silicon — строго число P-ядер, чтобы не тормозить об E-ядра).
-/// Результат кэшируется в `OnceLock`, чтобы не запускать `sysctl` повторно.
+/// Быстрая проверка наличия драйвера NVIDIA CUDA на Windows/Linux без запуска внешних процессов.
+pub fn has_cuda_driver() -> bool {
+    *HAS_CUDA.get_or_init(|| {
+        #[cfg(target_os = "windows")]
+        {
+            let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+            Path::new(&sys_root)
+                .join("System32")
+                .join("nvcuda.dll")
+                .is_file()
+        }
+        #[cfg(target_os = "linux")]
+        {
+            [
+                "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
+                "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
+                "/usr/lib64/libcuda.so.1",
+                "/usr/lib/libcuda.so.1",
+            ]
+            .iter()
+            .any(|p| Path::new(p).is_file())
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "linux")))]
+        {
+            false
+        }
+    })
+}
+
+/// Общее число логических потоков CPU на текущей машине (macOS / Windows / Linux).
+pub fn logical_cores() -> i32 {
+    *LOGICAL_CORES.get_or_init(|| {
+        std::thread::available_parallelism()
+            .map(|n| (n.get() as i32).clamp(1, 32))
+            .unwrap_or(4)
+    })
+}
+
+/// Оптимальное число производительных ядер CPU:
+/// - на Apple Silicon — число P-ядер (`hw.perflevel0.physicalcpu`);
+/// - на Windows / Linux / Intel Mac — половина логических потоков (физические ядра) в диапазоне 2..=8.
 pub fn perf_cores() -> i32 {
     *PERF_CORES.get_or_init(|| {
         #[cfg(target_os = "macos")]
@@ -271,15 +312,18 @@ pub fn perf_cores() -> i32 {
                 if let Ok(s) = std::str::from_utf8(&out.stdout) {
                     if let Ok(n) = s.trim().parse::<i32>() {
                         if n > 0 {
-                            return n.min(8);
+                            return n.clamp(2, 12);
                         }
                     }
                 }
             }
         }
-        std::thread::available_parallelism()
-            .map(|n| (n.get() as i32).clamp(2, 8))
-            .unwrap_or(4)
+        let logical = logical_cores();
+        if logical >= 8 {
+            (logical / 2).clamp(4, 8)
+        } else {
+            logical.clamp(2, 8)
+        }
     })
 }
 
