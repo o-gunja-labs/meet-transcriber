@@ -2682,7 +2682,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "meet-app"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "axum",
  "meet-audio",
@@ -2708,7 +2708,7 @@ dependencies = [
 
 [[package]]
 name = "meet-audio"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "cpal",
@@ -2724,7 +2724,7 @@ dependencies = [
 
 [[package]]
 name = "meet-cli"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "meet-audio",
@@ -2738,7 +2738,7 @@ dependencies = [
 
 [[package]]
 name = "meet-core"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "serde",
@@ -2749,7 +2749,7 @@ dependencies = [
 
 [[package]]
 name = "meet-llm"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "dirs 6.0.0",
  "meet-core",
@@ -2764,7 +2764,7 @@ dependencies = [
 
 [[package]]
 name = "meet-ml"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "bzip2 0.5.2",
  "hound",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "meet-store"
-version = "1.0.0-alpha.1"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "meet-core",
