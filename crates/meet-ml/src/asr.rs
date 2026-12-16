@@ -1129,14 +1129,24 @@ fn tokens_to_words(
     chunk_end: f64,
 ) -> Vec<WordTiming> {
     let mut words: Vec<WordTiming> = Vec::new();
+    let mut pending_word_break = false;
     for (idx, tok) in tokens.iter().enumerate() {
         let raw_ts = timestamps.get(idx).copied().unwrap_or(0.0) as f64 + chunk_start;
         let ts = raw_ts.clamp(chunk_start, chunk_end);
-        let starts_word = tok.starts_with(' ') || tok.starts_with('\u{2581}') || words.is_empty();
-        let piece = tok.trim_start_matches([' ', '\u{2581}']);
+        let has_leading_sep = tok.starts_with(' ') || tok.starts_with('\u{2581}');
+        let has_trailing_sep = tok.ends_with(' ') || tok.ends_with('\u{2581}');
+        let piece = tok.trim_matches([' ', '\u{2581}']);
         if piece.is_empty() {
+            // Character-level CTC (GigaAM-v4/v3 CTC) и часть BPE-словарей выдают пробел
+            // отдельным токеном (" " или "▁"). Помечаем границу, чтобы следующий токен
+            // начал новое слово, а не склеился с предыдущим.
+            if !words.is_empty() {
+                pending_word_break = true;
+            }
             continue;
         }
+        let starts_word = has_leading_sep || pending_word_break || words.is_empty();
+        pending_word_break = has_trailing_sep;
         if starts_word {
             if let Some(prev) = words.last_mut() {
                 if prev.end <= prev.start {
@@ -1460,6 +1470,39 @@ c 6
     }
 
     #[test]
+    fn tokens_to_words_splits_character_ctc_space_tokens() {
+        // GigaAM-v4/v3 CTC emits one character per token and standalone " " between words
+        let tokens: Vec<String> = ["И", " ", "ч", "ё", ",", " ", "о", "н", "а", " ", "п", "р", "я", "м"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let timestamps: Vec<f32> = (0..tokens.len()).map(|i| i as f32 * 0.08).collect();
+        let words = tokens_to_words(&tokens, &timestamps, 0.0, 2.0);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.trim()).collect();
+        assert_eq!(texts, vec!["И", "чё,", "она", "прям"]);
+
+        let utts = split_into_utterances(words, "И чё, она прям", 0.0, 2.0, "mic", 0.95);
+        assert_eq!(utts.len(), 1);
+        assert_eq!(utts[0].text, "И чё, она прям");
+    }
+
+    #[test]
+    fn tokens_to_words_handles_standalone_sentencepiece_separator() {
+        // Standalone "▁" or trailing space must also break the next token into a new word
+        let tokens = vec![
+            "▁".to_string(),
+            "при".to_string(),
+            "вет".to_string(),
+            "▁".to_string(),
+            "мир".to_string(),
+        ];
+        let timestamps = vec![0.1f32, 0.12, 0.25, 0.35, 0.40];
+        let words = tokens_to_words(&tokens, &timestamps, 0.0, 1.0);
+        let texts: Vec<&str> = words.iter().map(|w| w.text.trim()).collect();
+        assert_eq!(texts, vec!["привет", "мир"]);
+    }
+
+    #[test]
     #[ignore = "требует установленную модель GigaAM-v4 в Application Support/meet/models"]
     fn smoke_real_gigaam_hotwords_beam_search() {
         let home = std::env::var("HOME").unwrap();
@@ -1477,5 +1520,24 @@ c 6
         let cache = engine.recognizer_cache.lock().unwrap();
         assert_ne!(cache.hotwords_hash, 0, "hotwords recognizer must be active");
         assert!(cache.hotwords_temp_file.is_some());
+    }
+
+    #[test]
+    #[ignore = "требует установленную модель gigaam-v4-ctc и MEET_TEST_AUDIO"]
+    fn smoke_real_gigaam_v4_ctc_spaces() {
+        let home = std::env::var("HOME").unwrap();
+        let models_dir = PathBuf::from(home).join("Library/Application Support/meet/models");
+        let audio_path = PathBuf::from(std::env::var("MEET_TEST_AUDIO").expect("set MEET_TEST_AUDIO"));
+        let pcm = crate::audio::decode_to_mono_16k(&audio_path).expect("decode audio");
+        let engine = AsrEngine::load(&models_dir, "gigaam-v4-ctc", "ru").expect("load gigaam-v4-ctc");
+        let segs = engine.transcribe_pcm(&pcm, "mic", None, |_, _| {});
+        for s in &segs {
+            println!("[{:.2}-{:.2}] {}", s.start, s.end, s.text);
+        }
+        assert!(!segs.is_empty(), "expected non-empty transcription");
+        assert!(
+            segs.iter().any(|s| s.text.contains(' ')),
+            "expected spaces between words, got: {segs:?}"
+        );
     }
 }
