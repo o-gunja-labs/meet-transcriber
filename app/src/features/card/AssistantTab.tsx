@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ClipboardEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
-import { ArrowUp, Check, Copy, Quote, Trash2, X } from "lucide-react";
+import { ArrowUp, Check, Copy, FileText, Paperclip, Quote, Trash2, X } from "lucide-react";
+import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
@@ -9,7 +10,12 @@ import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
 import { useUiStore } from "../../lib/store";
-import type { ChatEntry } from "../../lib/types";
+import type {
+  ChatEntry,
+  ConsentRequestPayload,
+  LiveToolCall,
+  ToolEventPayload,
+} from "../../lib/types";
 
 interface Props {
   recordingId: string;
@@ -25,56 +31,137 @@ const QUICK_PROMPTS = [
   "Какие риски и открытые вопросы остались без ответа?",
 ];
 
+function fileBasename(p: string): string {
+  const parts = p.split(/[\\/]/);
+  return parts[parts.length - 1] || p;
+}
+
 export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) {
   const qc = useQueryClient();
   const showToast = useUiStore((s) => s.showToast);
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<string[]>([]);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [pendingMsg, setPendingMsg] = useState<{
     text: string;
     quote: string | null;
+    attachments: string[];
   } | null>(null);
   const [streamingText, setStreamingText] = useState("");
+  const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
+  const [consents, setConsents] = useState<ConsentRequestPayload[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
 
-  const visibleMessages = chat.filter((m) => m.text && m.text.trim().length > 0);
+  const visibleMessages = chat.filter(
+    (m) => m.kind === "tool" || (m.text && m.text.trim().length > 0),
+  );
 
-  // Живой стриминг ответа ассистента из бэкенда (`assistant:chunk`)
+  // Живой стриминг ответа, событий инструментов и запросов подтверждения
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
+    const unsubs: (() => void)[] = [];
     let cancelled = false;
-    listen<{ recording_id: string; delta: string }>("assistant:chunk", (ev) => {
-      if (ev.payload?.recording_id !== recordingId) return;
-      if (!ev.payload?.delta) return;
-      setStreamingText((prev) => prev + ev.payload.delta);
-    })
-      .then((fn) => {
-        if (cancelled) fn();
-        else unlisten = fn;
-      })
-      .catch(() => {});
+    (async () => {
+      try {
+        const uChunk = await listen<{ recording_id: string; delta: string }>(
+          "assistant:chunk",
+          (ev) => {
+            if (ev.payload?.recording_id !== recordingId) return;
+            if (!ev.payload?.delta) return;
+            setStreamingText((prev) => prev + ev.payload.delta);
+          },
+        );
+        const uTool = await listen<ToolEventPayload>("assistant:tool", (ev) => {
+          const p = ev.payload;
+          if (!p || p.recording_id !== recordingId) return;
+          if (p.phase === "use") {
+            setLiveTools((prev) => {
+              const idx = prev.findIndex((t) => t.id === p.id);
+              const nextItem: LiveToolCall = {
+                id: p.id,
+                name: p.name || "Инструмент",
+                summary: p.summary,
+                status: "running",
+              };
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...nextItem };
+                return copy;
+              }
+              return [...prev, nextItem];
+            });
+          } else if (p.phase === "result") {
+            setLiveTools((prev) =>
+              prev.map((t) =>
+                t.id === p.id
+                  ? {
+                      ...t,
+                      status: p.ok === false ? "error" : "ok",
+                      preview: p.preview,
+                    }
+                  : t,
+              ),
+            );
+          }
+        });
+        const uConsent = await listen<ConsentRequestPayload>(
+          "assistant:consent_request",
+          (ev) => {
+            const p = ev.payload;
+            if (!p || p.recording_id !== recordingId) return;
+            setConsents((prev) =>
+              prev.some((c) => c.request_id === p.request_id) ? prev : [...prev, p],
+            );
+          },
+        );
+        if (cancelled) {
+          uChunk();
+          uTool();
+          uConsent();
+        } else {
+          unsubs.push(uChunk, uTool, uConsent);
+        }
+      } catch {
+        // вне Tauri
+      }
+    })();
     return () => {
       cancelled = true;
-      unlisten?.();
+      unsubs.forEach((f) => f());
     };
   }, [recordingId]);
 
   const askMut = useMutation({
-    mutationFn: (payload: { message: string; quote: string | null }) =>
-      api.askAssistant(recordingId, payload.message, payload.quote),
+    mutationFn: (payload: {
+      message: string;
+      quote: string | null;
+      attachments: string[];
+    }) =>
+      api.askAssistant(
+        recordingId,
+        payload.message,
+        payload.quote,
+        payload.attachments,
+      ),
     onSuccess: async () => {
       setErrorText(null);
       await qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
       qc.invalidateQueries({ queryKey: ["recordings"] });
       setPendingMsg(null);
       setStreamingText("");
+      setLiveTools([]);
+      setConsents([]);
     },
     onError: (err, vars) => {
       setPendingMsg(null);
       setStreamingText("");
+      setLiveTools([]);
+      setConsents([]);
       setInput((cur) => (cur.trim() ? cur : vars.message));
+      if (vars.attachments.length > 0) {
+        setAttachments((cur) => (cur.length > 0 ? cur : vars.attachments));
+      }
       setErrorText(String(err));
     },
   });
@@ -94,23 +181,80 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   useEffect(() => {
     setPendingMsg(null);
     setStreamingText("");
+    setLiveTools([]);
+    setConsents([]);
+    setAttachments([]);
     setErrorText(null);
   }, [recordingId]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleMessages.length, pendingMsg, streamingText, askMut.isPending]);
+  }, [
+    visibleMessages.length,
+    pendingMsg,
+    streamingText,
+    liveTools.length,
+    consents.length,
+    askMut.isPending,
+  ]);
+
+  const handleConsent = (requestId: string, allow: boolean) => {
+    setConsents((prev) => prev.filter((c) => c.request_id !== requestId));
+    api.respondAssistantConsent(requestId, allow).catch(() => {});
+  };
+
+  const attachFile = async () => {
+    const picked = await api.pickChatAttachment().catch(() => null);
+    if (picked && !attachments.includes(picked)) {
+      setAttachments((prev) => [...prev, picked]);
+    }
+  };
+
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const reader = new FileReader();
+        reader.onload = async () => {
+          if (typeof reader.result !== "string") return;
+          try {
+            const saved = await api.savePastedImage(recordingId, reader.result, ext);
+            setAttachments((prev) => (prev.includes(saved) ? prev : [...prev, saved]));
+            showToast("Скриншот прикреплён к сообщению", "success");
+          } catch (err) {
+            setErrorText(String(err));
+          }
+        };
+        reader.readAsDataURL(blob);
+        break;
+      }
+    }
+  };
 
   const send = (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
-    if (!text || askMut.isPending) return;
+    const activeAttachments = textOverride ? [] : attachments;
+    if ((!text && activeAttachments.length === 0) || askMut.isPending) return;
+    const messageText = text || "Разбери приложенные файлы в контексте встречи.";
     const activeQuote = quote;
     setErrorText(null);
     setInput("");
+    if (!textOverride) setAttachments([]);
     onClearQuote();
     setStreamingText("");
-    setPendingMsg({ text, quote: activeQuote });
-    askMut.mutate({ message: text, quote: activeQuote });
+    setLiveTools([]);
+    setConsents([]);
+    setPendingMsg({ text: messageText, quote: activeQuote, attachments: activeAttachments });
+    askMut.mutate({
+      message: messageText,
+      quote: activeQuote,
+      attachments: activeAttachments,
+    });
   };
 
   const copyReply = (id: string, text: string) => {
@@ -153,11 +297,18 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
           )}
 
           {visibleMessages.map((m) => {
+            if (m.kind === "tool") {
+              return <StoredToolEntry key={m.id} entry={m} />;
+            }
             const isUser = m.kind === "user";
             const msgQuote =
               typeof (m as unknown as Record<string, unknown>).quote === "string"
                 ? ((m as unknown as Record<string, unknown>).quote as string)
                 : null;
+            const rawAtts = (m as unknown as Record<string, unknown>).attachments;
+            const msgAttachments = Array.isArray(rawAtts)
+              ? rawAtts.filter((x): x is string => typeof x === "string" && x.length > 0)
+              : [];
             const provider =
               typeof (m as unknown as Record<string, unknown>).provider === "string"
                 ? ((m as unknown as Record<string, unknown>).provider as string)
@@ -171,6 +322,19 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                       <div className="flex items-start gap-1.5 rounded-lg bg-surface/80 px-2.5 py-1.5 text-[11.5px] leading-snug text-muted">
                         <Quote className="mt-0.5 h-3 w-3 shrink-0 opacity-65" />
                         <span className="line-clamp-2">{msgQuote}</span>
+                      </div>
+                    )}
+                    {msgAttachments.length > 0 && (
+                      <div className="flex flex-wrap gap-1">
+                        {msgAttachments.map((att) => (
+                          <span
+                            key={att}
+                            className="inline-flex items-center gap-1 rounded-md bg-surface/90 px-2 py-0.5 text-[11px] text-muted"
+                          >
+                            <FileText className="h-3 w-3 shrink-0" />
+                            <span className="max-w-[180px] truncate">{fileBasename(att)}</span>
+                          </span>
+                        ))}
                       </div>
                     )}
                     <p className="whitespace-pre-wrap">{m.text}</p>
@@ -224,10 +388,31 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                     <span className="line-clamp-2">{pendingMsg.quote}</span>
                   </div>
                 )}
+                {pendingMsg.attachments.length > 0 && (
+                  <div className="flex flex-wrap gap-1">
+                    {pendingMsg.attachments.map((att) => (
+                      <span
+                        key={att}
+                        className="inline-flex items-center gap-1 rounded-md bg-surface/90 px-2 py-0.5 text-[11px] text-muted"
+                      >
+                        <FileText className="h-3 w-3 shrink-0" />
+                        <span className="max-w-[180px] truncate">{fileBasename(att)}</span>
+                      </span>
+                    ))}
+                  </div>
+                )}
                 <p className="whitespace-pre-wrap">{pendingMsg.text}</p>
               </div>
             </div>
           )}
+
+          {askMut.isPending && liveTools.length > 0 && (
+            <LiveToolsList tools={liveTools} />
+          )}
+
+          {consents.map((c) => (
+            <ConsentCard key={c.request_id} request={c} onRespond={handleConsent} />
+          ))}
 
           {askMut.isPending && streamingText ? (
             <div className="meet-msg-in space-y-1.5">
@@ -281,22 +466,62 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             </div>
           )}
 
+          {attachments.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {attachments.map((p) => (
+                <span
+                  key={p}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-border/70 bg-surface-secondary/70 px-2.5 py-1 text-[11px] text-foreground"
+                >
+                  <FileText className="h-3 w-3 shrink-0 text-muted" />
+                  <span className="max-w-[200px] truncate">{fileBasename(p)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Удалить вложение ${fileBasename(p)}`}
+                    onClick={() =>
+                      setAttachments((prev) => prev.filter((x) => x !== p))
+                    }
+                    className="text-muted hover:text-danger"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="rounded-2xl border border-border/80 bg-surface shadow-2xs transition-colors focus-within:border-accent/55 focus-within:ring-2 focus-within:ring-accent/15">
             <textarea
               rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
+              onPaste={handlePaste}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   send();
                 }
               }}
-              placeholder="Спросите о встрече…"
+              placeholder="Спросите о встрече или вставьте скриншот (Cmd+V)…"
               className="block max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3 text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted/75"
             />
             <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
               <div className="flex items-center gap-1">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      aria-label="Приложить файл"
+                      disabled={askMut.isPending}
+                      onClick={attachFile}
+                      className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                    >
+                      <Paperclip className="h-3.5 w-3.5" />
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="top">Приложить файл или скриншот</TooltipContent>
+                </Tooltip>
                 {visibleMessages.length > 0 && (
                   <Tooltip>
                     <TooltipTrigger asChild>
@@ -323,9 +548,16 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                   <TooltipTrigger asChild>
                     <Button
                       size="icon-sm"
-                      variant={input.trim() ? "default" : "secondary"}
+                      variant={
+                        input.trim() || attachments.length > 0
+                          ? "default"
+                          : "secondary"
+                      }
                       aria-label="Отправить"
-                      disabled={!input.trim() || askMut.isPending}
+                      disabled={
+                        (!input.trim() && attachments.length === 0) ||
+                        askMut.isPending
+                      }
                       onClick={() => send()}
                       className="h-7 w-7 rounded-lg"
                     >

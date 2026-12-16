@@ -6,7 +6,7 @@ pub mod reader;
 pub mod speakers;
 pub mod voices;
 
-pub use kb_export::ExportResult;
+pub use kb_export::{ExportResult, KbRelocateItem, KbRelocatePreview, KbRelocateResult};
 pub use speakers::{SpeakerPanelData, SpeakerStats, VoiceSuggestion};
 
 use crate::db::IndexDb;
@@ -285,6 +285,7 @@ impl Store {
 
     pub fn rename_voice(&self, old_name: &str, new_name: &str) -> StoreResult<()> {
         voices::rename_voice(&self.voices_dir(), old_name, new_name)?;
+        self.propagate_speaker_rename(old_name, new_name);
         Ok(())
     }
 
@@ -295,7 +296,50 @@ impl Store {
 
     pub fn merge_voices(&self, from_name: &str, to_name: &str) -> StoreResult<()> {
         voices::merge_voices(&self.voices_dir(), from_name, to_name)?;
+        self.propagate_speaker_rename(from_name, to_name);
         Ok(())
+    }
+
+    pub fn voice_avatar_path(&self, name: &str) -> Option<PathBuf> {
+        voices::find_voice_avatar(&self.voices_dir(), name)
+    }
+
+    pub fn set_voice_avatar(&self, name: &str, src_path: &Path) -> StoreResult<()> {
+        voices::set_voice_avatar(&self.voices_dir(), name, src_path)?;
+        Ok(())
+    }
+
+    pub fn delete_voice_avatar(&self, name: &str) -> StoreResult<()> {
+        voices::delete_voice_avatar(&self.voices_dir(), name)?;
+        Ok(())
+    }
+
+    /// Обновить имя спикера во всех записях библиотеки после переименования или слияния голоса.
+    fn propagate_speaker_rename(&self, old_name: &str, new_name: &str) {
+        let query = LibraryQuery {
+            speaker: Some(old_name.to_string()),
+            limit: Some(5000),
+            ..Default::default()
+        };
+        let Ok(list) = self.list_recordings(&query) else {
+            return;
+        };
+        for rec in list {
+            if let Ok(dir) = self.recording_dir(&rec.id) {
+                if let Ok(n) = speakers::rename_recording_speaker(
+                    &dir,
+                    &self.voices_dir(),
+                    &rec.id,
+                    old_name,
+                    new_name,
+                    false,
+                ) {
+                    if n > 0 {
+                        let _ = self.reindex_id(&rec.id);
+                    }
+                }
+            }
+        }
     }
 
     pub fn list_recording_speakers(&self, id: &str) -> StoreResult<SpeakerPanelData> {
@@ -321,6 +365,37 @@ impl Store {
         )?;
         self.reindex_id(id)?;
         Ok(n)
+    }
+
+    pub fn relabel_recording_segments(
+        &self,
+        id: &str,
+        indices: &[usize],
+        new_speaker: &str,
+    ) -> StoreResult<usize> {
+        let dir = self.recording_dir(id)?;
+        let n = speakers::relabel_recording_segments(&dir, indices, new_speaker)?;
+        if n > 0 {
+            self.reindex_id(id)?;
+        }
+        Ok(n)
+    }
+
+    pub fn export_transcript_format(&self, id: &str, format: &str) -> StoreResult<String> {
+        let detail = self.get_recording_detail(id)?;
+        let tr = detail.transcript.ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "Расшифровка ещё не создана",
+            ))
+        })?;
+        let title = detail.meta.title.as_deref().unwrap_or(id);
+        let out = match format.trim().to_ascii_lowercase().as_str() {
+            "txt" | "text" => speakers::format_transcript_txt(&tr.segments),
+            "srt" => speakers::format_transcript_srt(&tr.segments),
+            _ => speakers::format_transcript_md(title, &tr.segments),
+        };
+        Ok(out)
     }
 
     pub fn undo_speaker_edit(&self, id: &str) -> StoreResult<bool> {
@@ -350,6 +425,25 @@ impl Store {
         let dir = self.recording_dir(id)?;
         let res = kb_export::export_to_kb(&dir, id, export_settings, force)?;
         self.reindex_id(id)?;
+        Ok(res)
+    }
+
+    pub fn preview_kb_relocate(
+        &self,
+        export_settings: &meet_core::settings::ExportSettings,
+    ) -> StoreResult<KbRelocatePreview> {
+        kb_export::preview_kb_relocate(&self.recordings_dir(), export_settings)
+    }
+
+    pub fn run_kb_relocate(
+        &self,
+        export_settings: &meet_core::settings::ExportSettings,
+    ) -> StoreResult<KbRelocateResult> {
+        let rec_dir = self.recordings_dir();
+        let (res, touched) = kb_export::run_kb_relocate(&rec_dir, export_settings)?;
+        for id in touched {
+            let _ = self.reindex_id(&id);
+        }
         Ok(res)
     }
 

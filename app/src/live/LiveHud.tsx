@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   Bell,
   BellOff,
+  BookmarkCheck,
   Check,
   Clock,
   Copy,
@@ -23,6 +24,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { ConsentCard, LiveToolsList, StoredToolEntry } from "../components/ChatToolBlocks";
 import { MarkdownView } from "../components/MarkdownView";
 import { Button } from "../components/ui/button";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
@@ -37,7 +39,15 @@ import { Spinner } from "../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { formatDuration, speakerBadgeClass } from "../lib/format";
 import { api } from "../lib/ipc";
-import type { ChatEntry, LiveSegment, RecordingSnapshot, Settings } from "../lib/types";
+import type {
+  ChatEntry,
+  ConsentRequestPayload,
+  LiveSegment,
+  LiveToolCall,
+  RecordingSnapshot,
+  Settings,
+  ToolEventPayload,
+} from "../lib/types";
 
 interface SlashCmd {
   name: string;
@@ -93,7 +103,7 @@ const HUD_FEED_WIDTH_KEY = "meet.hud.feed.width";
 function loadFeedWidth(): number {
   try {
     const v = Number(localStorage.getItem(HUD_FEED_WIDTH_KEY));
-    if (Number.isFinite(v) && v >= 220 && v <= 420) return v;
+    if (Number.isFinite(v) && v >= 200 && v <= 900) return v;
   } catch {
     // ignore
   }
@@ -120,8 +130,12 @@ export function LiveHud() {
   const [attachments, setAttachments] = useState<string[]>([]);
   const [slashIdx, setSlashIdx] = useState(0);
   const [thinking, setThinking] = useState(false);
+  const [streamingText, setStreamingText] = useState("");
+  const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
+  const [consents, setConsents] = useState<ConsentRequestPayload[]>([]);
   const [liveSummary, setLiveSummary] = useState<string | null>(null);
   const [summaryBusy, setSummaryBusy] = useState(false);
+  const lastAutoSummaryCountRef = useRef(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedFeed, setCopiedFeed] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -165,22 +179,82 @@ export function LiveHud() {
         const u3 = await listen<LiveSegment>("live:segment", (e) => {
           setSegments((prev) => [...prev, e.payload]);
         });
+        const u3rel = await listen<{ from: string; to: string }>("live:relabel", (e) => {
+          if (!e.payload?.from || !e.payload?.to) return;
+          setSegments((prev) =>
+            prev.map((s) =>
+              s.speaker === e.payload.from ? { ...s, speaker: e.payload.to } : s,
+            ),
+          );
+        });
         const u4 = await listen("live:reset", () => {
           setSegments([]);
           setChat([]);
           setLiveSummary(null);
+          setStreamingText("");
+          setLiveTools([]);
+          setConsents([]);
+          lastAutoSummaryCountRef.current = 0;
         });
         const u5 = await listen("live:chat_updated", () => {
           api.getLiveChat().then(setChat).catch(() => {});
         });
-        const u6 = await listen<Settings>("settings:updated", (e) => {
+        const u6 = await listen<{ delta: string }>("live:chat_chunk", (e) => {
+          if (e.payload?.delta) {
+            setStreamingText((prev) => prev + e.payload.delta);
+          }
+        });
+        const u6tool = await listen<ToolEventPayload>("live:tool", (e) => {
+          const p = e.payload;
+          if (!p) return;
+          if (p.phase === "use") {
+            setLiveTools((prev) => {
+              const idx = prev.findIndex((t) => t.id === p.id);
+              const nextItem: LiveToolCall = {
+                id: p.id,
+                name: p.name || "Инструмент",
+                summary: p.summary,
+                status: "running",
+              };
+              if (idx >= 0) {
+                const copy = [...prev];
+                copy[idx] = { ...copy[idx], ...nextItem };
+                return copy;
+              }
+              return [...prev, nextItem];
+            });
+          } else if (p.phase === "result") {
+            setLiveTools((prev) =>
+              prev.map((t) =>
+                t.id === p.id
+                  ? {
+                      ...t,
+                      status: p.ok === false ? "error" : "ok",
+                      preview: p.preview,
+                    }
+                  : t,
+              ),
+            );
+          }
+        });
+        const u6consent = await listen<ConsentRequestPayload>(
+          "live:consent_request",
+          (e) => {
+            const p = e.payload;
+            if (!p) return;
+            setConsents((prev) =>
+              prev.some((c) => c.request_id === p.request_id) ? prev : [...prev, p],
+            );
+          },
+        );
+        const u7 = await listen<Settings>("settings:updated", (e) => {
           setSettings(e.payload);
           applyTheme(e.payload);
         });
         if (cancelled) {
-          u1(); u2(); u3(); u4(); u5(); u6();
+          u1(); u2(); u3(); u3rel(); u4(); u5(); u6(); u6tool(); u6consent(); u7();
         } else {
-          unsubs.push(u1, u2, u3, u4, u5, u6);
+          unsubs.push(u1, u2, u3, u3rel, u4, u5, u6, u6tool, u6consent, u7);
         }
       } catch {
         // вне Tauri
@@ -199,8 +273,8 @@ export function LiveHud() {
     const onMove = (e: MouseEvent) => {
       const left = splitContainerRef.current?.getBoundingClientRect().left ?? 0;
       const total = splitContainerRef.current?.getBoundingClientRect().width ?? 800;
-      const maxW = Math.min(420, Math.max(240, Math.round(total * 0.52)));
-      const next = Math.min(maxW, Math.max(220, Math.round(e.clientX - left)));
+      const maxW = Math.max(280, Math.round(total * 0.72));
+      const next = Math.min(maxW, Math.max(200, Math.round(e.clientX - left)));
       feedWidthRef.current = next;
       setFeedWidth(next);
     };
@@ -222,7 +296,7 @@ export function LiveHud() {
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [chat.length, thinking]);
+  }, [chat.length, thinking, streamingText, liveTools.length, consents.length]);
 
   useEffect(() => {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -264,6 +338,31 @@ export function LiveHud() {
     }
   };
 
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    const items = e.clipboardData?.items;
+    if (!items) return;
+    for (const item of Array.from(items)) {
+      if (item.type.startsWith("image/")) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        e.preventDefault();
+        const ext = item.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        const reader = new FileReader();
+        reader.onload = async () => {
+          if (typeof reader.result !== "string") return;
+          try {
+            const saved = await api.savePastedImage(null, reader.result, ext);
+            setAttachments((prev) => (prev.includes(saved) ? prev : [...prev, saved]));
+          } catch (ex) {
+            setErr(String(ex));
+          }
+        };
+        reader.readAsDataURL(blob);
+        break;
+      }
+    }
+  };
+
   const startRec = async (title: string | null, temporary: boolean) => {
     setErr(null);
     try {
@@ -279,6 +378,16 @@ export function LiveHud() {
     try {
       await api.stopRecording(discard);
       const snap = await api.getRecordingStatus().catch(() => null);
+      if (snap) setRec(snap);
+    } catch (e) {
+      setErr(String(e));
+    }
+  };
+
+  const keepTemporary = async () => {
+    setErr(null);
+    try {
+      const snap = await api.keepTemporaryRecording();
       if (snap) setRec(snap);
     } catch (e) {
       setErr(String(e));
@@ -307,6 +416,7 @@ export function LiveHud() {
     if (summaryBusy) return;
     setSummaryBusy(true);
     setErr(null);
+    lastAutoSummaryCountRef.current = segments.length;
     try {
       const entry = await api.askLiveAssistant(
         "Сделай структурированную промежуточную сводку встречи: 1) Главная тема и суть; 2) Принятые решения; 3) Задачи и открытые вопросы. Кратко, списком.",
@@ -321,9 +431,33 @@ export function LiveHud() {
     }
   };
 
+  // Автоматическое обновление живой сводки по настройке `assist.frequency`
+  useEffect(() => {
+    if (!rec?.active || dnd || summaryBusy || thinking) return;
+    const freq = settings?.assist.frequency ?? "normal";
+    const step = freq === "more" ? 5 : freq === "less" ? 18 : 10;
+    const delta = segments.length - lastAutoSummaryCountRef.current;
+    if (segments.length >= step && delta >= step) {
+      lastAutoSummaryCountRef.current = segments.length;
+      setSummaryBusy(true);
+      api
+        .askLiveAssistant(
+          "Кратко обнови промежуточную сводку текущего созвона: суть, решения, задачи. До 6 строк.",
+        )
+        .then((entry) => {
+          if (entry.text) setLiveSummary(entry.text);
+          return api.getLiveChat();
+        })
+        .then((latest) => setChat(latest))
+        .catch(() => {})
+        .finally(() => setSummaryBusy(false));
+    }
+  }, [segments.length, rec?.active, dnd, summaryBusy, thinking, settings?.assist.frequency]);
+
   const send = async (override?: string) => {
     const raw = (override ?? input).trim();
-    if ((!raw && attachments.length === 0) || thinking) return;
+    const activeAttachments = override ? [] : attachments;
+    if ((!raw && activeAttachments.length === 0) || thinking) return;
 
     const matchCmd = SLASH_COMMANDS.find((c) => c.name === raw.toLowerCase());
     if (matchCmd?.action === "clear") {
@@ -332,34 +466,40 @@ export function LiveHud() {
       return;
     }
 
-    let prompt = matchCmd?.prompt ?? raw;
-    if (attachments.length > 0) {
-      const attBlock = attachments
-        .map((p) => `[Приложенный файл: ${p}]`)
-        .join("\n");
-      prompt = prompt ? `${prompt}\n\n${attBlock}` : attBlock;
-    }
+    const prompt =
+      matchCmd?.prompt ?? (raw || "Посмотри приложенные файлы в контексте звонка.");
 
     setInput("");
-    setAttachments([]);
+    if (!override) setAttachments([]);
     setErr(null);
+    setStreamingText("");
+    setLiveTools([]);
+    setConsents([]);
     setThinking(true);
     try {
-      await api.askLiveAssistant(prompt);
+      await api.askLiveAssistant(prompt, activeAttachments);
       const latest = await api.getLiveChat();
       setChat(latest);
     } catch (e) {
       setErr(String(e));
     } finally {
       setThinking(false);
+      setStreamingText("");
+      setLiveTools([]);
+      setConsents([]);
     }
+  };
+
+  const handleConsent = (requestId: string, allow: boolean) => {
+    setConsents((prev) => prev.filter((c) => c.request_id !== requestId));
+    api.respondAssistantConsent(requestId, allow).catch(() => {});
   };
 
   const isRecording = Boolean(rec?.active);
   const lastSeg = segments[segments.length - 1];
   const lastAssistantMsg = useMemo(() => {
     for (let i = chat.length - 1; i >= 0; i--) {
-      if (chat[i].kind !== "user" && chat[i].text?.trim()) {
+      if (chat[i].kind === "assistant" && chat[i].text?.trim()) {
         return chat[i];
       }
     }
@@ -485,8 +625,8 @@ export function LiveHud() {
   }
 
   return (
-    <div className="h-full w-full p-2">
-      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/85 bg-background/98 text-foreground shadow-md">
+    <div className="h-full w-full p-0.5">
+      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/85 bg-background/98 text-foreground shadow-sm">
         {/* Шапка HUD (перетаскивание + двойной клик для разворота на весь экран) */}
         <header
           data-tauri-drag-region
@@ -661,6 +801,12 @@ export function LiveHud() {
                 </Button>
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="w-56">
+                {isRecording && rec?.temporary && (
+                  <DropdownMenuItem onSelect={keepTemporary}>
+                    <BookmarkCheck className="h-3.5 w-3.5 text-emerald-500" />
+                    Сохранить встречу (перевести в обычную)
+                  </DropdownMenuItem>
+                )}
                 {!isRecording && (
                   <DropdownMenuItem onSelect={() => startRec("Временная встреча", true)}>
                     <Clock className="h-3.5 w-3.5 text-muted" />
@@ -878,7 +1024,7 @@ export function LiveHud() {
 
           {/* Вкладка «Расшифровка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "transcript" && (
-            <div className="meet-panel-enter flex-1 space-y-2 overflow-y-auto px-3.5 py-3">
+            <div className="meet-panel-enter flex-1 space-y-0.5 overflow-y-auto px-2.5 py-2">
               {segments.length === 0 ? (
                 <p className="py-12 text-center text-xs text-muted">
                   {isRecording
@@ -889,18 +1035,18 @@ export function LiveHud() {
                 segments.map((s) => (
                   <div
                     key={s.id}
-                    className="group rounded-xl border border-border/50 bg-surface px-3 py-2 text-xs"
+                    className="group rounded-lg px-2 py-1.5 text-[11.5px] transition-colors hover:bg-surface-secondary/60"
                   >
-                    <div className="mb-1 flex items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5">
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex min-w-0 items-center gap-1.5">
                         <span
-                          className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                          className={`truncate rounded px-1.5 py-px text-[10px] font-medium ${speakerBadgeClass(
                             s.speaker,
                           )}`}
                         >
                           {s.speaker}
                         </span>
-                        <span className="font-mono text-[10px] tabular-nums text-muted">
+                        <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">
                           {formatDuration(s.start)}
                         </span>
                       </div>
@@ -910,12 +1056,12 @@ export function LiveHud() {
                           setInput(`По реплике «${s.text}»: `);
                           setTab("chat");
                         }}
-                        className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                        className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
                       >
                         Спросить
                       </button>
                     </div>
-                    <p className="leading-relaxed text-foreground/95">{s.text}</p>
+                    <p className="mt-0.5 leading-snug text-foreground/95">{s.text}</p>
                   </div>
                 ))
               )}
@@ -957,7 +1103,7 @@ export function LiveHud() {
                     </Tooltip>
                   )}
                 </div>
-                <div className="flex-1 space-y-2 overflow-y-auto px-3 py-2.5">
+                <div className="flex-1 space-y-0.5 overflow-y-auto px-2 py-2">
                   {segments.length === 0 ? (
                     <p className="py-10 text-center text-[11px] text-muted">
                       {isRecording
@@ -968,18 +1114,18 @@ export function LiveHud() {
                     segments.map((s) => (
                       <div
                         key={s.id}
-                        className="group rounded-xl border border-border/50 bg-surface px-2.5 py-2 text-xs"
+                        className="group rounded-lg px-2 py-1.5 text-[11.5px] transition-colors hover:bg-surface/80"
                       >
-                        <div className="mb-0.5 flex items-center justify-between gap-1.5">
-                          <div className="flex items-center gap-1.5">
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="flex min-w-0 items-center gap-1.5">
                             <span
-                              className={`rounded-md px-1.5 py-0.5 text-[10px] font-medium ${speakerBadgeClass(
+                              className={`truncate rounded px-1.5 py-px text-[10px] font-medium ${speakerBadgeClass(
                                 s.speaker,
                               )}`}
                             >
                               {s.speaker}
                             </span>
-                            <span className="font-mono text-[10px] tabular-nums text-muted">
+                            <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">
                               {formatDuration(s.start)}
                             </span>
                           </div>
@@ -989,12 +1135,12 @@ export function LiveHud() {
                               setWideRightTab("chat");
                               setInput(`По реплике «${s.text}»: `);
                             }}
-                            className="rounded-md px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
+                            className="shrink-0 rounded px-1.5 py-0.5 text-[10px] text-accent opacity-0 transition-opacity hover:bg-accent/10 group-hover:opacity-100"
                           >
                             Спросить
                           </button>
                         </div>
-                        <p className="leading-relaxed text-foreground/95">{s.text}</p>
+                        <p className="mt-0.5 leading-snug text-foreground/95">{s.text}</p>
                       </div>
                     ))
                   )}
@@ -1096,8 +1242,11 @@ export function LiveHud() {
                     )}
 
                     {chat
-                      .filter((m) => m.text && m.text.trim())
+                      .filter((m) => m.kind === "tool" || (m.text && m.text.trim()))
                       .map((m) => {
+                        if (m.kind === "tool") {
+                          return <StoredToolEntry key={m.id} entry={m} compact />;
+                        }
                         const isUser = m.kind === "user";
                         if (isUser) {
                           return (
@@ -1148,12 +1297,35 @@ export function LiveHud() {
                         );
                       })}
 
-                    {thinking && (
+                    {thinking && liveTools.length > 0 && (
+                      <LiveToolsList tools={liveTools} compact />
+                    )}
+
+                    {consents.map((c) => (
+                      <ConsentCard
+                        key={c.request_id}
+                        request={c}
+                        onRespond={handleConsent}
+                        compact
+                      />
+                    ))}
+
+                    {thinking && streamingText ? (
+                      <div className="space-y-1">
+                        <div className="text-xs leading-relaxed text-foreground/95">
+                          <MarkdownView content={streamingText} />
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[10px] text-muted">
+                          <Spinner size="sm" />
+                          <span>Дописываю…</span>
+                        </div>
+                      </div>
+                    ) : thinking ? (
                       <div className="flex items-center gap-2 text-xs text-muted">
                         <Spinner size="sm" />
                         Готовлю ответ по ходу встречи…
                       </div>
-                    )}
+                    ) : null}
 
                     {err && (
                       <div className="rounded-xl border border-danger/30 bg-danger/10 px-3 py-2 text-[11px] text-danger">
@@ -1237,6 +1409,7 @@ export function LiveHud() {
                         rows={1}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
+                        onPaste={handlePaste}
                         onKeyDown={(e) => {
                           if (slashSuggestions.length > 0) {
                             if (e.key === "ArrowDown") {
@@ -1274,8 +1447,8 @@ export function LiveHud() {
                             send();
                           }
                         }}
-                        placeholder="Спросить или / для команд…"
-                        className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs outline-none placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
+                        placeholder="Спросить (/ — команды)"
+                        className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs leading-4 outline-none placeholder:truncate placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
                       />
                       {chat.length > 0 && (
                         <Tooltip>

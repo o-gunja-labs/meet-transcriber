@@ -118,10 +118,10 @@ export function App() {
   });
 
   const cleanLegacyMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (selectedIds?: string[]) =>
       trackActivity(
         { id: "legacy-cleanup", label: "Очистка файлов 0.6.x" },
-        () => api.runLegacyCleanup(),
+        () => api.runLegacyCleanup(selectedIds ?? null),
       ),
     onSuccess: (res) => {
       setLegacyDialogOpen(false);
@@ -252,6 +252,23 @@ export function App() {
           useJobsStore.getState().clearDownload(e.payload);
           qc.invalidateQueries({ queryKey: ["models"] });
         });
+        const u3err = await listen<{ model_id: string; error: string }>(
+          "model:error",
+          (e) => {
+            if (e.payload?.model_id) {
+              useJobsStore.getState().clearDownload(e.payload.model_id);
+            }
+            useUiStore
+              .getState()
+              .showToast(
+                `Ошибка загрузки модели: ${e.payload?.error ?? "проверьте сеть"}`,
+                "error",
+              );
+          },
+        );
+        const uNav = await listen("nav:settings", () => {
+          useUiStore.getState().setSection("settings");
+        });
         const u4 = await listen<string>("library:updated", (e) => {
           qc.invalidateQueries({ queryKey: ["recordings"] });
           if (e.payload) {
@@ -289,13 +306,15 @@ export function App() {
           u1();
           u2();
           u3();
+          u3err();
+          uNav();
           u4();
           u5();
           u6();
           u7();
           u8();
         } else {
-          cleanups.push(u1, u2, u3, u4, u5, u6, u7, u8);
+          cleanups.push(u1, u2, u3, u3err, uNav, u4, u5, u6, u7, u8);
         }
       } catch {
         // В браузерном preview вне Tauri событий нет
@@ -665,7 +684,7 @@ export function App() {
           voicesCount={bootstrap.stats.voices_count}
           legacyReport={legacyQ.data ?? null}
           cleaningLegacy={cleanLegacyMut.isPending}
-          onCleanLegacy={() => cleanLegacyMut.mutate()}
+          onCleanLegacy={(ids) => cleanLegacyMut.mutate(ids)}
           onPatchSettings={(patch) => patchSettingsMut.mutate(patch)}
           onOpenChange={setUpgradeWizardOpen}
           onComplete={handleCompleteUpgradeWizard}
@@ -676,7 +695,7 @@ export function App() {
           report={legacyQ.data ?? null}
           busy={cleanLegacyMut.isPending}
           onOpenChange={setLegacyDialogOpen}
-          onConfirm={() => cleanLegacyMut.mutate()}
+          onConfirm={(ids) => cleanLegacyMut.mutate(ids)}
         />
 
         <FirstRunWizard

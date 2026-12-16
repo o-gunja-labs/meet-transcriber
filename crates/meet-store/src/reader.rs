@@ -13,7 +13,7 @@ use unicode_normalization::UnicodeNormalization;
 
 const DISCARDED_MARK: &str = ".meet-discarded";
 const AUDIO_EXTS: &[&str] = &[
-    "opus", "webm", "wav", "ogg", "m4a", "mp3", "flac", "mp4", "mkv",
+    "opus", "webm", "wav", "ogg", "m4a", "mp3", "flac", "mp4", "mkv", "mov",
 ];
 
 /// Сырые проиндексированные данные одной папки записи для записи в SQLite.

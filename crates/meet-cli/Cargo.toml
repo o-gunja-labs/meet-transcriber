@@ -17,3 +17,4 @@ meet-ml.workspace = true
 meet-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ureq.workspace = true

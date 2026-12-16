@@ -54,6 +54,7 @@ pub struct LlmConfig {
     pub effort: Option<String>,
     pub openai_base_url: Option<String>,
     pub openai_api_key: Option<String>,
+    pub proxy: Option<String>,
 }
 
 impl From<&LlmSettings> for LlmConfig {
@@ -67,24 +68,184 @@ impl From<&LlmSettings> for LlmConfig {
                     .and_then(|v| v.as_str())
                     .map(String::from)
             });
+        let proxy = s
+            .proxy
+            .clone()
+            .filter(|p| !p.trim().is_empty())
+            .or_else(|| {
+                s.extra
+                    .get("proxy")
+                    .and_then(|v| v.as_str())
+                    .filter(|p| !p.trim().is_empty())
+                    .map(String::from)
+            });
         Self {
             provider: s.provider.clone(),
             model: s.model.clone(),
             effort: s.effort.clone(),
             openai_base_url: s.openai_base_url.clone(),
             openai_api_key: api_key,
+            proxy,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+/// Разрешить URL прокси: явная настройка `llm.proxy` -> переменные окружения -> системный прокси ОС.
+fn resolve_proxy(cfg: &LlmConfig) -> Option<String> {
+    if let Some(p) = cfg
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(p.to_string());
+    }
+    if std::env::var("HTTPS_PROXY").is_ok()
+        || std::env::var("https_proxy").is_ok()
+        || std::env::var("ALL_PROXY").is_ok()
+    {
+        return None;
+    }
+    detect_system_proxy()
+}
+
+/// Пробросить `llm.proxy` (или системный прокси, если env пустой) в дочерние CLI-провайдеры.
+fn apply_proxy_env(cmd: &mut Command, cfg: &LlmConfig) {
+    if let Some(p) = resolve_proxy(cfg) {
+        cmd.env("HTTPS_PROXY", &p)
+            .env("HTTP_PROXY", &p)
+            .env("https_proxy", &p)
+            .env("http_proxy", &p);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn detect_system_proxy() -> Option<String> {
+    let out = Command::new("scutil")
+        .arg("--proxy")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut https_on = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some((k, v)) = t.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "HTTPSEnable" => https_on = v == "1",
+                "HTTPSProxy" => https_host = v.to_string(),
+                "HTTPSPort" => https_port = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if https_on && !https_host.is_empty() && !https_port.is_empty() {
+        return Some(format!("http://{https_host}:{https_port}"));
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn detect_system_proxy() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let out = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_windows_reg_proxy(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+fn detect_system_proxy() -> Option<String> {
+    None
+}
+
+#[allow(dead_code)]
+fn parse_windows_reg_proxy(text: &str) -> Option<String> {
+    let mut enabled = false;
+    let mut server: Option<String> = None;
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 {
+            match parts[0] {
+                "ProxyEnable" => {
+                    let v = parts[2].trim();
+                    enabled = v == "0x1" || v == "1";
+                }
+                "ProxyServer" => {
+                    server = Some(parts[2..].join(" "));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !enabled {
+        return None;
+    }
+    let raw = server?.trim().to_string();
+    if raw.is_empty() {
+        return None;
+    }
+    // Формат реестра может быть `host:port` или `http=1.2.3.4:8080;https=1.2.3.4:8443`
+    let picked = if raw.contains('=') {
+        raw.split(';')
+            .find_map(|entry| {
+                let (k, v) = entry.trim().split_once('=')?;
+                k.eq_ignore_ascii_case("https").then(|| v.trim().to_string())
+            })
+            .or_else(|| {
+                raw.split(';').find_map(|entry| {
+                    let (k, v) = entry.trim().split_once('=')?;
+                    k.eq_ignore_ascii_case("http").then(|| v.trim().to_string())
+                })
+            })?
+    } else {
+        raw
+    };
+    if picked.starts_with("http://")
+        || picked.starts_with("https://")
+        || picked.starts_with("socks")
+    {
+        Some(picked)
+    } else {
+        Some(format!("http://{picked}"))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct LlmRequest {
     pub system: String,
     pub prompt: String,
     pub json_only: bool,
-    /// Подключать ли пользовательские MCP-серверы (для чата ассистента — `true`,
-    /// для фоновых текстовых задач итогов/анализа — `false`).
+    /// Интерактивный режим ассистента: подключать пользовательские скиллы, плагины,
+    /// MCP-серверы и инструменты окружения (для чата — `true`, для фоновых задач — `false`).
     pub allow_mcp: bool,
+    /// Рабочая папка (папка встречи или базы знаний).
+    pub cwd: Option<PathBuf>,
+    /// Дополнительные директории (`--add-dir`: папка встречи, база знаний, архив записей).
+    pub add_dirs: Vec<PathBuf>,
+    /// Режим автономности (`"readonly"` | `"confirm"` | `"auto"`).
+    pub autonomy: String,
+    /// Закрытые папки/пути, к которым ассистенту запрещено обращаться.
+    pub kb_exclude: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,7 +386,8 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
                 return Vec::new();
             };
             let url = format!("{}/models", base.trim_end_matches('/'));
-            let agent = build_http_agent(HTTP_MODELS_TIMEOUT_SECS);
+            let proxy = resolve_proxy(cfg);
+            let agent = build_http_agent(HTTP_MODELS_TIMEOUT_SECS, proxy.as_deref());
             let mut req = agent.get(&url);
             if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
                 req = req.header("Authorization", &format!("Bearer {key}"));
@@ -257,6 +419,24 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
     }
 }
 
+/// Событие интерактивного стриминга ассистента (текст, вызов инструмента, результат).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum AssistantStreamEvent {
+    TextDelta { delta: String },
+    ToolUse { id: String, name: String, summary: String },
+    ToolResult { id: String, ok: bool, preview: String },
+}
+
+/// Запрос подтверждения потенциально изменяющего действия у пользователя (`ConsentGate`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsentPrompt {
+    pub id: String,
+    pub tool: String,
+    pub target: String,
+    pub detail: String,
+}
+
 /// Выполнить текстовый запрос через выбранный или автоматически подобранный провайдер.
 pub fn complete(cfg: &LlmConfig, req: &LlmRequest) -> Result<LlmResponse, LlmError> {
     complete_streaming(cfg, req, |_| {})
@@ -271,15 +451,46 @@ pub fn complete_streaming<F>(
 where
     F: FnMut(&str),
 {
+    complete_interactive(
+        cfg,
+        req,
+        |ev| {
+            if let AssistantStreamEvent::TextDelta { delta } = ev {
+                on_chunk(&delta);
+            }
+        },
+        |_| false,
+    )
+}
+
+/// Интерактивный запрос к провайдеру со стримингом текста, событий `tool_use` / `tool_result`
+/// и колбэком подтверждения потенциально изменяющих действий (`on_consent`).
+pub fn complete_interactive<FE, FC>(
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    mut on_event: FE,
+    mut on_consent: FC,
+) -> Result<LlmResponse, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
     let chosen = resolve_provider(cfg)?;
     let t0 = Instant::now();
     info!(provider = %chosen, model = ?cfg.model, "Запрос к ИИ-провайдеру");
 
     let text = match chosen.as_str() {
-        "agy" => run_agy(cfg, req, &mut on_chunk)?,
-        "claude" => run_claude(cfg, req)?,
+        "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
+        "claude" => run_claude(cfg, req, &mut on_event)?,
         "codex" => run_codex(cfg, req)?,
-        "openai" => run_openai(cfg, req)?,
+        "openai" => {
+            let mut chunk_cb = |d: &str| {
+                on_event(AssistantStreamEvent::TextDelta {
+                    delta: d.to_string(),
+                });
+            };
+            run_openai(cfg, req, &mut chunk_cb)?
+        }
         _ => return Err(LlmError::NoProviderAvailable),
     };
 
@@ -312,11 +523,17 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
     Err(LlmError::NoProviderAvailable)
 }
 
-fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
-    let config = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
-        .build();
-    ureq::Agent::new_with_config(config)
+fn build_http_agent(timeout_secs: u64, proxy: Option<&str>) -> ureq::Agent {
+    let mut builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs)));
+    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(parsed) = ureq::Proxy::new(p) {
+            builder = builder.proxy(Some(parsed));
+        } else {
+            warn!(proxy = %p, "Некорректный URL прокси для OpenAI API — игнорирую");
+        }
+    }
+    ureq::Agent::new_with_config(builder.build())
 }
 
 fn combine_prompt(req: &LlmRequest) -> String {
@@ -623,16 +840,22 @@ fn load_reachable_user_mcp_servers(allow_http: bool) -> Vec<serde_json::Value> {
     active
 }
 
-fn run_agy<F>(cfg: &LlmConfig, req: &LlmRequest, on_chunk: &mut F) -> Result<String, LlmError>
+fn run_agy<FE, FC>(
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
 where
-    F: FnMut(&str),
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
 {
     let bin = find_binary("agy").ok_or_else(|| LlmError::Exec {
         provider: "agy".into(),
         message: "Бинарник agy не найден в PATH".into(),
     })?;
 
-    match run_agy_acp(&bin, cfg, req, on_chunk) {
+    match run_agy_acp(&bin, cfg, req, on_event, on_consent) {
         Ok(text) => Ok(text),
         Err(acp_err) => {
             let msg = acp_err.to_string();
@@ -661,30 +884,82 @@ fn send_acp_rpc(stdin: &mut std::process::ChildStdin, payload: &serde_json::Valu
         })
 }
 
-/// Быстрый запуск `agy acp`: для фоновых задач без MCP, для чата — с живыми MCP пользователя
-/// (недоступные хосты отсекаются за ≤650 мс) и со стримингом чанков через `agent_message_chunk`.
-fn run_agy_acp<F>(
+/// Быстрый запуск `agy acp`:
+/// - для фоновых задач (`allow_mcp == false`) — изолированный `agy-clean` без скиллов и MCP;
+/// - для интерактивного чата (`allow_mcp == true`) — пользовательское окружение `~/.gemini`
+///   со всеми скиллами, плагинами, `AGENTS.md`, `--add-dir` и отфильтрованными живыми MCP
+///   (недоступные хосты отсекаются за ≤650 мс) + стриминг чанков через `agent_message_chunk`.
+fn truncate_tool_preview(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut s: String = trimmed.chars().take(max_chars).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn summarize_json_input(val: &serde_json::Value) -> String {
+    if let Some(s) = val.as_str() {
+        return truncate_tool_preview(s, 140);
+    }
+    if let Some(obj) = val.as_object() {
+        for key in ["command", "cmd", "path", "file_path", "query", "url", "pattern", "title"] {
+            if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
+                return truncate_tool_preview(v, 140);
+            }
+        }
+        return truncate_tool_preview(&val.to_string(), 140);
+    }
+    String::new()
+}
+
+fn run_agy_acp<FE, FC>(
     bin: &std::path::Path,
     cfg: &LlmConfig,
     req: &LlmRequest,
-    on_chunk: &mut F,
+    on_event: &mut FE,
+    on_consent: &mut FC,
 ) -> Result<String, LlmError>
 where
-    F: FnMut(&str),
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
 {
-    let (clean_dir, cli_name) = ensure_clean_agy_dir(req.allow_mcp)?;
-    let clean_dir_str = clean_dir.to_string_lossy().into_owned();
-
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "acp",
-        "--gemini-dir",
-        &clean_dir_str,
-        "--cli_dir_name",
-        cli_name,
-        "--disable-telemetry",
-        "--include-default-customizations=false",
-    ]);
+    let session_cwd: PathBuf = if req.allow_mcp {
+        // Интерактивный чат: используем реальный `~/.gemini` (все скиллы, плагины, AGENTS.md),
+        // не передаём `--include-default-customizations=false`!
+        cmd.args(["acp", "--disable-telemetry"]);
+        for dir in &req.add_dirs {
+            if dir.is_dir() {
+                cmd.args(["--add-dir", &dir.to_string_lossy()]);
+            }
+        }
+        req.cwd
+            .as_ref()
+            .filter(|d| d.is_dir())
+            .cloned()
+            .or_else(|| req.add_dirs.iter().find(|d| d.is_dir()).cloned())
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."))
+    } else {
+        let (clean_dir, cli_name) = ensure_clean_agy_dir(false)?;
+        let clean_dir_str = clean_dir.to_string_lossy().into_owned();
+        cmd.args([
+            "acp",
+            "--gemini-dir",
+            &clean_dir_str,
+            "--cli_dir_name",
+            cli_name,
+            "--disable-telemetry",
+            "--include-default-customizations=false",
+        ]);
+        clean_dir
+    };
+    let session_cwd_str = session_cwd.to_string_lossy().into_owned();
+    let autonomy_mode = crate::consent::AutonomyMode::parse(&req.autonomy);
+    apply_proxy_env(&mut cmd, cfg);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -735,7 +1010,8 @@ where
     let mut recv_until_id = |target_id: u64,
                              stdin_ref: &mut std::process::ChildStdin,
                              full_text: &mut String,
-                             chunk_cb: &mut F|
+                             event_cb: &mut FE,
+                             consent_cb: &mut FC|
      -> Result<serde_json::Value, LlmError> {
         loop {
             let now = Instant::now();
@@ -756,24 +1032,83 @@ where
                         continue;
                     };
 
-                    // Обрабатываем запросы разрешений: для чата разрешаем MCP/чтение,
-                    // а команды и запись файлов всегда отклоняем в strict-режиме
+                    // Обрабатываем запросы разрешений:
+                    // - чтение/MCP разрешаем сразу (кроме путей из kb_exclude);
+                    // - запись/команды в режиме Confirm (и удаление в Auto) спрашиваем у пользователя через карточку ConsentGate!
                     if val.get("method").and_then(|m| m.as_str()) == Some("session/request_permission")
                     {
                         if let Some(req_id) = val.get("id") {
                             let allow_option = if req.allow_mcp {
-                                let kind = val
-                                    .get("params")
-                                    .and_then(|p| p.get("toolCall"))
+                                let params = val.get("params");
+                                let raw_params_str = params
+                                    .map(|p| p.to_string().to_lowercase())
+                                    .unwrap_or_default();
+                                let touches_excluded = req.kb_exclude.iter().any(|ex| {
+                                    let norm = ex.trim().to_lowercase();
+                                    !norm.is_empty() && raw_params_str.contains(&norm)
+                                });
+                                let tc = params.and_then(|p| p.get("toolCall"));
+                                let kind = tc
                                     .and_then(|t| t.get("kind"))
                                     .and_then(|k| k.as_str())
-                                    .unwrap_or("");
-                                let is_destructive = matches!(
-                                    kind.to_lowercase().as_str(),
+                                    .unwrap_or("")
+                                    .to_lowercase();
+                                let is_write_or_exec = matches!(
+                                    kind.as_str(),
                                     "execute" | "edit" | "delete" | "write"
                                 );
-                                if !is_destructive {
-                                    val.get("params")
+                                let is_delete = kind == "delete";
+                                let permitted = if touches_excluded {
+                                    false
+                                } else {
+                                    match autonomy_mode {
+                                        crate::consent::AutonomyMode::Auto => {
+                                            if !is_delete {
+                                                true
+                                            } else {
+                                                let title = tc
+                                                    .and_then(|t| t.get("title"))
+                                                    .and_then(|s| s.as_str())
+                                                    .unwrap_or("Удаление")
+                                                    .to_string();
+                                                let detail = tc
+                                                    .and_then(|t| t.get("rawInput"))
+                                                    .map(summarize_json_input)
+                                                    .unwrap_or_default();
+                                                consent_cb(ConsentPrompt {
+                                                    id: uuid::Uuid::new_v4().to_string(),
+                                                    tool: if kind.is_empty() { "delete".into() } else { kind.clone() },
+                                                    target: title,
+                                                    detail,
+                                                })
+                                            }
+                                        }
+                                        crate::consent::AutonomyMode::Confirm => {
+                                            if !is_write_or_exec {
+                                                true
+                                            } else {
+                                                let title = tc
+                                                    .and_then(|t| t.get("title"))
+                                                    .and_then(|s| s.as_str())
+                                                    .unwrap_or("Действие инструмента")
+                                                    .to_string();
+                                                let detail = tc
+                                                    .and_then(|t| t.get("rawInput"))
+                                                    .map(summarize_json_input)
+                                                    .unwrap_or_default();
+                                                consent_cb(ConsentPrompt {
+                                                    id: uuid::Uuid::new_v4().to_string(),
+                                                    tool: if kind.is_empty() { "action".into() } else { kind.clone() },
+                                                    target: title,
+                                                    detail,
+                                                })
+                                            }
+                                        }
+                                        crate::consent::AutonomyMode::Readonly => !is_write_or_exec,
+                                    }
+                                };
+                                if permitted {
+                                    params
                                         .and_then(|p| p.get("options"))
                                         .and_then(|o| o.as_array())
                                         .and_then(|arr| {
@@ -817,21 +1152,75 @@ where
                         continue;
                     }
 
-                    // Стриминг фрагментов ответа
+                    // Стриминг фрагментов ответа и событий инструментов (tool_call / tool_call_update)
                     if let Some(update) = val.get("params").and_then(|p| p.get("update")) {
-                        if update.get("sessionUpdate").and_then(|s| s.as_str())
-                            == Some("agent_message_chunk")
-                        {
-                            if let Some(delta) = update
-                                .get("content")
-                                .and_then(|c| c.get("text"))
-                                .and_then(|t| t.as_str())
-                            {
-                                if !delta.is_empty() {
-                                    full_text.push_str(delta);
-                                    chunk_cb(delta);
+                        match update.get("sessionUpdate").and_then(|s| s.as_str()) {
+                            Some("agent_message_chunk") => {
+                                if let Some(delta) = update
+                                    .get("content")
+                                    .and_then(|c| c.get("text"))
+                                    .and_then(|t| t.as_str())
+                                {
+                                    if !delta.is_empty() {
+                                        full_text.push_str(delta);
+                                        event_cb(AssistantStreamEvent::TextDelta {
+                                            delta: delta.to_string(),
+                                        });
+                                    }
                                 }
                             }
+                            Some("tool_call") => {
+                                let id = update
+                                    .get("toolCallId")
+                                    .and_then(|v| v.as_str())
+                                    .map(String::from)
+                                    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                                let name = update
+                                    .get("title")
+                                    .or_else(|| update.get("kind"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("Инструмент")
+                                    .to_string();
+                                let summary = update
+                                    .get("rawInput")
+                                    .map(summarize_json_input)
+                                    .unwrap_or_default();
+                                event_cb(AssistantStreamEvent::ToolUse { id, name, summary });
+                            }
+                            Some("tool_call_update") => {
+                                let status = update
+                                    .get("status")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("");
+                                if status == "completed" || status == "failed" {
+                                    let id = update
+                                        .get("toolCallId")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string();
+                                    let preview = update
+                                        .get("rawOutput")
+                                        .map(summarize_json_input)
+                                        .or_else(|| {
+                                            update
+                                                .get("content")
+                                                .and_then(|c| c.as_array())
+                                                .and_then(|a| a.first())
+                                                .and_then(|item| item.pointer("/content/text"))
+                                                .and_then(|t| t.as_str())
+                                                .map(|s| truncate_tool_preview(s, 180))
+                                        })
+                                        .unwrap_or_default();
+                                    if !id.is_empty() {
+                                        event_cb(AssistantStreamEvent::ToolResult {
+                                            id,
+                                            ok: status == "completed",
+                                            preview,
+                                        });
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
 
@@ -888,7 +1277,7 @@ where
             "params": { "protocolVersion": 1, "clientCapabilities": {} }
         }),
     )?;
-    let init_resp = recv_until_id(1, &mut stdin, &mut dummy, on_chunk)?;
+    let init_resp = recv_until_id(1, &mut stdin, &mut dummy, on_event, on_consent)?;
     let supports_http_mcp = init_resp
         .get("result")
         .and_then(|r| r.get("agentCapabilities"))
@@ -909,10 +1298,10 @@ where
             "jsonrpc": "2.0",
             "id": 2,
             "method": "session/new",
-            "params": { "cwd": clean_dir_str, "mcpServers": mcp_servers }
+            "params": { "cwd": session_cwd_str, "mcpServers": mcp_servers }
         }),
     )?;
-    let new_resp = recv_until_id(2, &mut stdin, &mut dummy, on_chunk)?;
+    let new_resp = recv_until_id(2, &mut stdin, &mut dummy, on_event, on_consent)?;
     let session_id = new_resp
         .get("result")
         .and_then(|r| r.get("sessionId"))
@@ -934,7 +1323,7 @@ where
                 "params": { "sessionId": session_id, "modelId": m }
             }),
         )?;
-        let _ = recv_until_id(3, &mut stdin, &mut dummy, on_chunk);
+        let _ = recv_until_id(3, &mut stdin, &mut dummy, on_event, on_consent);
     }
 
     // 4. Уровень рассуждений (только если модель сама не фиксирует уровень)
@@ -967,7 +1356,7 @@ where
                         }
                     }),
                 )?;
-                let _ = recv_until_id(4, &mut stdin, &mut dummy, on_chunk);
+                let _ = recv_until_id(4, &mut stdin, &mut dummy, on_event, on_consent);
             }
         }
     }
@@ -986,7 +1375,7 @@ where
             }
         }),
     )?;
-    recv_until_id(5, &mut stdin, &mut full_text, on_chunk)?;
+    recv_until_id(5, &mut stdin, &mut full_text, on_event, on_consent)?;
 
     drop(stdin);
     drop(child);
@@ -1010,17 +1399,31 @@ fn run_agy_stream_json(
 ) -> Result<String, LlmError> {
     let prompt = combine_prompt(req);
     let mut cmd = Command::new(bin);
+    apply_proxy_env(&mut cmd, cfg);
     cmd.args([
         "--input-format",
         "stream-json",
         "--output-format",
         "stream-json",
-        "--disable-slash-commands",
         "--print-timeout",
         "240s",
-        "--settings",
-        r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)","mcp(*)"]}}"#,
     ]);
+    if req.allow_mcp {
+        for dir in &req.add_dirs {
+            if dir.is_dir() {
+                cmd.args(["--add-dir", &dir.to_string_lossy()]);
+            }
+        }
+        if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
+            cmd.current_dir(cwd);
+        }
+    } else {
+        cmd.args([
+            "--disable-slash-commands",
+            "--settings",
+            r#"{"toolPermission":"strict","permissions":{"deny":["command(*)","write_file(*)","mcp(*)"]}}"#,
+        ]);
+    }
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
@@ -1117,30 +1520,330 @@ fn parse_agy_stream_json(raw: &str) -> Result<String, LlmError> {
     })
 }
 
-fn run_claude(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
+fn run_claude<FE>(cfg: &LlmConfig, req: &LlmRequest, on_event: &mut FE) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+{
     let bin = find_binary("claude").ok_or_else(|| LlmError::Exec {
         provider: "claude".into(),
         message: "Бинарник claude не найден в PATH".into(),
     })?;
     let mut cmd = Command::new(bin);
-    cmd.args([
-        "-p",
-        "--output-format",
-        "text",
-        "--tools",
-        "",
-        "--no-session-persistence",
-    ]);
+    apply_proxy_env(&mut cmd, cfg);
+    let use_stream = req.allow_mcp && !req.json_only;
+    if use_stream {
+        cmd.args([
+            "-p",
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--include-partial-messages",
+            "--no-session-persistence",
+        ]);
+    } else {
+        cmd.args(["-p", "--output-format", "text", "--no-session-persistence"]);
+    }
     // Убираем ANTHROPIC_API_KEY, чтобы использовалась OAuth-подписка пользователя (как в 0.6.x)
     cmd.env_remove("ANTHROPIC_API_KEY");
     cmd.env_remove("CLAUDECODE");
-    if !req.system.trim().is_empty() {
-        cmd.args(["--system-prompt", req.system.trim()]);
+
+    if req.allow_mcp {
+        // Интерактивный чат: сохраняем все инструменты, скиллы (`Skill`), плагины и MCP из `~/.claude`,
+        // дополняем системный промпт вместо перезаписи (`--append-system-prompt`).
+        if !req.system.trim().is_empty() {
+            cmd.args(["--append-system-prompt", req.system.trim()]);
+        }
+        for dir in &req.add_dirs {
+            if dir.is_dir() {
+                cmd.args(["--add-dir", &dir.to_string_lossy()]);
+            }
+        }
+        if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
+            cmd.current_dir(cwd);
+        }
+        match crate::consent::AutonomyMode::parse(&req.autonomy) {
+            crate::consent::AutonomyMode::Auto => {
+                cmd.args(["--permission-mode", "auto"]);
+            }
+            crate::consent::AutonomyMode::Readonly => {
+                cmd.args([
+                    "--permission-mode",
+                    "default",
+                    "--disallowedTools",
+                    "Bash,Edit,Write,NotebookEdit",
+                ]);
+            }
+            crate::consent::AutonomyMode::Confirm => {
+                cmd.args([
+                    "--permission-mode",
+                    "default",
+                    "--disallowedTools",
+                    "Bash,Edit,Write,NotebookEdit",
+                ]);
+            }
+        }
+    } else {
+        // Фоновые текстовые задачи (итоги, анализ, название): без инструментов и скиллов — быстро и чисто
+        cmd.args([
+            "--tools",
+            "",
+            "--disable-slash-commands",
+            "--setting-sources",
+            "",
+            "--strict-mcp-config",
+        ]);
+        if !req.system.trim().is_empty() {
+            cmd.args(["--system-prompt", req.system.trim()]);
+        }
     }
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
-    run_cli_with_stdin("claude", cmd, req.prompt.trim())
+    if use_stream {
+        run_claude_stream_json(cmd, req.prompt.trim(), on_event)
+    } else {
+        run_cli_with_stdin("claude", cmd, req.prompt.trim())
+    }
+}
+
+/// Извлечь события (`TextDelta`, `ToolUse`, `ToolResult`), финальный результат или ошибку
+/// из одной строки `claude --output-format stream-json`.
+fn parse_claude_stream_events(
+    line: &str,
+) -> (Vec<AssistantStreamEvent>, Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return (Vec::new(), None, None);
+    };
+    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "stream_event" => {
+            if let Some(delta) = val
+                .pointer("/event/delta/text")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                return (
+                    vec![AssistantStreamEvent::TextDelta {
+                        delta: delta.to_string(),
+                    }],
+                    None,
+                    None,
+                );
+            }
+            (Vec::new(), None, None)
+        }
+        "assistant" => {
+            let mut events = Vec::new();
+            if let Some(arr) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("tool_use") {
+                        let id = item
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(String::from)
+                            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+                        let name = item
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Инструмент")
+                            .to_string();
+                        let summary = item
+                            .get("input")
+                            .map(summarize_json_input)
+                            .unwrap_or_default();
+                        events.push(AssistantStreamEvent::ToolUse { id, name, summary });
+                    }
+                }
+            }
+            (events, None, None)
+        }
+        "user" => {
+            let mut events = Vec::new();
+            if let Some(arr) = val.pointer("/message/content").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if item.get("type").and_then(|v| v.as_str()) == Some("tool_result") {
+                        let id = item
+                            .get("tool_use_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let is_err = item
+                            .get("is_error")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
+                        let preview = match item.get("content") {
+                            Some(serde_json::Value::String(s)) => truncate_tool_preview(s, 180),
+                            Some(serde_json::Value::Array(parts)) => parts
+                                .iter()
+                                .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                                .collect::<Vec<_>>()
+                                .join(" "),
+                            _ => String::new(),
+                        };
+                        if !id.is_empty() {
+                            events.push(AssistantStreamEvent::ToolResult {
+                                id,
+                                ok: !is_err,
+                                preview: truncate_tool_preview(&preview, 180),
+                            });
+                        }
+                    }
+                }
+            }
+            (events, None, None)
+        }
+        "result" => {
+            let is_err = val.get("is_error").and_then(|v| v.as_bool()).unwrap_or(false);
+            let res = val
+                .get("result")
+                .and_then(|v| v.as_str())
+                .map(String::from);
+            if is_err {
+                (Vec::new(), None, res.or_else(|| Some("Ошибка выполнения claude".into())))
+            } else {
+                (Vec::new(), res, None)
+            }
+        }
+        _ => (Vec::new(), None, None),
+    }
+}
+
+#[cfg(test)]
+fn parse_claude_stream_line(line: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let (events, res, err) = parse_claude_stream_events(line);
+    let delta = events.into_iter().find_map(|e| match e {
+        AssistantStreamEvent::TextDelta { delta } => Some(delta),
+        _ => None,
+    });
+    (delta, res, err)
+}
+
+fn run_claude_stream_json<FE>(
+    mut cmd: Command,
+    input: &str,
+    on_event: &mut FE,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+{
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "claude".into(),
+                message: e.to_string(),
+            })?,
+    );
+    if let Some(mut stdin) = child.0.stdin.take() {
+        let bytes = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            let _ = stdin.flush();
+        });
+    }
+    let stdout = child.0.stdout.take().ok_or_else(|| LlmError::Exec {
+        provider: "claude".into(),
+        message: "Не удалось открыть stdout claude".into(),
+    })?;
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let mut streamed = String::new();
+    let mut final_result: Option<String> = None;
+    let mut error_msg: Option<String> = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(LlmError::Exec {
+                provider: "claude".into(),
+                message: format!("Превышен таймаут ожидания ответа CLI ({} с)", CLI_TIMEOUT.as_secs()),
+            });
+        }
+        let wait = (deadline - now).min(Duration::from_secs(2));
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                let (events, res, err) = parse_claude_stream_events(&line);
+                for ev in events {
+                    if let AssistantStreamEvent::TextDelta { ref delta } = ev {
+                        streamed.push_str(delta);
+                    }
+                    on_event(ev);
+                }
+                if let Some(r) = res {
+                    final_result = Some(r);
+                }
+                if let Some(e) = err {
+                    error_msg = Some(e);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let status = child.0.wait().map_err(|e| LlmError::Exec {
+        provider: "claude".into(),
+        message: e.to_string(),
+    })?;
+    let stderr = stderr_handle
+        .take()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(err) = error_msg {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: err,
+        });
+    }
+    if !status.success() && final_result.is_none() && streamed.is_empty() {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: if stderr.is_empty() {
+                format!("Код выхода {status}")
+            } else {
+                stderr
+            },
+        });
+    }
+    let out = final_result
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(streamed);
+    if out.trim().is_empty() {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: if stderr.is_empty() {
+                "Пустой ответ от claude".into()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(out)
 }
 
 fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
@@ -1149,10 +1852,29 @@ fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
         message: "Бинарник codex не найден в PATH".into(),
     })?;
     let mut cmd = Command::new(bin);
-    cmd.args(["exec", "-"]);
+    apply_proxy_env(&mut cmd, cfg);
+    cmd.args(["exec", "--skip-git-repo-check"]);
+    if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
+        cmd.args(["-C", &cwd.to_string_lossy()]);
+    }
+    if req.allow_mcp {
+        for dir in &req.add_dirs {
+            if dir.is_dir() {
+                cmd.args(["--add-dir", &dir.to_string_lossy()]);
+            }
+        }
+        let sandbox = match crate::consent::AutonomyMode::parse(&req.autonomy) {
+            crate::consent::AutonomyMode::Auto => "workspace-write",
+            _ => "read-only",
+        };
+        cmd.args(["--sandbox", sandbox]);
+    } else {
+        cmd.args(["--sandbox", "read-only"]);
+    }
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
+    cmd.arg("-");
     run_cli_with_stdin("codex", cmd, &combine_prompt(req))
 }
 
@@ -1304,7 +2026,23 @@ fn build_openai_body(
     body
 }
 
-fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
+fn parse_openai_sse_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let data = trimmed.strip_prefix("data:")?.trim();
+    if data.is_empty() || data == "[DONE]" {
+        return None;
+    }
+    let val: serde_json::Value = serde_json::from_str(data).ok()?;
+    val.pointer("/choices/0/delta/content")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn run_openai<F>(cfg: &LlmConfig, req: &LlmRequest, on_chunk: &mut F) -> Result<String, LlmError>
+where
+    F: FnMut(&str),
+{
     let base = cfg
         .openai_base_url
         .as_deref()
@@ -1341,12 +2079,18 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
         "content": req.prompt.trim(),
     }));
 
-    let agent = build_http_agent(HTTP_TIMEOUT_SECS);
+    let proxy = resolve_proxy(cfg);
+    let agent = build_http_agent(HTTP_TIMEOUT_SECS, proxy.as_deref());
+    let mut use_stream = req.allow_mcp && !req.json_only;
     let mut use_response_format = req.json_only;
     let mut attempt = 0u32;
 
-    let raw = loop {
-        let body = build_openai_body(model, &messages, req.json_only, use_response_format, is_ollama);
+    loop {
+        let mut body =
+            build_openai_body(model, &messages, req.json_only, use_response_format, is_ollama);
+        if use_stream {
+            body["stream"] = serde_json::json!(true);
+        }
         let payload =
             serde_json::to_string(&body).map_err(|e| LlmError::InvalidJson(e.to_string()))?;
 
@@ -1357,10 +2101,43 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
 
         match request.send(payload) {
             Ok(mut resp) => {
-                break resp.body_mut().read_to_string().map_err(|e| LlmError::Exec {
+                if use_stream {
+                    let mut full = String::new();
+                    let reader = BufReader::new(resp.body_mut().as_reader());
+                    for line in reader.lines().map_while(Result::ok) {
+                        if let Some(delta) = parse_openai_sse_line(&line) {
+                            full.push_str(&delta);
+                            on_chunk(&delta);
+                        }
+                    }
+                    if !full.trim().is_empty() {
+                        return Ok(full);
+                    }
+                    // Фолбэк на обычный ответ, если сервер не поддержал SSE
+                    use_stream = false;
+                    continue;
+                }
+                let raw = resp.body_mut().read_to_string().map_err(|e| LlmError::Exec {
                     provider: "openai".into(),
                     message: e.to_string(),
                 })?;
+                let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| LlmError::Exec {
+                    provider: "openai".into(),
+                    message: e.to_string(),
+                })?;
+                return json
+                    .pointer("/choices/0/message/content")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .ok_or_else(|| LlmError::Exec {
+                        provider: "openai".into(),
+                        message: "Пустой ответ от OpenAI-совместимого API".into(),
+                    });
+            }
+            Err(ureq::Error::StatusCode(400)) if use_stream => {
+                warn!("Сервер OpenAI API вернул HTTP 400 на stream=true — повторяю без стриминга");
+                use_stream = false;
+                continue;
             }
             Err(ureq::Error::StatusCode(400)) if use_response_format => {
                 warn!("Сервер OpenAI API вернул HTTP 400 на response_format=json_object — повторяю без него");
@@ -1385,20 +2162,7 @@ fn run_openai(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
                 });
             }
         }
-    };
-
-    let json: serde_json::Value = serde_json::from_str(&raw).map_err(|e| LlmError::Exec {
-        provider: "openai".into(),
-        message: e.to_string(),
-    })?;
-
-    json.pointer("/choices/0/message/content")
-        .and_then(|v| v.as_str())
-        .map(String::from)
-        .ok_or_else(|| LlmError::Exec {
-            provider: "openai".into(),
-            message: "Пустой ответ от OpenAI-совместимого API".into(),
-        })
+    }
 }
 
 /// Удалить блоки рассуждений `<think>...</think>` (Qwen3, DeepSeek-R1 и др.) без учёта регистра.
@@ -1580,6 +2344,7 @@ mod tests {
             effort: None,
             openai_base_url: None,
             openai_api_key: None,
+            proxy: None,
         };
         assert_eq!(resolve_provider(&cfg1).unwrap(), "claude");
 
@@ -1589,8 +2354,48 @@ mod tests {
             effort: None,
             openai_base_url: None,
             openai_api_key: None,
+            proxy: None,
         };
         assert_eq!(resolve_provider(&cfg2).unwrap(), "openai");
+    }
+
+    #[test]
+    fn parses_claude_and_openai_streaming_lines() {
+        let (d1, r1, e1) = parse_claude_stream_line(
+            r#"{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Привет"}}}"#,
+        );
+        assert_eq!(d1.as_deref(), Some("Привет"));
+        assert!(r1.is_none() && e1.is_none());
+
+        let (d2, r2, e2) =
+            parse_claude_stream_line(r#"{"type":"result","is_error":false,"result":"Итог"}"#);
+        assert!(d2.is_none());
+        assert_eq!(r2.as_deref(), Some("Итог"));
+        assert!(e2.is_none());
+
+        assert_eq!(
+            parse_openai_sse_line(
+                r#"data: {"choices":[{"delta":{"content":"мир"}}]}"#
+            )
+            .as_deref(),
+            Some("мир")
+        );
+        assert!(parse_openai_sse_line("data: [DONE]").is_none());
+    }
+
+    #[test]
+    fn parses_windows_registry_proxy_output() {
+        let sample = r#"
+HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+    ProxyEnable    REG_DWORD    0x1
+    ProxyServer    REG_SZ    http=10.0.0.1:8080;https=10.0.0.1:8443
+"#;
+        assert_eq!(
+            parse_windows_reg_proxy(sample).as_deref(),
+            Some("http://10.0.0.1:8443")
+        );
+        let disabled = "    ProxyEnable    REG_DWORD    0x0\n    ProxyServer    REG_SZ    10.0.0.1:8080\n";
+        assert!(parse_windows_reg_proxy(disabled).is_none());
     }
 
     #[test]
@@ -1607,6 +2412,35 @@ mod tests {
         );
         let err = parse_agy_stream_json(err_stream).unwrap_err();
         assert!(err.to_string().contains("Quota exceeded"));
+    }
+
+    #[test]
+    fn parses_claude_tool_use_and_tool_result_events() {
+        let (ev1, _, _) = parse_claude_stream_events(
+            r#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu_1","name":"Read","input":{"file_path":"/tmp/summary.md"}}]}}"#,
+        );
+        assert_eq!(ev1.len(), 1);
+        match &ev1[0] {
+            AssistantStreamEvent::ToolUse { id, name, summary } => {
+                assert_eq!(id, "tu_1");
+                assert_eq!(name, "Read");
+                assert_eq!(summary, "/tmp/summary.md");
+            }
+            _ => panic!("expected ToolUse"),
+        }
+
+        let (ev2, _, _) = parse_claude_stream_events(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu_1","is_error":false,"content":"Готово"}]}}"#,
+        );
+        assert_eq!(ev2.len(), 1);
+        match &ev2[0] {
+            AssistantStreamEvent::ToolResult { id, ok, preview } => {
+                assert_eq!(id, "tu_1");
+                assert!(*ok);
+                assert_eq!(preview, "Готово");
+            }
+            _ => panic!("expected ToolResult"),
+        }
     }
 
     #[test]

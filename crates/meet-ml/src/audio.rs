@@ -34,16 +34,61 @@ pub fn decode_to_mono_16k(path: &Path) -> Result<Vec<f32>, AudioDecodeError> {
         .to_ascii_lowercase();
 
     let (mono, sr) = match ext.as_str() {
-        "opus" => decode_ogg_opus(path)?,
-        "wav" => decode_wav(path)?,
-        "ogg" => decode_ogg_opus(path).or_else(|_| decode_with_symphonia(path))?,
-        _ => decode_with_symphonia(path)?,
+        "opus" => decode_ogg_opus(path).or_else(|e| decode_with_ffmpeg_fallback(path, e))?,
+        "wav" => decode_wav(path).or_else(|e| decode_with_ffmpeg_fallback(path, e))?,
+        "ogg" => decode_ogg_opus(path)
+            .or_else(|_| decode_with_symphonia(path))
+            .or_else(|e| decode_with_ffmpeg_fallback(path, e))?,
+        _ => decode_with_symphonia(path).or_else(|e| decode_with_ffmpeg_fallback(path, e))?,
     };
 
     if sr == TARGET_SAMPLE_RATE {
         return Ok(mono);
     }
     Ok(resample_to_16k(&mono, sr))
+}
+
+/// Опциональный фолбэк на системный `ffmpeg` для экзотических кодеков (например WebM/MKV с Opus
+/// или видеозаписей с редкими дорожками), если встроенные Rust-кодеки не поддержали контейнер.
+fn decode_with_ffmpeg_fallback(
+    path: &Path,
+    orig_err: AudioDecodeError,
+) -> Result<(Vec<f32>, u32), AudioDecodeError> {
+    let mut cmd = std::process::Command::new("ffmpeg");
+    cmd.args([
+        "-v",
+        "error",
+        "-i",
+        &path.to_string_lossy(),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "16000",
+        "-f",
+        "f32le",
+        "-",
+    ])
+    .stdin(std::process::Stdio::null())
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let Ok(output) = cmd.output() else {
+        return Err(orig_err);
+    };
+    if !output.status.success() || output.stdout.len() < 4 {
+        return Err(orig_err);
+    }
+    let mut samples = Vec::with_capacity(output.stdout.len() / 4);
+    for &chunk in output.stdout.as_chunks::<4>().0 {
+        let s = f32::from_le_bytes(chunk);
+        samples.push(if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 });
+    }
+    Ok((samples, TARGET_SAMPLE_RATE))
 }
 
 fn decode_wav(path: &Path) -> Result<(Vec<f32>, u32), AudioDecodeError> {

@@ -233,7 +233,6 @@ let settings: Settings = {
     sys_device: null,
     mac_capture: "process_tap",
     skip_bluetooth_mic: true,
-    sample_rate: 48000,
     opus_bitrate_kbps: 64,
   },
   auto_record: {
@@ -251,6 +250,7 @@ let settings: Settings = {
     accelerator: "auto",
     voice_threshold: 0.72,
     mic_dedupe: true,
+    mic_speakers: true,
     owner_name: "Андрей",
   },
   llm: {
@@ -258,6 +258,7 @@ let settings: Settings = {
     model: "sonnet",
     effort: "medium",
     openai_base_url: null,
+    proxy: null,
     auto_summary: true,
     auto_analysis: true,
     auto_title: true,
@@ -269,18 +270,31 @@ let settings: Settings = {
     frequency: "normal",
     kb_map: true,
     kb_exclude: ["Personal", "Passwords"],
-    voice_buttons: true,
   },
   export: {
     meetings_dir: "/Users/ndrsvh/Vaults/Work/20 Meetings",
     folder_template: "{date} - {title}",
     transcript_name: "Транскрипт",
     summary_name: "Итоги",
+    include_transcript: true,
+    include_summary: true,
     auto_export: false,
     include_srt: false,
     include_audio: false,
     jira_base_url: "https://tasks.volgablob.ru",
     jira_projects: ["SMDEV", "FACTORY", "FEATURES"],
+    jira_project_aliases: { SMDEV: ["смдев", "эсэмдев"], FACTORY: ["фабрика"] },
+  },
+  hooks: {
+    post_record: false,
+    post_transcribe: false,
+    post_summary: false,
+    command: [],
+    post_transcribe_command: [],
+    post_summary_command: [],
+    prompt: "Завершилась запись встречи, папка: {folder}. Предложи её транскрибировать.",
+    recurring_window: null,
+    recurring_prompt: "",
   },
   developer: {
     enabled: true,
@@ -996,6 +1010,28 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         updated_at: null,
       };
       return ownerVoice as T;
+    case "derive_owner_voice":
+      ownerVoice = {
+        ...ownerVoice,
+        enrolled: true,
+        sample_count: ownerVoice.sample_count + 1,
+        updated_at: new Date().toISOString().slice(0, 10),
+      };
+      return ownerVoice as T;
+    case "pick_and_set_voice_avatar": {
+      const name = String(args?.name ?? "");
+      voices = voices.map((v) =>
+        v.name === name ? { ...v, has_avatar: true } : v,
+      );
+      return true as T;
+    }
+    case "delete_voice_avatar": {
+      const name = String(args?.name ?? "");
+      voices = voices.map((v) =>
+        v.name === name ? { ...v, has_avatar: false } : v,
+      );
+      return undefined as T;
+    }
     case "get_hud_pinned":
       return hudPinned as T;
     case "set_hud_pinned":
@@ -1085,6 +1121,8 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return { name_a: `${name} A`, name_b: `${name} B`, moved: 4 } as T;
     }
     case "ask_live_assistant":
+    case "respond_assistant_consent":
+      return true as T;
     case "ask_assistant": {
       const msg = String(args?.message ?? "");
       const nowSec = Math.floor(Date.now() / 1000);
@@ -1135,13 +1173,26 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       } as DiagnosticsPayload as T;
     case "check_for_updates":
       return {
-        current: "1.0.0-beta",
-        latest: "1.0.0-beta",
-        has_update: false,
+        current: "1.0.0-rc.1",
+        latest: "1.0.0-rc.2",
+        has_update: true,
         is_prerelease: true,
-        url: null,
-        notes: null,
+        url: "https://github.com/rnv812/meet-transcriber/releases/tag/v1.0.0-rc.2",
+        notes: "Обновление с проверкой SHA-256",
         error: null,
+        asset_name: "Meet_1.0.0-rc.2_aarch64.dmg",
+        asset_url:
+          "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0-rc.2/Meet_1.0.0-rc.2_aarch64.dmg",
+        checksums_url:
+          "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0-rc.2/SHA256SUMS.txt",
+        asset_size: 48 * 1024 * 1024,
+      } as T;
+    case "download_and_install_update":
+      return {
+        downloaded_path: "/tmp/meet-update/Meet_1.0.0-rc.2_aarch64.dmg",
+        sha256_verified: true,
+        restarting: false,
+        message: "Обновление скачано и проверено по SHA-256 (демо-режим)",
       } as T;
     case "scan_legacy_cleanup":
       return {
@@ -1154,9 +1205,61 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         removed_count: 0,
         errors: [],
       } as T;
+    case "get_glossary":
+      return "Smart Monitor — платформа наблюдаемости и безопасности\nOpenSearch — поисковый кластер" as T;
+    case "save_glossary":
+      return undefined as T;
+    case "test_hook":
+      return {
+        event: String(args?.event ?? "post_record"),
+        recording_id: "2026-12-16_12-00",
+        launched: true,
+        command: ["echo", "ok"],
+        message: "Тестовый запуск выполнен (dev-мок)",
+        at: Date.now() / 1000,
+      } as T;
+    case "get_hook_history":
+      return [] as T;
+    case "get_cli_status":
+      return {
+        bundled_path: "/Applications/Meet.app/Contents/Resources/meet",
+        in_path: false,
+        installed_path: null,
+        hint: "Утилита meet встроена в приложение — можно добавить в PATH одной кнопкой",
+      } as T;
+    case "install_cli_in_path":
+      return {
+        bundled_path: "/Applications/Meet.app/Contents/Resources/meet",
+        in_path: true,
+        installed_path: "/Users/ndrsvh/.local/bin/meet",
+        hint: "Команда meet доступна в терминале и скриптах",
+      } as T;
+    case "preview_kb_relocate":
+      return { count: 0, items: [] } as T;
+    case "run_kb_relocate":
+      return { moved: 0, skipped: 0, errors: [] } as T;
+    case "keep_temporary_recording":
+      mockRecordingState = { ...mockRecordingState, temporary: false };
+      return mockRecordingState as T;
+    case "create_backup":
+      return {
+        path: "/Users/ndrsvh/Library/Application Support/meet/backups/meet-backup-2026-12-16_15-30-00.tar.bz2",
+        size_bytes: 184_320,
+        files_count: 9,
+      } as T;
+    case "save_pasted_image":
+      return `/tmp/paste-${Date.now()}.${String(args?.ext ?? "png")}` as T;
+    case "pick_chat_attachment":
+      return `/tmp/attachment-${Date.now()}.png` as T;
     case "set_autostart":
       settings = { ...settings, ui: { ...settings.ui, autostart: Boolean(args?.enabled) } };
       return settings as T;
+    case "pty_spawn":
+      return `mock-pty-${Date.now()}` as T;
+    case "pty_write":
+    case "pty_resize":
+    case "pty_kill":
+      return undefined as T;
     default:
       return undefined as T;
   }

@@ -4,6 +4,7 @@
 pub mod audiotap;
 pub mod devices;
 pub mod encoder;
+pub mod keepawake;
 pub mod ring;
 pub mod session;
 pub mod watcher;

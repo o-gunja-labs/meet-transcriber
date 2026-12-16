@@ -4,6 +4,7 @@
 use crate::paths::{expand_tilde, write_atomic, AppPaths};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::PathBuf;
@@ -21,8 +22,9 @@ pub struct Settings {
     pub llm: LlmSettings,
     pub assist: AssistSettings,
     pub export: ExportSettings,
+    pub hooks: HooksSettings,
     pub developer: DeveloperSettings,
-    /// Сохраняем все старые/неизвестные секции (hooks, integrations, agent и др.)
+    /// Сохраняем все старые/неизвестные секции (integrations, agent и др.)
     /// без потерь при чтении и записи.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -39,6 +41,7 @@ impl Default for Settings {
             llm: LlmSettings::default(),
             assist: AssistSettings::default(),
             export: ExportSettings::default(),
+            hooks: HooksSettings::default(),
             developer: DeveloperSettings::default(),
             extra: Map::new(),
         }
@@ -85,9 +88,7 @@ pub struct RecordingSettings {
     /// macOS: "process_tap" | "screencapturekit"
     pub mac_capture: String,
     pub skip_bluetooth_mic: bool,
-    /// Частота дискретизации записи (48000 Гц Fullband по умолчанию в 1.0)
-    pub sample_rate: u32,
-    /// Битрейт Opus на дорожку, кбит/с (64 кбит/с студийный голос по умолчанию в 1.0)
+    /// Битрейт Opus на дорожку, кбит/с (64 кбит/с студийный голос по умолчанию в 1.0, 48 кГц Fullband)
     pub opus_bitrate_kbps: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -103,7 +104,6 @@ impl Default for RecordingSettings {
             sys_device: None,
             mac_capture: "process_tap".to_string(),
             skip_bluetooth_mic: true,
-            sample_rate: 48_000,
             opus_bitrate_kbps: 64,
             extra: Map::new(),
         }
@@ -179,6 +179,7 @@ pub struct AsrSettings {
     pub accelerator: String,
     pub voice_threshold: f32,
     pub mic_dedupe: bool,
+    pub mic_speakers: bool,
     pub owner_name: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -193,6 +194,7 @@ impl Default for AsrSettings {
             accelerator: "auto".to_string(),
             voice_threshold: 0.75,
             mic_dedupe: true,
+            mic_speakers: true,
             owner_name: "Вы".to_string(),
             extra: Map::new(),
         }
@@ -207,6 +209,7 @@ pub struct LlmSettings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub openai_base_url: Option<String>,
+    pub proxy: Option<String>,
     pub auto_summary: bool,
     pub auto_analysis: bool,
     pub auto_title: bool,
@@ -222,6 +225,7 @@ impl Default for LlmSettings {
             model: None,
             effort: None,
             openai_base_url: None,
+            proxy: None,
             auto_summary: false,
             auto_analysis: false,
             auto_title: false,
@@ -242,7 +246,6 @@ pub struct AssistSettings {
     pub frequency: String,
     pub kb_map: bool,
     pub kb_exclude: Vec<String>,
-    pub voice_buttons: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -255,7 +258,6 @@ impl Default for AssistSettings {
             frequency: "more".to_string(),
             kb_map: true,
             kb_exclude: Vec::new(),
-            voice_buttons: true,
             extra: Map::new(),
         }
     }
@@ -275,6 +277,10 @@ pub struct ExportSettings {
     pub include_audio: bool,
     pub jira_base_url: Option<String>,
     pub jira_projects: Vec<String>,
+    /// Алиасы ключей проектов Jira (из 0.6.8 `integrations.jira_projects: [{key, aliases}]`),
+    /// например `{"SMDEV": ["смдев", "эсэмдев"]}` для устных упоминаний в расшифровке.
+    #[serde(default)]
+    pub jira_project_aliases: HashMap<String, Vec<String>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -293,6 +299,52 @@ impl Default for ExportSettings {
             include_audio: false,
             jira_base_url: None,
             jira_projects: Vec::new(),
+            jira_project_aliases: HashMap::new(),
+            extra: Map::new(),
+        }
+    }
+}
+
+pub const DEFAULT_HOOK_PROMPT: &str =
+    "Завершилась запись встречи, папка: {folder}. Предложи её транскрибировать.";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksSettings {
+    /// Запускать команду после окончания и сохранения записи (совместимо с 0.6.8).
+    pub post_record: bool,
+    /// Запускать команду после завершения расшифровки и разделения спикеров.
+    pub post_transcribe: bool,
+    /// Запускать команду после генерации итогов встречи.
+    pub post_summary: bool,
+    /// Массив argv (без shell): например `["wt", "-d", "{project}", "powershell", ...]`.
+    pub command: Vec<String>,
+    /// Отдельная команда для `post_transcribe` (если пуста — используется `command`).
+    pub post_transcribe_command: Vec<String>,
+    /// Отдельная команда для `post_summary` (если пуста — используется `command`).
+    pub post_summary_command: Vec<String>,
+    /// Текст `{prompt}` для подстановки в команду.
+    pub prompt: String,
+    /// Временное окно регулярных встреч `[HH:MM, HH:MM]`.
+    pub recurring_window: Option<(String, String)>,
+    /// Дополнительный текст к `{prompt}`, если встреча началась внутри `recurring_window`.
+    pub recurring_prompt: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl Default for HooksSettings {
+    fn default() -> Self {
+        Self {
+            post_record: false,
+            post_transcribe: false,
+            post_summary: false,
+            command: Vec::new(),
+            post_transcribe_command: Vec::new(),
+            post_summary_command: Vec::new(),
+            prompt: DEFAULT_HOOK_PROMPT.to_string(),
+            recurring_window: None,
+            recurring_prompt: String::new(),
             extra: Map::new(),
         }
     }
@@ -425,6 +477,29 @@ impl Settings {
             .map(expand_tilde)
             .unwrap_or_else(|| paths.default_models_dir())
     }
+
+    /// Папка базы знаний (если настроена в `assist.knowledge_dir` или `export.meetings_dir`).
+    pub fn knowledge_dir(&self) -> Option<PathBuf> {
+        if let Some(raw) = self
+            .assist
+            .extra
+            .get("knowledge_dir")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            return Some(expand_tilde(raw));
+        }
+        if let Some(raw) = self
+            .export
+            .meetings_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let p = expand_tilde(raw);
+            return Some(p.parent().map(PathBuf::from).unwrap_or(p));
+        }
+        None
+    }
 }
 
 /// Мягкая миграция конфигов 0.6.x (v0–v2) в структуру 1.0 в памяти.
@@ -478,10 +553,44 @@ fn migrate_in_memory(val: &mut Value) {
             "accelerator",
             "voice_threshold",
             "mic_dedupe",
+            "mic_speakers",
             "auto_transcribe",
             "owner_name",
         ],
     );
+    strip_nulls_in_section(
+        obj,
+        "hooks",
+        &[
+            "post_record",
+            "post_transcribe",
+            "post_summary",
+            "command",
+            "post_transcribe_command",
+            "post_summary_command",
+            "prompt",
+            "recurring_prompt",
+        ],
+    );
+    if let Some(legacy_flag) = obj.get("post_record_hook").and_then(Value::as_bool) {
+        let hooks_obj = obj
+            .entry("hooks")
+            .or_insert_with(|| Value::Object(Map::new()));
+        if let Some(m) = hooks_obj.as_object_mut() {
+            m.entry("post_record").or_insert(Value::Bool(legacy_flag));
+        }
+    }
+    if let Some(hooks_obj) = obj.get_mut("hooks").and_then(Value::as_object_mut) {
+        for key in ["command", "post_transcribe_command", "post_summary_command"] {
+            if let Some(s) = hooks_obj.get(key).and_then(Value::as_str).map(String::from) {
+                let argv: Vec<Value> = split_command_line(&s)
+                    .into_iter()
+                    .map(Value::String)
+                    .collect();
+                hooks_obj.insert(key.into(), Value::Array(argv));
+            }
+        }
+    }
     strip_nulls_in_section(
         obj,
         "llm",
@@ -658,18 +767,46 @@ fn migrate_in_memory(val: &mut Value) {
         .and_then(Value::as_str)
         .filter(|s| !s.trim().is_empty())
         .map(String::from);
-    let jira_projects = obj
+    let jira_projects_raw = obj
         .get("integrations")
         .and_then(|v| v.get("jira_projects"))
-        .and_then(Value::as_array)
-        .map(|arr| normalize_jira_projects(arr));
+        .and_then(Value::as_array);
+    let jira_projects = jira_projects_raw.map(|arr| normalize_jira_projects(arr));
+    let mut extracted_aliases: Map<String, Value> = Map::new();
+    if let Some(arr) = jira_projects_raw {
+        for item in arr {
+            if let Some(o) = item.as_object() {
+                if let Some(k) = o
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_uppercase())
+                    .filter(|s| !s.is_empty())
+                {
+                    if let Some(als) = o.get("aliases").and_then(Value::as_array) {
+                        let list: Vec<Value> = als
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::trim))
+                            .filter(|s| !s.is_empty())
+                            .map(|s| Value::String(s.to_string()))
+                            .collect();
+                        if !list.is_empty() {
+                            extracted_aliases.insert(k, Value::Array(list));
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(exp_obj) = obj.get_mut("export").and_then(Value::as_object_mut) {
         if let Some(existing) = exp_obj.get("jira_projects").and_then(Value::as_array) {
             let normalized = normalize_jira_projects(existing);
             exp_obj.insert("jira_projects".into(), Value::Array(normalized));
         }
     }
-    if jira_url.is_some() || jira_projects.as_ref().is_some_and(|p| !p.is_empty()) {
+    if jira_url.is_some()
+        || jira_projects.as_ref().is_some_and(|p| !p.is_empty())
+        || !extracted_aliases.is_empty()
+    {
         let exp = obj
             .entry("export")
             .or_insert_with(|| Value::Object(Map::new()));
@@ -692,6 +829,19 @@ fn migrate_in_memory(val: &mut Value) {
                     .unwrap_or(true);
                 if empty && !projs.is_empty() {
                     exp_obj.insert("jira_projects".into(), Value::Array(projs));
+                }
+            }
+            if !extracted_aliases.is_empty() {
+                let empty = exp_obj
+                    .get("jira_project_aliases")
+                    .and_then(Value::as_object)
+                    .map(|m| m.is_empty())
+                    .unwrap_or(true);
+                if empty {
+                    exp_obj.insert(
+                        "jira_project_aliases".into(),
+                        Value::Object(extracted_aliases),
+                    );
                 }
             }
         }
@@ -819,6 +969,46 @@ fn strip_nulls_in_section(root: &mut Map<String, Value>, section: &str, keys: &[
     }
 }
 
+/// Разобрать командную строку на argv с учётом одинарных и двойных кавычек (для `hooks.command`).
+pub fn split_command_line(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' if !in_double => {
+                in_single = !in_single;
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+            }
+            '\\' if in_double => {
+                if let Some(&next) = chars.peek() {
+                    if next == '"' || next == '\\' {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            }
+            ch if ch.is_whitespace() && !in_single && !in_double => {
+                if !cur.is_empty() {
+                    args.push(std::mem::take(&mut cur));
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    if !cur.is_empty() {
+        args.push(cur);
+    }
+    args
+}
+
 fn deep_merge(dst: &mut Value, src: Value) {
     match (dst, src) {
         (Value::Object(dst_map), Value::Object(src_map)) => {
@@ -856,7 +1046,7 @@ mod tests {
         assert!(cfg.llm.auto_analysis);
         assert_eq!(cfg.recording.out_dir.as_deref(), Some("/tmp/my-recs"));
         assert_eq!(cfg.recording.extra.get("legacy_flag"), Some(&json!(42)));
-        assert!(cfg.extra.contains_key("hooks"));
+        assert!(cfg.hooks.post_record);
     }
 
     #[test]

@@ -46,6 +46,7 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
   const qc = useQueryClient();
   const [dictOpen, setDictOpen] = useState(false);
   const [hotwordsDraft, setHotwordsDraft] = useState("");
+  const [glossaryDraft, setGlossaryDraft] = useState("");
   const [newFind, setNewFind] = useState("");
   const [newReplace, setNewReplace] = useState("");
   const [enrollError, setEnrollError] = useState<string | null>(null);
@@ -58,6 +59,11 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
   const { data: hotwords } = useQuery({
     queryKey: ["hotwords"],
     queryFn: api.getHotwords,
+  });
+
+  const { data: glossary } = useQuery({
+    queryKey: ["glossary"],
+    queryFn: api.getGlossary,
   });
 
   const { data: replacements = [] } = useQuery({
@@ -78,6 +84,10 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
     if (hotwords !== undefined) setHotwordsDraft(hotwords);
   }, [hotwords]);
 
+  useEffect(() => {
+    if (glossary !== undefined) setGlossaryDraft(glossary);
+  }, [glossary]);
+
   const enrollMut = useMutation({
     mutationFn: () => api.enrollOwnerVoice(5),
     onSuccess: (st) => {
@@ -95,6 +105,11 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
   const saveHotwordsMut = useMutation({
     mutationFn: (text: string) => api.saveHotwords(text),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["hotwords"] }),
+  });
+
+  const saveGlossaryMut = useMutation({
+    mutationFn: (text: string) => api.saveGlossary(text),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["glossary"] }),
   });
 
   const saveReplMut = useMutation({
@@ -221,6 +236,22 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Различать голоса в одном микрофоне</span>
+                <InfoTip text="Если в переговорной или рядом за столом говорят несколько человек в один микрофон, Meet разделит их на отдельных спикеров и сверит с базой голосов. С записанным образцом «Мой голос» точность выше, но разделение работает и без него." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Разделяет 2 и более участников при очной записи в комнате
+              </div>
+            </div>
+            <Switch
+              checked={settings.asr.mic_speakers ?? true}
+              onCheckedChange={(v) => onPatch({ asr: { mic_speakers: v } })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Убирать эхо колонок с микрофона</span>
                 <InfoTip text="Если вы говорите без наушников, звук собеседников попадает в микрофон — эта опция убирает повторяющиеся реплики." />
               </div>
@@ -232,6 +263,40 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
               checked={settings.asr.mic_dedupe}
               onCheckedChange={(v) => onPatch({ asr: { mic_dedupe: v } })}
             />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Ускорение моделей (GPU / CPU)</span>
+                <InfoTip text="«Авто» использует Apple Neural Engine / CoreML на Mac и CUDA на Windows с автоматическим откатом на CPU." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Если возникают ошибки видеодрайвера — переключите на CPU
+              </div>
+            </div>
+            <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
+              {(
+                [
+                  ["auto", "Авто"],
+                  ["gpu", "GPU"],
+                  ["cpu", "CPU"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onPatch({ asr: { accelerator: id } })}
+                  className={`rounded-lg px-2.5 py-1 transition-colors ${
+                    (settings.asr.accelerator ?? "auto") === id
+                      ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-4 py-3">
@@ -356,6 +421,24 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
                 onChange={(e) => setHotwordsDraft(e.target.value)}
                 onBlur={() => saveHotwordsMut.mutate(hotwordsDraft)}
                 placeholder={"Smart Monitor\nOpenSearch\nVolgaBlob\nKubernetes"}
+                className="w-full rounded-xl bg-surface p-2.5 font-mono text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Глоссарий терминов для ИИ (glossary.txt)</span>
+                <InfoTip text="Передаётся в ассистент, живой помощник, сводки и улучшение расшифровки — объясните здесь внутренние сокращения, названия продуктов и роли команды." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Свободный формат: термин и краткое пояснение
+              </div>
+              <textarea
+                rows={4}
+                value={glossaryDraft}
+                onChange={(e) => setGlossaryDraft(e.target.value)}
+                onBlur={() => saveGlossaryMut.mutate(glossaryDraft)}
+                placeholder={"SM — Smart Monitor, платформа наблюдаемости\nФабрика — команда контентных модулей"}
                 className="w-full rounded-xl bg-surface p-2.5 font-mono text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
               />
             </div>

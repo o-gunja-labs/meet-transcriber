@@ -84,18 +84,25 @@ impl JobManager {
                 loop {
                     let idle_s = settings
                         .read()
-                        .map(|s| s.developer.worker_idle_seconds.max(60))
+                        .map(|s| s.developer.worker_idle_seconds)
                         .unwrap_or(600);
-                    let task = match rx.recv_timeout(Duration::from_secs(idle_s)) {
-                        Ok(t) => t,
-                        Err(RecvTimeoutError::Timeout) => {
-                            // Выгружаем ONNX-модели из памяти при долгом простое
-                            if cached_engine.take().is_some() {
-                                tracing::info!("ML-воркер освободил память после простоя");
-                            }
-                            continue;
+                    let task = if idle_s == 0 {
+                        match rx.recv() {
+                            Ok(t) => t,
+                            Err(_) => break,
                         }
-                        Err(RecvTimeoutError::Disconnected) => break,
+                    } else {
+                        match rx.recv_timeout(Duration::from_secs(idle_s.max(30))) {
+                            Ok(t) => t,
+                            Err(RecvTimeoutError::Timeout) => {
+                                // Выгружаем ONNX-модели из памяти при долгом простое
+                                if cached_engine.take().is_some() {
+                                    tracing::info!("ML-воркер освободил память после простоя");
+                                }
+                                continue;
+                            }
+                            Err(RecvTimeoutError::Disconnected) => break,
+                        }
                     };
 
                     if task.cancelled.load(Ordering::SeqCst) {
@@ -230,10 +237,43 @@ impl JobManager {
                             });
                             emit_event(&app_bg, "library:updated", &task.recording_id);
 
-                            let (llm_settings, export_settings) = {
-                                let s = settings.read().unwrap();
-                                (s.llm.clone(), s.export.clone())
-                            };
+                            let full_settings = settings.read().unwrap().clone();
+                            let (llm_settings, export_settings) = (
+                                full_settings.llm.clone(),
+                                full_settings.export.clone(),
+                            );
+                            if !is_rediarize {
+                                let title = store
+                                    .get_recording_detail(&task.recording_id)
+                                    .ok()
+                                    .and_then(|d| d.meta.title);
+                                if let Ok(g) = app_bg.lock() {
+                                    if let Some(ref app) = *g {
+                                        use tauri_plugin_notification::NotificationExt;
+                                        let body = format!(
+                                            "{} — {} реплик за {:.1} с",
+                                            title.as_deref().unwrap_or(&task.recording_id),
+                                            stats.segments_count,
+                                            stats.total_s
+                                        );
+                                        let _ = app
+                                            .notification()
+                                            .builder()
+                                            .title("Расшифровка завершена")
+                                            .body(body)
+                                            .show();
+                                    }
+                                }
+                                let _ = crate::hooks::fire_hook(
+                                    &AppPaths::from_data_dir(&task.data_dir),
+                                    &full_settings,
+                                    crate::hooks::HookEvent::PostTranscribe,
+                                    &task.recording_dir,
+                                    &task.recording_id,
+                                    title.as_deref(),
+                                    false,
+                                );
+                            }
                             let run_auto_llm = !is_rediarize
                                 && (llm_settings.auto_improve
                                     || llm_settings.auto_summary
@@ -247,12 +287,12 @@ impl JobManager {
                                 let data_dir_ai = task.data_dir.clone();
                                 let store_ai = store.clone();
                                 let app_ai = app_bg.clone();
+                                let settings_ai = full_settings.clone();
                                 thread::spawn(move || {
                                     let cfg = meet_llm::LlmConfig::from(&llm_settings);
                                     if llm_settings.auto_improve {
-                                        let hw = crate::system::read_hotwords(&AppPaths::from_data_dir(&data_dir_ai));
-                                        let hw_opt = (!hw.trim().is_empty()).then_some(hw.as_str());
-                                        if let Err(e) = meet_llm::improve_transcript(&folder, &cfg, hw_opt) {
+                                        let lex = meet_llm::load_lexicon_for_llm(&data_dir_ai);
+                                        if let Err(e) = meet_llm::improve_transcript(&folder, &cfg, lex.as_deref()) {
                                             tracing::warn!(
                                                 recording_id = %rec_id,
                                                 error = %e,
@@ -278,12 +318,29 @@ impl JobManager {
                                         }
                                     }
                                     if llm_settings.auto_summary {
-                                        if let Err(e) = meet_llm::generate_summary(&folder, &cfg) {
-                                            tracing::warn!(
-                                                recording_id = %rec_id,
-                                                error = %e,
-                                                "Фоновая генерация итогов встречи завершилась ошибкой"
-                                            );
+                                        match meet_llm::generate_summary(&folder, &cfg) {
+                                            Ok(_) => {
+                                                let title = store_ai
+                                                    .get_recording_detail(&rec_id)
+                                                    .ok()
+                                                    .and_then(|d| d.meta.title);
+                                                let _ = crate::hooks::fire_hook(
+                                                    &AppPaths::from_data_dir(&data_dir_ai),
+                                                    &settings_ai,
+                                                    crate::hooks::HookEvent::PostSummary,
+                                                    &folder,
+                                                    &rec_id,
+                                                    title.as_deref(),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    recording_id = %rec_id,
+                                                    error = %e,
+                                                    "Фоновая генерация итогов встречи завершилась ошибкой"
+                                                );
+                                            }
                                         }
                                     }
                                     if let Err(e) = store_ai.reindex_id(&rec_id) {
@@ -403,6 +460,17 @@ impl JobManager {
         paths: &AppPaths,
         settings: &Settings,
     ) -> Result<JobInfo, String> {
+        self.enqueue_transcribe_with_speakers(recording_id, recording_dir, paths, settings, None)
+    }
+
+    pub fn enqueue_transcribe_with_speakers(
+        &self,
+        recording_id: String,
+        recording_dir: PathBuf,
+        paths: &AppPaths,
+        settings: &Settings,
+        num_speakers: Option<i32>,
+    ) -> Result<JobInfo, String> {
         // Если по этой записи уже идёт задача — возвращаем её
         {
             let guard = self.jobs.lock().unwrap();
@@ -444,8 +512,10 @@ impl JobManager {
             owner_name: settings.asr.owner_name.clone(),
             voice_threshold: settings.asr.voice_threshold,
             mic_dedupe: settings.asr.mic_dedupe,
+            mic_speakers: settings.asr.mic_speakers,
             hotwords,
             skip_diarization: false,
+            num_speakers,
         };
 
         self.tx

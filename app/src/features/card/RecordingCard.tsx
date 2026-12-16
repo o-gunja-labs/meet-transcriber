@@ -57,9 +57,11 @@ import {
 } from "../../lib/format";
 import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
+import { linkJiraMarkdown } from "../../lib/jira";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/store";
 import type { Chapter, Segment } from "../../lib/types";
+import { AgentTab } from "./AgentTab";
 import { AssistantTab } from "./AssistantTab";
 import { AudioPlayer } from "./AudioPlayer";
 import { ImproveDialog } from "./ImproveDialog";
@@ -207,6 +209,13 @@ export function RecordingCard({
   const activeJob = useJobsStore((s) => s.jobs[recordingId]);
   const isJobRunning =
     activeJob?.status === "queued" || activeJob?.status === "running";
+
+  const bootstrapQ = useQuery({
+    queryKey: ["bootstrap"],
+    queryFn: api.getBootstrap,
+    staleTime: Infinity,
+  });
+  const jiraExport = bootstrapQ.data?.settings?.export;
 
   const transcribeMut = useMutation({
     mutationFn: () => api.transcribeRecording(recordingId),
@@ -683,6 +692,11 @@ export function RecordingCard({
       label: "Ассистент",
       icon: MessageSquare,
       count: detail.chat.length > 0 ? detail.chat.length : undefined,
+    },
+    {
+      id: "agent",
+      label: "Агент",
+      icon: Terminal,
     },
   ];
 
@@ -2106,7 +2120,14 @@ export function RecordingCard({
                     </section>
                   )}
                   <div className="rounded-2xl border border-border/65 bg-surface p-7 shadow-xs">
-                    <MarkdownView content={detail.summary_md} />
+                    <MarkdownView
+                      content={linkJiraMarkdown(
+                        detail.summary_md,
+                        jiraExport?.jira_base_url,
+                        jiraExport?.jira_projects,
+                        jiraExport?.jira_project_aliases,
+                      )}
+                    />
                   </div>
                 </article>
               ) : (
@@ -2136,6 +2157,12 @@ export function RecordingCard({
               quote={assistantQuote}
               onClearQuote={() => setAssistantQuote(null)}
             />
+          </div>
+        )}
+
+        {cardTab === "agent" && (
+          <div key={`agent-${recordingId}`} className="meet-panel-enter flex min-h-0 flex-1 flex-col">
+            <AgentTab recordingId={recordingId} />
           </div>
         )}
 

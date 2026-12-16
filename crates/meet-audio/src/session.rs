@@ -9,6 +9,7 @@
 use crate::audiotap;
 use crate::devices::resolve_input_device;
 use crate::encoder::{downmix_to_mono, OpusTrackWriter, StreamResampler, OPUS_SAMPLE_RATE};
+use crate::keepawake::KeepAwakeGuard;
 use crate::ring::{is_exact_zeros, LevelMeter, PcmTap};
 use chrono::{DateTime, Local, Utc};
 use cpal::traits::{DeviceTrait, StreamTrait};
@@ -126,6 +127,7 @@ struct TrackState {
     last_audio: Instant,
     clock_offset_s: f64,
     ever_had_nonzero: bool,
+    last_speech_s: f64,
     zero_since: Option<Instant>,
     active: bool,
     device_name: Option<String>,
@@ -142,6 +144,7 @@ impl TrackState {
             last_audio: start,
             clock_offset_s: 0.0,
             ever_had_nonzero: false,
+            last_speech_s: 0.0,
             zero_since: None,
             active: false,
             device_name: None,
@@ -206,6 +209,14 @@ impl TrackState {
         }
 
         let _ = writer.push_48k_mono(&self.rs_buf);
+        if !self.rs_buf.is_empty() {
+            let rms = (self.rs_buf.iter().map(|&s| s * s).sum::<f32>()
+                / self.rs_buf.len() as f32)
+                .sqrt();
+            if rms > 0.008 {
+                self.last_speech_s = writer.duration_s();
+            }
+        }
         if let Some(ring) = tap {
             ring.push_48k(&self.rs_buf);
         }
@@ -248,7 +259,9 @@ pub struct RecordingSession {
     start_instant: Instant,
     config: RecordingConfig,
     title: Arc<Mutex<Option<String>>>,
+    temporary: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    _keep_awake: KeepAwakeGuard,
     meters: Arc<LevelMeter>,
     pcm_tap: Arc<PcmTap>,
     mic_state: Arc<Mutex<TrackState>>,
@@ -382,6 +395,8 @@ impl RecordingSession {
 
         info!(id = %id, folder = %folder.display(), "Запись встречи запущена");
 
+        let temporary = Arc::new(AtomicBool::new(config.temporary));
+        let keep_awake = KeepAwakeGuard::acquire();
         Ok(Self {
             id,
             folder,
@@ -390,7 +405,9 @@ impl RecordingSession {
             start_instant,
             config,
             title,
+            temporary,
             stop_flag,
+            _keep_awake: keep_awake,
             meters,
             pcm_tap,
             mic_state,
@@ -425,6 +442,15 @@ impl RecordingSession {
                 }
             });
         }
+    }
+
+    /// Перевести временную встречу в обычную на лету (после остановки сохранится в библиотеке).
+    pub fn keep_as_regular(&self) -> bool {
+        self.temporary.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn is_temporary(&self) -> bool {
+        self.temporary.load(Ordering::SeqCst)
     }
 
     pub fn snapshot(&self) -> RecordingSnapshot {
@@ -469,7 +495,7 @@ impl RecordingSession {
             sys_ok,
             mic_device,
             sys_source,
-            temporary: self.config.temporary,
+            temporary: self.is_temporary(),
             auto_started: self.config.auto_started,
             call_app: self.config.call_app.clone(),
             warnings,
@@ -512,7 +538,7 @@ impl RecordingSession {
             elapsed
         };
 
-        if discard || self.config.temporary {
+        if discard || self.is_temporary() {
             let _ = fs::remove_dir_all(&self.folder);
             info!(id = %self.id, "Запись удалена без сохранения");
             return Ok(FinishedRecording {
@@ -554,6 +580,23 @@ impl RecordingSession {
             .into_iter()
             .map(|g| vec![g.at, format!("{:.0} с", g.gap_s)])
             .collect();
+
+        let mic_last_speech = self.mic_state.lock().map(|s| s.last_speech_s).unwrap_or(0.0);
+        let sys_last_speech = self.sys_state.lock().map(|s| s.last_speech_s).unwrap_or(0.0);
+        let last_speech_s = mic_last_speech.max(sys_last_speech);
+        if last_speech_s > 2.0 {
+            let speech_dur = (last_speech_s + 2.0).min(duration_s);
+            extra.insert(
+                "speech_duration_s".into(),
+                serde_json::json!((speech_dur * 10.0).round() / 10.0),
+            );
+            if self.config.auto_started && (duration_s - speech_dur) > 25.0 {
+                extra.insert(
+                    "silent_tail_s".into(),
+                    serde_json::json!(((duration_s - speech_dur) * 10.0).round() / 10.0),
+                );
+            }
+        }
 
         let sys_ok = self.sys_state.lock().map(|s| s.ever_had_nonzero).unwrap_or(false);
         let has_user_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());

@@ -3,7 +3,8 @@
 
 use crate::consent::{AutonomyMode, ConsentGate};
 use crate::provider::{
-    complete, complete_streaming, strip_think_blocks, LlmConfig, LlmError, LlmRequest,
+    complete_interactive, strip_think_blocks, AssistantStreamEvent, ConsentPrompt, LlmConfig,
+    LlmError, LlmRequest,
 };
 use crate::tasks::{
     format_transcript_for_llm, load_transcript, wrap_transcript_fence, PROMPT_INJECTION_GUARD,
@@ -19,6 +20,163 @@ use uuid::Uuid;
 
 const CHAT_CONTEXT_TRANSCRIPT_CHARS: usize = 160_000;
 const CHAT_HISTORY_TURNS: usize = 10;
+const KB_MAP_MAX_CHARS: usize = 2500;
+
+/// Собрать компактную карту папок и недавних `.md`-заметок базы знаний (до 2 уровней),
+/// строго пропуская служебные каталоги и пути из `kb_exclude`.
+pub fn build_kb_map(kb_dir: &Path, kb_exclude: &[String], max_chars: usize) -> Option<String> {
+    if !kb_dir.is_dir() || max_chars < 64 {
+        return None;
+    }
+    let excluded: Vec<String> = kb_exclude
+        .iter()
+        .map(|s| s.trim().replace('\\', "/").to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let is_excluded = |rel: &str| -> bool {
+        let lower = rel.replace('\\', "/").to_lowercase();
+        excluded
+            .iter()
+            .any(|ex| lower == *ex || lower.starts_with(&format!("{ex}/")) || lower.contains(ex))
+    };
+
+    let skip_name = |name: &str| -> bool {
+        name.starts_with('.')
+            || matches!(
+                name,
+                ".obsidian" | ".git" | ".stversions" | ".trash" | "node_modules" | "target"
+            )
+    };
+
+    let mut top_dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut top_notes: Vec<(std::time::SystemTime, String)> = Vec::new();
+    let Ok(entries) = fs::read_dir(kb_dir) else {
+        return None;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if skip_name(name) || is_excluded(name) {
+            continue;
+        }
+        if path.is_dir() {
+            top_dirs.push((name.to_string(), path));
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            let mtime = ent
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(UNIX_EPOCH);
+            top_notes.push((mtime, name.to_string()));
+        }
+    }
+    top_dirs.sort_by_key(|a| a.0.to_lowercase());
+    top_notes.sort_by_key(|a| std::cmp::Reverse(a.0));
+
+    let mut out = String::from("# Карта базы знаний\n");
+    if !top_notes.is_empty() {
+        let names: Vec<&str> = top_notes.iter().take(6).map(|(_, n)| n.as_str()).collect();
+        out.push_str(&format!("- (корень): {}\n", names.join(", ")));
+    }
+
+    for (dir_name, dir_path) in top_dirs {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        let mut sub_dirs: Vec<String> = Vec::new();
+        let mut notes: Vec<(std::time::SystemTime, String)> = Vec::new();
+        if let Ok(sub_entries) = fs::read_dir(&dir_path) {
+            for ent in sub_entries.flatten() {
+                let p = ent.path();
+                let Some(n) = p.file_name().and_then(|x| x.to_str()) else {
+                    continue;
+                };
+                let rel = format!("{dir_name}/{n}");
+                if skip_name(n) || is_excluded(&rel) {
+                    continue;
+                }
+                if p.is_dir() {
+                    sub_dirs.push(format!("{n}/"));
+                } else if p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+                {
+                    let mtime = ent
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    notes.push((mtime, n.to_string()));
+                }
+            }
+        }
+        sub_dirs.sort();
+        notes.sort_by_key(|a| std::cmp::Reverse(a.0));
+        let mut items: Vec<String> = sub_dirs.into_iter().take(6).collect();
+        for (_, n) in notes.into_iter().take(5) {
+            items.push(n);
+        }
+        let line = if items.is_empty() {
+            format!("- {dir_name}/\n")
+        } else {
+            format!("- {dir_name}/: {}\n", items.join(", "))
+        };
+        if out.chars().count() + line.chars().count() > max_chars {
+            break;
+        }
+        out.push_str(&line);
+    }
+
+    if out.lines().count() <= 1 {
+        None
+    } else {
+        Some(out.trim_end().to_string())
+    }
+}
+
+fn append_attachments_to_dirs_and_prompt(
+    attachments: &[PathBuf],
+    add_dirs: &mut Vec<PathBuf>,
+    prompt: &mut String,
+) {
+    let valid: Vec<&PathBuf> = attachments
+        .iter()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    if valid.is_empty() {
+        return;
+    }
+    prompt.push_str("ПРИЛОЖЕННЫЕ ФАЙЛЫ:\n");
+    for p in &valid {
+        prompt.push_str(&format!("- {}\n", p.display()));
+        if let Some(parent) = p.parent() {
+            let parent_buf = parent.to_path_buf();
+            if parent_buf.is_dir() && !add_dirs.contains(&parent_buf) {
+                add_dirs.push(parent_buf);
+            }
+        }
+    }
+    prompt.push('\n');
+
+    // Для документов (.docx, .xlsx, .pptx, .pdf, .md, .csv и др.) сразу прикладываем
+    // извлечённый текст — так их сможет прочитать даже локальная Ollama / OpenAI API без инструментов.
+    for p in valid {
+        if let Some(extracted) = crate::attachments::extract_attachment_text(p, 16_000) {
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("файл");
+            prompt.push_str(&format!(
+                "СОДЕРЖИМОЕ ФАЙЛА «{fname}»:\n```\n{extracted}\n```\n\n"
+            ));
+        }
+    }
+}
 
 pub fn chat_log_path(folder: &Path) -> PathBuf {
     folder.join("assistant").join("chat.jsonl")
@@ -264,6 +422,147 @@ pub fn ask_assistant_streaming<F>(
 where
     F: FnMut(&str),
 {
+    ask_assistant_streaming_with_attachments(
+        folder,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+        quote,
+        &[],
+        on_chunk,
+    )
+}
+
+#[derive(Default)]
+struct RecordedTool {
+    id: String,
+    name: String,
+    summary: String,
+    ok: Option<bool>,
+    preview: String,
+}
+
+fn collect_tool_event(tools: &mut Vec<RecordedTool>, ev: &AssistantStreamEvent) {
+    match ev {
+        AssistantStreamEvent::ToolUse { id, name, summary } => {
+            if let Some(existing) = tools.iter_mut().find(|t| t.id == *id) {
+                existing.name = name.clone();
+                if !summary.is_empty() {
+                    existing.summary = summary.clone();
+                }
+            } else {
+                tools.push(RecordedTool {
+                    id: id.clone(),
+                    name: name.clone(),
+                    summary: summary.clone(),
+                    ok: None,
+                    preview: String::new(),
+                });
+            }
+        }
+        AssistantStreamEvent::ToolResult { id, ok, preview } => {
+            if let Some(existing) = tools.iter_mut().find(|t| t.id == *id) {
+                existing.ok = Some(*ok);
+                existing.preview = preview.clone();
+            }
+        }
+        AssistantStreamEvent::TextDelta { .. } => {}
+    }
+}
+
+fn persist_tool_entries(
+    folder: &Path,
+    tools: &[RecordedTool],
+    next_seq: &mut u64,
+    ts: f64,
+    after_meeting: bool,
+) {
+    for t in tools {
+        let mut extra = Map::new();
+        extra.insert("v".into(), serde_json::json!(1));
+        extra.insert("rec".into(), serde_json::json!("msg"));
+        extra.insert("tool_id".into(), serde_json::json!(t.id));
+        extra.insert("tool_name".into(), serde_json::json!(t.name));
+        if !t.summary.is_empty() {
+            extra.insert("summary".into(), serde_json::json!(t.summary));
+        }
+        extra.insert("ok".into(), serde_json::json!(t.ok.unwrap_or(true)));
+        if !t.preview.is_empty() {
+            extra.insert("preview".into(), serde_json::json!(t.preview));
+        }
+        let label = if t.summary.is_empty() {
+            t.name.clone()
+        } else {
+            format!("{}: {}", t.name, t.summary)
+        };
+        let entry = ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "tool".into(),
+            text: Some(label),
+            at: Some(ts),
+            seq: Some(*next_seq),
+            after_meeting,
+            extra,
+        };
+        *next_seq += 1;
+        let _ = append_chat_entry(folder, &entry);
+    }
+}
+
+/// Задать вопрос ассистенту по встрече с прикреплёнными файлами/скриншотами и стримингом ответа.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_assistant_streaming_with_attachments<F>(
+    folder: &Path,
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+    quote: Option<&str>,
+    attachments: &[PathBuf],
+    mut on_chunk: F,
+) -> Result<(ChatEntry, ChatEntry), LlmError>
+where
+    F: FnMut(&str),
+{
+    ask_assistant_interactive(
+        folder,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+        quote,
+        attachments,
+        |ev| {
+            if let AssistantStreamEvent::TextDelta { delta } = ev {
+                on_chunk(&delta);
+            }
+        },
+        |_| false,
+    )
+}
+
+/// Полный интерактивный чат по встрече: стриминг текста, `tool_use` / `tool_result` и `ConsentGate`.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_assistant_interactive<FE, FC>(
+    folder: &Path,
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+    quote: Option<&str>,
+    attachments: &[PathBuf],
+    mut on_event: FE,
+    on_consent: FC,
+) -> Result<(ChatEntry, ChatEntry), LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -278,6 +577,13 @@ where
     if let Some(q) = quote.map(str::trim).filter(|s| !s.is_empty()) {
         user_extra.insert("quote".into(), serde_json::json!(q));
     }
+    if !attachments.is_empty() {
+        let att_list: Vec<String> = attachments
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        user_extra.insert("attachments".into(), serde_json::json!(att_list));
+    }
 
     let user_entry = ChatEntry {
         id: Uuid::new_v4().to_string(),
@@ -291,6 +597,32 @@ where
     append_chat_entry(folder, &user_entry)?;
 
     let gate = ConsentGate::new(AutonomyMode::parse(autonomy), kb_exclude.to_vec());
+    let app_paths = meet_core::AppPaths::discover();
+    let app_settings = meet_core::Settings::load(&app_paths);
+    let knowledge_dir = app_settings.knowledge_dir();
+    let recordings_dir = app_settings.recordings_dir(&app_paths);
+    let lexicon = if profile != "personal" {
+        crate::tasks::load_lexicon_for_llm(&app_paths.data_dir)
+    } else {
+        None
+    };
+    let kb_map_block = if profile != "personal" && app_settings.assist.kb_map {
+        knowledge_dir
+            .as_deref()
+            .and_then(|kb| build_kb_map(kb, kb_exclude, KB_MAP_MAX_CHARS))
+    } else {
+        None
+    };
+    let mut add_dirs = vec![folder.to_path_buf()];
+    if let Some(ref kb) = knowledge_dir {
+        if kb.is_dir() && !add_dirs.contains(kb) {
+            add_dirs.push(kb.clone());
+        }
+    }
+    if recordings_dir.is_dir() && !add_dirs.contains(&recordings_dir) {
+        add_dirs.push(recordings_dir.clone());
+    }
+
     let summary_md = fs::read_to_string(folder.join("summary.md")).ok();
     let transcript_block = load_transcript(folder)
         .ok()
@@ -302,19 +634,40 @@ where
     let profile_hint = if profile == "personal" {
         "Это личная встреча (контекст без рабочих ограничений)."
     } else {
-        "Это рабочая встреча. Отвечай по делу, структурно и опирайся на факты из расшифровки."
+        "Это рабочая встреча. Отвечай по делу, структурно и опирайся на факты."
     };
     let mode_hint = match gate.mode {
-        AutonomyMode::Readonly => "Режим: только чтение и ответы.",
-        AutonomyMode::Confirm => "Режим: с подтверждением действий.",
-        AutonomyMode::Auto => "Режим: автономный помощник.",
+        AutonomyMode::Readonly => "Режим: только чтение, поиск, скиллы и ответы (без изменений файлов и команд).",
+        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP свободно; перед любыми изменениями предлагай план.",
+        AutonomyMode::Auto => "Режим: автономный помощник с полным доступом к скиллам, инструментам и MCP окружения.",
     };
+    let kb_hint = knowledge_dir
+        .as_ref()
+        .map(|p| format!("База знаний пользователя: {}.", p.display()))
+        .unwrap_or_default();
+    let exclude_hint = if kb_exclude.is_empty() {
+        String::new()
+    } else {
+        format!("Закрытые пути (не открывать): {}.", kb_exclude.join(", "))
+    };
+    let glossary_hint = lexicon
+        .as_deref()
+        .map(|g| format!("\n\n{g}"))
+        .unwrap_or_default();
+    let kb_map_hint = kb_map_block
+        .as_deref()
+        .map(|m| format!("\n\n{m}"))
+        .unwrap_or_default();
 
     let system = format!(
         "Ты — встроенный ассистент Meet по конкретной встрече. {profile_hint} {mode_hint}\n\
-         Отвечай по-русски, конкретно, с опорой на цитаты и таймкоды [MM:SS] из расшифровки. \
-         Не склеивай фрагменты через «·». Если ответа нет в материалах встречи — так и скажи.\n\
-         {PROMPT_INJECTION_GUARD}"
+         Папка встречи: {}. {kb_hint} {exclude_hint}\n\
+         У тебя есть доступ к инструментам, скиллам окружения (skills / плагины / правила) и MCP-серверам пользователя. \
+         Если вопрос касается самой встречи — опирайся на расшифровку с таймкодами [MM:SS]; если задача требует скилла, \
+         базы знаний, Jira, GitLab, Atlas или других подключённых инструментов — смело используй их.\n\
+         Отвечай по-русски, конкретно, не склеивай фрагменты через «·».{glossary_hint}{kb_map_hint}\n\
+         {PROMPT_INJECTION_GUARD}",
+        folder.display()
     );
 
     let mut prompt = String::new();
@@ -334,23 +687,36 @@ where
     if let Some(q) = quote.map(str::trim).filter(|s| !s.is_empty()) {
         prompt.push_str(&format!("ВЫДЕЛЕННЫЙ ФРАГМЕНТ:\n> {q}\n\n"));
     }
+    append_attachments_to_dirs_and_prompt(attachments, &mut add_dirs, &mut prompt);
     prompt.push_str(&format!("ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{}", message.trim()));
 
-    let resp = complete_streaming(
+    let mut recorded_tools: Vec<RecordedTool> = Vec::new();
+    let resp = complete_interactive(
         cfg,
         &LlmRequest {
             system,
             prompt,
             json_only: false,
             allow_mcp: true,
+            cwd: Some(folder.to_path_buf()),
+            add_dirs,
+            autonomy: autonomy.to_string(),
+            kb_exclude: kb_exclude.to_vec(),
         },
-        on_chunk,
+        |ev| {
+            collect_tool_event(&mut recorded_tools, &ev);
+            on_event(ev);
+        },
+        on_consent,
     )?;
 
     let reply_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(now_ts);
+
+    let mut reply_seq = next_seq + 1;
+    persist_tool_entries(folder, &recorded_tools, &mut reply_seq, reply_ts, true);
 
     let mut reply_extra = Map::new();
     reply_extra.insert("v".into(), serde_json::json!(1));
@@ -367,7 +733,7 @@ where
         kind: "assistant".into(),
         text: Some(clean_text),
         at: Some(reply_ts),
-        seq: Some(next_seq + 1),
+        seq: Some(reply_seq),
         after_meeting: true,
         extra: reply_extra,
     };
@@ -413,6 +779,75 @@ pub fn ask_live_assistant_with_history(
     kb_exclude: &[String],
     message: &str,
 ) -> Result<(ChatEntry, ChatEntry), LlmError> {
+    ask_live_assistant_streaming(
+        folder,
+        memory_history,
+        live_transcript_lines,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+        &[],
+        |_| {},
+    )
+}
+
+/// Живой ассистент со стримингом чанков, вложениями и картой базы знаний (`kb_map`).
+#[allow(clippy::too_many_arguments)]
+pub fn ask_live_assistant_streaming<F>(
+    folder: Option<&Path>,
+    memory_history: &[ChatEntry],
+    live_transcript_lines: &[String],
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+    attachments: &[PathBuf],
+    mut on_chunk: F,
+) -> Result<(ChatEntry, ChatEntry), LlmError>
+where
+    F: FnMut(&str),
+{
+    ask_live_assistant_interactive(
+        folder,
+        memory_history,
+        live_transcript_lines,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+        attachments,
+        |ev| {
+            if let AssistantStreamEvent::TextDelta { delta } = ev {
+                on_chunk(&delta);
+            }
+        },
+        |_| false,
+    )
+}
+
+/// Интерактивный живой ассистент со стримингом текста, `tool_use` / `tool_result` и `ConsentGate`.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_live_assistant_interactive<FE, FC>(
+    folder: Option<&Path>,
+    memory_history: &[ChatEntry],
+    live_transcript_lines: &[String],
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+    attachments: &[PathBuf],
+    mut on_event: FE,
+    on_consent: FC,
+) -> Result<(ChatEntry, ChatEntry), LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -427,6 +862,13 @@ pub fn ask_live_assistant_with_history(
     let mut user_extra = Map::new();
     user_extra.insert("v".into(), serde_json::json!(1));
     user_extra.insert("rec".into(), serde_json::json!("msg"));
+    if !attachments.is_empty() {
+        let att_list: Vec<String> = attachments
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        user_extra.insert("attachments".into(), serde_json::json!(att_list));
+    }
 
     let user_entry = ChatEntry {
         id: Uuid::new_v4().to_string(),
@@ -442,6 +884,37 @@ pub fn ask_live_assistant_with_history(
     }
 
     let gate = ConsentGate::new(AutonomyMode::parse(autonomy), kb_exclude.to_vec());
+    let app_paths = meet_core::AppPaths::discover();
+    let app_settings = meet_core::Settings::load(&app_paths);
+    let knowledge_dir = app_settings.knowledge_dir();
+    let lexicon = if profile != "personal" {
+        crate::tasks::load_lexicon_for_llm(&app_paths.data_dir)
+    } else {
+        None
+    };
+    let kb_map_block = if profile != "personal" && app_settings.assist.kb_map {
+        knowledge_dir
+            .as_deref()
+            .and_then(|kb| build_kb_map(kb, kb_exclude, KB_MAP_MAX_CHARS))
+    } else {
+        None
+    };
+    let mut add_dirs = Vec::new();
+    if let Some(dir) = folder {
+        if dir.is_dir() {
+            add_dirs.push(dir.to_path_buf());
+        }
+    }
+    if let Some(ref kb) = knowledge_dir {
+        if kb.is_dir() && !add_dirs.contains(kb) {
+            add_dirs.push(kb.clone());
+        }
+    }
+    let cwd = folder
+        .filter(|d| d.is_dir())
+        .map(Path::to_path_buf)
+        .or_else(|| knowledge_dir.clone().filter(|d| d.is_dir()));
+
     let history_block = format_chat_history_for_llm(&history, CHAT_HISTORY_TURNS);
 
     let profile_hint = if profile == "personal" {
@@ -450,15 +923,24 @@ pub fn ask_live_assistant_with_history(
         "Это рабочий созвон."
     };
     let mode_hint = match gate.mode {
-        AutonomyMode::Readonly => "Режим: только ответы и подсказки.",
-        AutonomyMode::Confirm => "Режим: с подтверждением действий.",
-        AutonomyMode::Auto => "Режим: автономный помощник.",
+        AutonomyMode::Readonly => "Режим: только ответы, поиск и подсказки.",
+        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP свободно; изменения только по подтверждению.",
+        AutonomyMode::Auto => "Режим: автономный помощник с доступом к скиллам и MCP окружения.",
     };
+    let glossary_hint = lexicon
+        .as_deref()
+        .map(|g| format!("\n\n{g}"))
+        .unwrap_or_default();
+    let kb_map_hint = kb_map_block
+        .as_deref()
+        .map(|m| format!("\n\n{m}"))
+        .unwrap_or_default();
 
     let system = format!(
         "Ты — живой ассистент Meet прямо во время идущего звонка. {profile_hint} {mode_hint}\n\
+         У тебя есть доступ к скиллам окружения, базе знаний и MCP-серверам пользователя. \
          Отвечай максимально кратко, чётко и по делу по-русски, чтобы человек успел прочитать за 3 секунды во время разговора. \
-         Не склеивай фрагменты через «·».\n\
+         Не склеивай фрагменты через «·».{glossary_hint}{kb_map_hint}\n\
          {PROMPT_INJECTION_GUARD}"
     );
 
@@ -474,22 +956,38 @@ pub fn ask_live_assistant_with_history(
         prompt.push_str(&history_block);
         prompt.push('\n');
     }
+    append_attachments_to_dirs_and_prompt(attachments, &mut add_dirs, &mut prompt);
     prompt.push_str(&format!("ЗАПРОС:\n{}", message.trim()));
 
-    let resp = complete(
+    let mut recorded_tools: Vec<RecordedTool> = Vec::new();
+    let resp = complete_interactive(
         cfg,
         &LlmRequest {
             system,
             prompt,
             json_only: false,
             allow_mcp: true,
+            cwd,
+            add_dirs,
+            autonomy: autonomy.to_string(),
+            kb_exclude: kb_exclude.to_vec(),
         },
+        |ev| {
+            collect_tool_event(&mut recorded_tools, &ev);
+            on_event(ev);
+        },
+        on_consent,
     )?;
 
     let reply_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(now_ts);
+
+    let mut reply_seq = next_seq + 1;
+    if let Some(dir) = folder {
+        persist_tool_entries(dir, &recorded_tools, &mut reply_seq, reply_ts, false);
+    }
 
     let mut reply_extra = Map::new();
     reply_extra.insert("v".into(), serde_json::json!(1));
@@ -503,7 +1001,7 @@ pub fn ask_live_assistant_with_history(
         kind: "assistant".into(),
         text: Some(clean_text),
         at: Some(reply_ts),
-        seq: Some(next_seq + 1),
+        seq: Some(reply_seq),
         after_meeting: false,
         extra: reply_extra,
     };
@@ -585,5 +1083,22 @@ mod tests {
         assert!(!formatted.contains("Первая"));
         assert!(formatted.contains("Вторая"));
         assert!(formatted.contains("Третья"));
+    }
+
+    #[test]
+    fn builds_kb_map_respecting_excludes_and_hidden_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("Projects/SmartMonitor")).unwrap();
+        fs::write(dir.path().join("Projects/roadmap.md"), "# Road").unwrap();
+        fs::create_dir_all(dir.path().join("Personal/Secrets")).unwrap();
+        fs::write(dir.path().join("Personal/Secrets/pass.md"), "secret").unwrap();
+        fs::create_dir_all(dir.path().join(".obsidian")).unwrap();
+        fs::write(dir.path().join(".obsidian/app.json"), "{}").unwrap();
+
+        let map = build_kb_map(dir.path(), &["Personal/Secrets".into()], 2000).unwrap();
+        assert!(map.contains("Projects/"));
+        assert!(map.contains("roadmap.md"));
+        assert!(!map.contains("Secrets"));
+        assert!(!map.contains(".obsidian"));
     }
 }

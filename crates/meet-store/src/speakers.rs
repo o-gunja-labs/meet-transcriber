@@ -24,6 +24,10 @@ pub struct SpeakerStats {
     pub duration_s: f64,
     pub share_pct: f64,
     pub sample_quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_start: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_end: Option<f64>,
     pub has_embedding: bool,
     pub in_voice_db: bool,
     #[serde(default)]
@@ -52,7 +56,8 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
 
     let mut counts: HashMap<String, usize> = HashMap::new();
     let mut durations: HashMap<String, f64> = HashMap::new();
-    let mut quotes: HashMap<String, String> = HashMap::new();
+    // (quote_text, start, end, score) — текст и таймкод ВСЕГДА берутся из одной и той же реплики
+    let mut samples: HashMap<String, (String, f64, f64, i64)> = HashMap::new();
     let mut total_dur = 0.0f64;
 
     for seg in &tr.segments {
@@ -61,11 +66,35 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
         *counts.entry(name.clone()).or_default() += 1;
         *durations.entry(name.clone()).or_default() += dur;
         total_dur += dur;
-        let q = quotes.entry(name).or_default();
-        if seg.text.len() > q.len() && seg.text.len() <= 220 {
-            *q = seg.text.clone();
-        } else if q.is_empty() {
-            *q = seg.text.chars().take(180).collect();
+
+        let chars = seg.text.trim().chars().count();
+        if chars == 0 {
+            continue;
+        }
+        // Выбираем самую понятную и чистую реплику (без нахлёста, длиннее 1.2 с, 25–200 символов)
+        let mut score: i64 = (chars.min(200) as i64) * 10;
+        if chars > 220 {
+            score -= 600;
+        }
+        if !seg.overlap {
+            score += 500;
+        }
+        if dur >= 1.2 {
+            score += 400;
+        }
+        if !seg.uncertain {
+            score += 200;
+        }
+        let quote_text = if chars > 200 {
+            format!("{}…", seg.text.trim().chars().take(195).collect::<String>())
+        } else {
+            seg.text.trim().to_string()
+        };
+        let replace = samples
+            .get(&name)
+            .is_none_or(|(_, _, _, prev_score)| score > *prev_score);
+        if replace {
+            samples.insert(name, (quote_text, seg.start, seg.end, score));
         }
     }
 
@@ -84,8 +113,14 @@ pub fn list_recording_speakers(folder: &Path, voices_dir: &Path) -> Result<Speak
             let suggestions = emb_opt
                 .map(|emb| top_voice_suggestions(emb, &voice_db, &name))
                 .unwrap_or_default();
+            let (sample_quote, sample_start, sample_end) = match samples.remove(&name) {
+                Some((q, s, e, _)) => (q, Some(s), Some(e)),
+                None => (String::new(), None, None),
+            };
             SpeakerStats {
-                sample_quote: quotes.remove(&name).unwrap_or_default(),
+                sample_quote,
+                sample_start,
+                sample_end,
                 name,
                 segment_count,
                 duration_s: (duration_s * 10.0).round() / 10.0,
@@ -159,8 +194,110 @@ pub fn rename_recording_speaker(
     // Обновляем отображаемое имя в `<date>_speakers.json`, чтобы повторное переименование
     // не потеряло связь с эмбеддингом спикера.
     rename_speaker_in_embeddings_file(folder, &old_nfc, &new_nfc);
+    sync_transcript_markdown(folder, &tr.segments);
 
     Ok(updated)
+}
+
+/// Переназначить указанные реплики (`indices`) новому спикеру `new_speaker` с бэкапом для Undo.
+pub fn relabel_recording_segments(
+    folder: &Path,
+    indices: &[usize],
+    new_speaker: &str,
+) -> Result<usize, StoreError> {
+    let new_nfc: String = new_speaker.trim().nfc().collect();
+    if new_nfc.is_empty() || indices.is_empty() {
+        return Ok(0);
+    }
+    let tr_path = folder.join("transcript.json");
+    let raw = fs::read_to_string(&tr_path)?;
+    let mut tr: Transcript = serde_json::from_str(&raw)?;
+
+    write_atomic(&folder.join("transcript.json.bak"), raw.as_bytes())?;
+
+    let mut changed = 0usize;
+    for &idx in indices {
+        if let Some(seg) = tr.segments.get_mut(idx) {
+            if seg.speaker != new_nfc {
+                seg.speaker = new_nfc.clone();
+                changed += 1;
+            }
+        }
+    }
+    if changed > 0 {
+        let out = serde_json::to_string_pretty(&tr)?;
+        write_atomic(&tr_path, out.as_bytes())?;
+        sync_transcript_markdown(folder, &tr.segments);
+    }
+    Ok(changed)
+}
+
+pub fn sync_transcript_markdown(folder: &Path, segments: &[meet_core::Segment]) {
+    let folder_name = folder
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("meeting");
+    let date_prefix = folder_name.get(0..10).unwrap_or("meeting");
+    let md = format_transcript_md(&format!("Встреча — {date_prefix}"), segments);
+    let _ = write_atomic(
+        &folder.join(format!("{date_prefix}_transcript.md")),
+        md.as_bytes(),
+    );
+}
+
+pub fn format_transcript_md(title: &str, segments: &[meet_core::Segment]) -> String {
+    let mut out = format!("# {title}\n\n");
+    for seg in segments {
+        let ts = fmt_ts_compact(seg.start);
+        out.push_str(&format!("**[{ts}] {}:** {}\n\n", seg.speaker, seg.text));
+    }
+    out
+}
+
+pub fn format_transcript_txt(segments: &[meet_core::Segment]) -> String {
+    let mut out = String::new();
+    for seg in segments {
+        let ts = fmt_ts_compact(seg.start);
+        out.push_str(&format!("[{ts}] {}: {}\n", seg.speaker, seg.text));
+    }
+    out
+}
+
+pub fn format_transcript_srt(segments: &[meet_core::Segment]) -> String {
+    let mut out = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        out.push_str(&format!(
+            "{}\n{} --> {}\n{}: {}\n\n",
+            i + 1,
+            fmt_ts_srt(seg.start),
+            fmt_ts_srt(seg.end.max(seg.start + 0.5)),
+            seg.speaker,
+            seg.text
+        ));
+    }
+    out
+}
+
+fn fmt_ts_compact(sec: f64) -> String {
+    let total = sec.max(0.0).floor() as u64;
+    let h = total / 3600;
+    let m = (total % 3600) / 60;
+    let s = total % 60;
+    if h > 0 {
+        format!("{h:02}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+fn fmt_ts_srt(sec: f64) -> String {
+    let ms_total = (sec.max(0.0) * 1000.0).round() as u64;
+    let ms = ms_total % 1000;
+    let s_total = ms_total / 1000;
+    let s = s_total % 60;
+    let m = (s_total / 60) % 60;
+    let h = s_total / 3600;
+    format!("{h:02}:{m:02}:{s:02},{ms:03}")
 }
 
 fn rename_speaker_in_embeddings_file(folder: &Path, old_nfc: &str, new_nfc: &str) {
@@ -220,6 +357,9 @@ pub fn undo_speaker_edit(folder: &Path) -> Result<bool, StoreError> {
     let raw = fs::read(&bak)?;
     write_atomic(&folder.join("transcript.json"), &raw)?;
     let _ = fs::remove_file(&bak);
+    if let Ok(tr) = serde_json::from_slice::<Transcript>(&raw) {
+        sync_transcript_markdown(folder, &tr.segments);
+    }
     Ok(true)
 }
 
@@ -239,6 +379,7 @@ pub fn edit_segment_text(folder: &Path, index: usize, new_text: &str) -> Result<
     seg.text = clean.to_string();
     let out = serde_json::to_string_pretty(&tr)?;
     write_atomic(&tr_path, out.as_bytes())?;
+    sync_transcript_markdown(folder, &tr.segments);
     Ok(true)
 }
 

@@ -79,6 +79,8 @@ pub struct DiarizationResult {
 pub struct DiarizeOptions {
     pub voice_threshold: f32,
     pub owner_name: Option<String>,
+    /// Явное число спикеров (`--speakers N`); `None` — автоопределение.
+    pub num_speakers: Option<i32>,
 }
 
 impl Default for DiarizeOptions {
@@ -86,6 +88,7 @@ impl Default for DiarizeOptions {
         Self {
             voice_threshold: 0.72,
             owner_name: None,
+            num_speakers: None,
         }
     }
 }
@@ -94,6 +97,10 @@ pub struct Diarizer {
     diar: OfflineSpeakerDiarization,
     extractor: SpeakerEmbeddingExtractor,
     provider: String,
+    seg_path: std::path::PathBuf,
+    emb_path: std::path::PathBuf,
+    seg_provider: String,
+    emb_provider: String,
 }
 
 impl Diarizer {
@@ -163,6 +170,7 @@ impl Diarizer {
             &DiarizeOptions {
                 voice_threshold,
                 owner_name: None,
+                num_speakers: None,
             },
             on_progress,
         )
@@ -210,8 +218,21 @@ impl Diarizer {
             None => pcm,
         };
 
-        let res = self
-            .diar
+        let custom_diar = if let Some(n) = opts.num_speakers.filter(|&n| n > 0) {
+            create_offline_diarizer(
+                &self.seg_path,
+                &self.emb_path,
+                &self.seg_provider,
+                &self.emb_provider,
+                n,
+            )
+            .ok()
+        } else {
+            None
+        };
+        let active_diar = custom_diar.as_ref().unwrap_or(&self.diar);
+
+        let res = active_diar
             .process_with_callback(work_pcm, on_progress)
             .ok_or(DiarError::RunFailed)?;
 
@@ -335,19 +356,15 @@ fn normalize_diar_provider(raw: &str) -> String {
     }
 }
 
-fn try_create_diarizer(
+fn create_offline_diarizer(
     seg_path: &Path,
     emb_path: &Path,
     seg_provider: &str,
     emb_provider: &str,
-) -> Result<Diarizer, DiarError> {
+    num_clusters: i32,
+) -> Result<OfflineSpeakerDiarization, DiarError> {
     let cores = perf_cores();
     let emb_is_gpu = emb_provider == "coreml" || emb_provider == "cuda";
-    // Универсальный бюджет потоков:
-    // - если эмбеддинги идут на GPU/ANE (CoreML/CUDA), диаризация работает параллельно с ASR,
-    //   поэтому ограничиваем CPU-потоки (`seg=2`, `emb=1`), чтобы не мешать ASR;
-    // - если машина чисто на CPU (Windows/Linux без GPU), фазы идут последовательно без
-    //   конкуренции, поэтому отдаём Pyannote и WeSpeaker все производительные ядра (`cores`).
     let seg_threads = if emb_is_gpu {
         (cores / 2).clamp(1, 2)
     } else {
@@ -376,7 +393,7 @@ fn try_create_diarizer(
             provider: Some(emb_provider.to_string()),
         },
         clustering: FastClusteringConfig {
-            num_clusters: -1,
+            num_clusters,
             threshold: DEFAULT_CLUSTERING_THRESHOLD,
             compute_confidence: false,
         },
@@ -384,11 +401,23 @@ fn try_create_diarizer(
         min_duration_off: 0.5,
     };
 
-    let diar = OfflineSpeakerDiarization::create(&cfg).ok_or_else(|| {
+    OfflineSpeakerDiarization::create(&cfg).ok_or_else(|| {
         DiarError::Init(format!(
-            "OfflineSpeakerDiarization (seg={seg_provider}, emb={emb_provider})"
+            "OfflineSpeakerDiarization (seg={seg_provider}, emb={emb_provider}, clusters={num_clusters})"
         ))
-    })?;
+    })
+}
+
+fn try_create_diarizer(
+    seg_path: &Path,
+    emb_path: &Path,
+    seg_provider: &str,
+    emb_provider: &str,
+) -> Result<Diarizer, DiarError> {
+    let cores = perf_cores();
+    let emb_is_gpu = emb_provider == "coreml" || emb_provider == "cuda";
+    let emb_threads = if emb_is_gpu { 1 } else { cores };
+    let diar = create_offline_diarizer(seg_path, emb_path, seg_provider, emb_provider, -1)?;
 
     let ext_cfg = SpeakerEmbeddingExtractorConfig {
         model: Some(emb_path.to_string_lossy().into_owned()),
@@ -403,6 +432,10 @@ fn try_create_diarizer(
         diar,
         extractor,
         provider: format!("seg:{seg_provider}+emb:{emb_provider}"),
+        seg_path: seg_path.to_path_buf(),
+        emb_path: emb_path.to_path_buf(),
+        seg_provider: seg_provider.to_string(),
+        emb_provider: emb_provider.to_string(),
     })
 }
 
@@ -1633,7 +1666,7 @@ pub fn compute_clean_centroid(samples: &[Vec<f32>]) -> Option<Vec<f32>> {
     Some(clean)
 }
 
-fn load_voice_db(voices_dir: &Path) -> Vec<(String, Vec<f32>)> {
+pub(crate) fn load_voice_db(voices_dir: &Path) -> Vec<(String, Vec<f32>)> {
     let Ok(entries) = fs::read_dir(voices_dir) else {
         return Vec::new();
     };
@@ -1669,7 +1702,10 @@ fn load_voice_db(voices_dir: &Path) -> Vec<(String, Vec<f32>)> {
     out
 }
 
-fn load_owner_voice(voices_dir: &Path, owner_name: Option<&str>) -> Option<(String, Vec<f32>)> {
+pub(crate) fn load_owner_voice(
+    voices_dir: &Path,
+    owner_name: Option<&str>,
+) -> Option<(String, Vec<f32>)> {
     let path = voices_dir.join("_owner").join("owner.json");
     let raw = fs::read_to_string(&path).ok()?;
     let vf = serde_json::from_str::<VoiceFile>(&raw).ok()?;
@@ -1801,7 +1837,7 @@ pub fn assign_voices_global(
     assigned
 }
 
-fn l2_normalize(v: &mut [f32]) {
+pub(crate) fn l2_normalize(v: &mut [f32]) {
     let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if norm > 1e-9 {
         for x in v.iter_mut() {

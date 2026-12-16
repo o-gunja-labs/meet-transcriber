@@ -1,6 +1,7 @@
 //! Управление живой записью встреч, живой расшифровкой (из PCM ring-buffer),
 //! живым чатом HUD и детектором звонков в настольном приложении Meet 1.0.
 
+use crate::commands::{wait_for_consent, ConsentMap};
 use crate::jobs::JobManager;
 use meet_audio::{
     CallWatcherRunner, FinishedRecording, RecordingConfig, RecordingSession, RecordingSnapshot,
@@ -8,8 +9,8 @@ use meet_audio::{
 };
 use meet_core::{AppPaths, ChatEntry, Settings};
 use meet_llm::{
-    append_chat_entry, ask_live_assistant_with_history as llm_ask_live, clear_chat, load_chat,
-    LlmConfig,
+    append_chat_entry, ask_live_assistant_interactive as llm_ask_live_interactive, clear_chat,
+    load_chat, AssistantStreamEvent, LlmConfig,
 };
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
@@ -44,6 +45,7 @@ pub struct RecorderManager {
     live_segments: Arc<Mutex<Vec<LiveSegment>>>,
     live_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     live_chat_mem: Arc<Mutex<Vec<ChatEntry>>>,
+    pending_consents: ConsentMap,
 }
 
 impl RecorderManager {
@@ -52,6 +54,7 @@ impl RecorderManager {
         settings: Arc<RwLock<Settings>>,
         store: Arc<Store>,
         jobs: JobManager,
+        pending_consents: ConsentMap,
     ) -> Arc<Self> {
         let mgr = Arc::new(Self {
             paths,
@@ -64,23 +67,35 @@ impl RecorderManager {
             live_segments: Arc::new(Mutex::new(Vec::new())),
             live_stop: Arc::new(Mutex::new(None)),
             live_chat_mem: Arc::new(Mutex::new(Vec::new())),
+            pending_consents,
         });
 
-        // Фоновый поток телеметрии уровней (~10 Гц, только пока идёт запись)
+        // Фоновый поток телеметрии уровней (~10 Гц, только пока идёт запись) + таймер в Menu Bar macOS
         let weak = Arc::downgrade(&mgr);
-        thread::spawn(move || loop {
-            thread::sleep(Duration::from_millis(100));
-            let Some(this) = weak.upgrade() else {
-                break;
-            };
-            let snap = {
-                let Ok(g) = this.session.lock() else {
-                    continue;
+        thread::spawn(move || {
+            let mut last_tray_sec: u64 = u64::MAX;
+            loop {
+                thread::sleep(Duration::from_millis(100));
+                let Some(this) = weak.upgrade() else {
+                    break;
                 };
-                g.as_ref().map(RecordingSession::snapshot)
-            };
-            if let Some(snap) = snap {
-                this.emit_event("recording:levels", &snap);
+                let snap = {
+                    let Ok(g) = this.session.lock() else {
+                        continue;
+                    };
+                    g.as_ref().map(RecordingSession::snapshot)
+                };
+                if let Some(snap) = snap {
+                    this.emit_event("recording:levels", &snap);
+                    let sec = snap.elapsed_s.max(0.0) as u64;
+                    if sec != last_tray_sec {
+                        last_tray_sec = sec;
+                        this.update_tray_elapsed(Some(sec));
+                    }
+                } else if last_tray_sec != u64::MAX {
+                    last_tray_sec = u64::MAX;
+                    this.update_tray_elapsed(None);
+                }
             }
         });
 
@@ -108,8 +123,14 @@ impl RecorderManager {
                         return;
                     }
                     info!(app = %app, "Автозапись: обнаружен звонок");
+                    let app_label = app.clone();
                     if let Err(e) = this.start_recording_inner(title, false, true, Some(app)) {
                         warn!(error = %e, "Автозапись не смогла стартовать");
+                    } else {
+                        this.send_notification(
+                            "Автозапись звонка",
+                            &format!("Meet записывает звонок ({app_label})"),
+                        );
                     }
                 }
                 WatcherAction::Stop { reason } => {
@@ -214,7 +235,11 @@ impl RecorderManager {
         Ok(())
     }
 
-    pub fn ask_live_assistant(&self, message: String) -> Result<ChatEntry, String> {
+    pub fn ask_live_assistant(
+        &self,
+        message: String,
+        attachments: Vec<String>,
+    ) -> Result<ChatEntry, String> {
         let folder = self.active_folder();
         let lines: Vec<String> = self
             .live_segments()
@@ -245,7 +270,14 @@ impl RecorderManager {
             Vec::new()
         };
 
-        let (user_entry, assistant_entry) = llm_ask_live(
+        let att_paths: Vec<PathBuf> = attachments
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+
+        let (user_entry, assistant_entry) = llm_ask_live_interactive(
             folder.as_deref(),
             &mem_history,
             &lines,
@@ -254,6 +286,51 @@ impl RecorderManager {
             &autonomy,
             &kb_exclude,
             &message,
+            &att_paths,
+            |ev| match ev {
+                AssistantStreamEvent::TextDelta { delta } => {
+                    self.emit_event(
+                        "live:chat_chunk",
+                        &serde_json::json!({ "delta": delta }),
+                    );
+                }
+                AssistantStreamEvent::ToolUse { id, name, summary } => {
+                    self.emit_event(
+                        "live:tool",
+                        &serde_json::json!({
+                            "phase": "use",
+                            "id": id,
+                            "name": name,
+                            "summary": summary,
+                        }),
+                    );
+                }
+                AssistantStreamEvent::ToolResult { id, ok, preview } => {
+                    self.emit_event(
+                        "live:tool",
+                        &serde_json::json!({
+                            "phase": "result",
+                            "id": id,
+                            "ok": ok,
+                            "preview": preview,
+                        }),
+                    );
+                }
+            },
+            |prompt| {
+                let app_opt = self.app.lock().ok().and_then(|g| g.clone());
+                if let Some(app) = app_opt {
+                    wait_for_consent(
+                        &app,
+                        "live:consent_request",
+                        None,
+                        &self.pending_consents,
+                        prompt,
+                    )
+                } else {
+                    false
+                }
+            },
         )
         .map_err(|e| e.to_string())?;
 
@@ -302,7 +379,7 @@ impl RecorderManager {
             return Err("Запись уже идёт".into());
         }
 
-        let (cfg, models_dir, preset, language, owner_name) = {
+        let (cfg, models_dir, voices_dir, preset, language, owner_name, voice_threshold, mic_dedupe) = {
             let s = self.settings.read().unwrap();
             (
                 RecordingConfig {
@@ -318,9 +395,12 @@ impl RecorderManager {
                     call_app,
                 },
                 s.models_dir(&self.paths),
+                s.voices_dir(&self.paths),
                 s.asr.preset.clone(),
                 s.asr.language.clone(),
                 s.asr.owner_name.clone(),
+                s.asr.voice_threshold,
+                s.asr.mic_dedupe,
             )
         };
 
@@ -344,7 +424,16 @@ impl RecorderManager {
             }
             g.clear();
         }
-        self.spawn_live_asr(pcm_tap, models_dir, preset, language, owner_name);
+        self.spawn_live_asr(
+            pcm_tap,
+            models_dir,
+            voices_dir,
+            preset,
+            language,
+            owner_name,
+            voice_threshold,
+            mic_dedupe,
+        );
 
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
@@ -352,13 +441,17 @@ impl RecorderManager {
         Ok(snap)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_live_asr(
         &self,
         pcm_tap: Arc<meet_audio::PcmTap>,
         models_dir: PathBuf,
+        voices_dir: PathBuf,
         preset: String,
         language: String,
         owner_name: String,
+        voice_threshold: f32,
+        mic_dedupe: bool,
     ) {
         let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut slot) = self.live_stop.lock() {
@@ -368,6 +461,8 @@ impl RecorderManager {
         }
         let segments_slot = Arc::clone(&self.live_segments);
         let app_slot = Arc::clone(&self.app);
+        let hotwords_raw = crate::system::read_hotwords(&self.paths);
+        let replacements = crate::system::read_replacements(&self.paths);
 
         thread::spawn(move || {
             // Для живой расшифровки во время звонка выбираем быструю модель (GigaAM / Parakeet):
@@ -391,6 +486,11 @@ impl RecorderManager {
                 return;
             };
 
+            let mut voice_tracker =
+                meet_ml::live_voices::LiveVoiceTracker::load(&models_dir, &voices_dir, voice_threshold);
+            let mut recent_sys: Vec<(f64, f64, String)> = Vec::new();
+            let has_hotwords = !hotwords_raw.trim().is_empty();
+
             let mut sys_buf = LiveTrackBuffer::new();
             let mut mic_buf = LiveTrackBuffer::new();
 
@@ -407,29 +507,103 @@ impl RecorderManager {
                 mic_buf.pull(&pcm_tap.mic);
 
                 let mut fresh = Vec::new();
+                let mut relabels: Vec<(String, String)> = Vec::new();
+
                 // В живом HUD всегда используем быстрый greedy_search (hotwords = None)
                 while let Some((sys_chunk, sys_offset)) = sys_buf.take_ready_chunk() {
-                    for raw in engine.transcribe_live_chunk(&sys_chunk, sys_offset, "sys", None) {
+                    let mut raws = engine.transcribe_live_chunk(&sys_chunk, sys_offset, "sys", None);
+                    if raws.is_empty() {
+                        continue;
+                    }
+                    if has_hotwords {
+                        meet_ml::translit::apply_hotwords_translit(&mut raws, &hotwords_raw);
+                    }
+                    let speaker = if let Some(ref mut vt) = voice_tracker {
+                        let (name, rel) = vt.identify_sys_chunk(&sys_chunk);
+                        if let Some(pair) = rel {
+                            relabels.push(pair);
+                        }
+                        name
+                    } else {
+                        "Собеседник".into()
+                    };
+                    for raw in raws {
+                        let mut text = raw.text;
+                        if !replacements.is_empty() {
+                            text = crate::system::apply_replacements_to_text(&text, &replacements);
+                        }
+                        recent_sys.push((raw.start, raw.end, text.clone()));
+                        if recent_sys.len() > 24 {
+                            recent_sys.remove(0);
+                        }
                         fresh.push(LiveSegment {
                             id: Uuid::new_v4().simple().to_string(),
                             start: raw.start,
                             end: raw.end,
-                            speaker: "Собеседники".into(),
-                            text: raw.text,
+                            speaker: speaker.clone(),
+                            text,
                             track: "sys".into(),
                         });
                     }
                 }
                 while let Some((mic_chunk, mic_offset)) = mic_buf.take_ready_chunk() {
-                    for raw in engine.transcribe_live_chunk(&mic_chunk, mic_offset, "mic", None) {
+                    // Отсекаем тихий фоновый шум комнаты, чтобы при молчании не приписывать шум владельцу
+                    if frame_rms(&mic_chunk) < 0.008 {
+                        continue;
+                    }
+                    let mut raws = engine.transcribe_live_chunk(&mic_chunk, mic_offset, "mic", None);
+                    if raws.is_empty() {
+                        continue;
+                    }
+                    if has_hotwords {
+                        meet_ml::translit::apply_hotwords_translit(&mut raws, &hotwords_raw);
+                    }
+                    let mic_speaker = if let Some(ref vt) = voice_tracker {
+                        vt.identify_mic_chunk(&mic_chunk, &owner_name)
+                    } else {
+                        owner_name.clone()
+                    };
+                    for raw in raws {
+                        let mut text = raw.text;
+                        if !replacements.is_empty() {
+                            text = crate::system::apply_replacements_to_text(&text, &replacements);
+                        }
+                        if mic_dedupe
+                            && meet_ml::live_voices::is_live_mic_echo(&text, raw.start, &recent_sys)
+                        {
+                            continue;
+                        }
                         fresh.push(LiveSegment {
                             id: Uuid::new_v4().simple().to_string(),
                             start: raw.start,
                             end: raw.end,
-                            speaker: owner_name.clone(),
-                            text: raw.text,
+                            speaker: mic_speaker.clone(),
+                            text,
                             track: "mic".into(),
                         });
+                    }
+                }
+
+                // Применяем переименования задним числом (если онлайн-кластер опознан по базе голосов)
+                if !relabels.is_empty() {
+                    if let Ok(mut list) = segments_slot.lock() {
+                        for (old_lbl, new_name) in &relabels {
+                            for seg in list.iter_mut() {
+                                if seg.speaker == *old_lbl {
+                                    seg.speaker = new_name.clone();
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(g) = app_slot.lock() {
+                        if let Some(ref app) = *g {
+                            for (old_lbl, new_name) in &relabels {
+                                let _ = app.emit(
+                                    "live:relabel",
+                                    serde_json::json!({ "from": old_lbl, "to": new_name }),
+                                );
+                            }
+                        }
                     }
                 }
 
@@ -464,6 +638,31 @@ impl RecorderManager {
         let snap = self.snapshot();
         self.emit_event("recording:state", &snap);
         snap
+    }
+
+    /// Перевести идущую временную встречу в обычную запись (сохранится после остановки).
+    pub fn keep_temporary_recording(&self) -> Result<RecordingSnapshot, String> {
+        let folder = {
+            let guard = self
+                .session
+                .lock()
+                .map_err(|_| "Mutex poisoned".to_string())?;
+            let Some(ref session) = *guard else {
+                return Err("Сейчас запись не ведётся".into());
+            };
+            session.keep_as_regular();
+            session.folder().to_path_buf()
+        };
+        if let Ok(mut mem) = self.live_chat_mem.lock() {
+            for entry in mem.iter() {
+                let _ = append_chat_entry(&folder, entry);
+            }
+            mem.clear();
+        }
+        let snap = self.snapshot();
+        self.emit_event("recording:state", &snap);
+        self.emit_event("live:chat_updated", &true);
+        Ok(snap)
     }
 
     pub fn stop_recording(&self, discard: bool) -> Result<FinishedRecording, String> {
@@ -501,6 +700,26 @@ impl RecorderManager {
             self.emit_event("library:updated", &finished.id);
 
             let settings = self.settings.read().unwrap().clone();
+            if !skip_auto_transcribe {
+                let folder_for_hook = self
+                    .store
+                    .recording_dir(&finished.id)
+                    .unwrap_or_else(|_| finished.folder.clone());
+                let title_for_hook = self
+                    .store
+                    .get_recording_detail(&finished.id)
+                    .ok()
+                    .and_then(|d| d.meta.title);
+                let _ = crate::hooks::fire_hook(
+                    &self.paths,
+                    &settings,
+                    crate::hooks::HookEvent::PostRecord,
+                    &folder_for_hook,
+                    &finished.id,
+                    title_for_hook.as_deref(),
+                    false,
+                );
+            }
             if settings.asr.auto_transcribe && !skip_auto_transcribe {
                 if let Ok(dir) = self.store.recording_dir(&finished.id) {
                     let _ = self.jobs.enqueue_transcribe(
@@ -524,6 +743,43 @@ impl RecorderManager {
         }
     }
 
+    fn send_notification(&self, title: &str, body: &str) {
+        let app = self.app.lock().ok().and_then(|g| g.clone());
+        let Some(app) = app else {
+            return;
+        };
+        let title = title.to_string();
+        let body = body.to_string();
+        thread::spawn(move || {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app.notification().builder().title(title).body(body).show();
+        });
+    }
+
+    fn update_tray_elapsed(&self, elapsed_s: Option<u64>) {
+        #[cfg(target_os = "macos")]
+        {
+            let app = self.app.lock().ok().and_then(|g| g.clone());
+            let Some(app) = app else {
+                return;
+            };
+            let label = elapsed_s.map(|sec| {
+                let mins = sec / 60;
+                let rem = sec % 60;
+                format!("{mins:02}:{rem:02}")
+            });
+            thread::spawn(move || {
+                if let Some(tray) = app.tray_by_id("main-tray") {
+                    let _ = tray.set_title(label.as_deref());
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = elapsed_s;
+        }
+    }
+
     fn update_tray_tooltip(&self, recording: bool) {
         let app = self.app.lock().ok().and_then(|g| g.clone());
         let Some(app) = app else {
@@ -534,12 +790,24 @@ impl RecorderManager {
         } else {
             "Meet"
         };
-        // Выполняем на фоновом потоке, чтобы вызов `tray.set_tooltip` (который в Tauri 2
+        // Выполняем на фоновом потоке, чтобы вызов `tray.set_tooltip` / `set_icon` (который в Tauri 2
         // синхронно ждёт main thread через run_on_main_thread + rx.recv) никогда не мог
         // привести к deadlock, даже если кто-то позовёт метод с главного потока.
         thread::spawn(move || {
             if let Some(tray) = app.tray_by_id("main-tray") {
                 let _ = tray.set_tooltip(Some(tip));
+                let icon_bytes: &[u8] = if recording {
+                    include_bytes!("../icons/tray-recording-32.png")
+                } else {
+                    include_bytes!("../icons/tray-idle-32.png")
+                };
+                if let Ok(img) = tauri::image::Image::from_bytes(icon_bytes) {
+                    let _ = tray.set_icon(Some(img));
+                }
+                #[cfg(target_os = "macos")]
+                if !recording {
+                    let _ = tray.set_title(None::<&str>);
+                }
             }
         });
     }

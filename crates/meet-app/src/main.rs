@@ -2,8 +2,10 @@
 
 mod api;
 mod commands;
+mod hooks;
 mod jobs;
 mod media;
+mod pty;
 mod recorder;
 mod system;
 mod windows;
@@ -26,6 +28,7 @@ use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, Window
 struct ExitGuard(Arc<AtomicBool>);
 
 fn main() {
+    system::adopt_login_path();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -40,12 +43,15 @@ fn main() {
         Store::open(&paths, &settings.read().unwrap())
             .expect("Не удалось открыть SQLite-индекс Meet"),
     );
+    let pending_consents: commands::ConsentMap =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
     let jobs = JobManager::start(store.clone(), settings.clone());
     let recorder = RecorderManager::new(
         paths.clone(),
         settings.clone(),
         store.clone(),
         jobs.clone(),
+        pending_consents.clone(),
     );
 
     let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
@@ -60,8 +66,9 @@ fn main() {
             let s = store.clone();
             let cfg = settings.clone();
             let rec = recorder.clone();
+            let j = jobs.clone();
             rt.spawn(async move {
-                api::spawn_http_api(api_port, s, cfg, rec).await;
+                api::spawn_http_api(api_port, s, cfg, rec, j).await;
             });
         }
     }
@@ -79,6 +86,8 @@ fn main() {
         recorder,
         media_port: media_srv.port,
         media_token: media_srv.token,
+        pending_consents,
+        pty: pty::PtyManager::new(),
     };
 
     #[allow(unused_mut)]
@@ -104,10 +113,33 @@ fn main() {
     {
         builder = builder
             .menu(build_macos_menu)
-            .on_menu_event(|app, event| {
-                if event.id().as_ref() == "app_quit" {
-                    request_graceful_quit(app);
+            .on_menu_event(|app, event| match event.id().as_ref() {
+                "app_quit" => request_graceful_quit(app),
+                "app_settings" => {
+                    windows::show_main_window(app);
+                    let _ = app.emit("nav:settings", &true);
                 }
+                "app_record" => {
+                    let recorder = app.state::<AppState>().recorder.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if recorder.is_recording() {
+                            let _ = recorder.stop_recording(false);
+                        } else {
+                            let _ = recorder.start_recording(None, false);
+                        }
+                    });
+                }
+                "app_hud" => {
+                    let handle = app.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _ = windows::open_live_hud(&handle);
+                    });
+                }
+                "app_data_dir" => {
+                    let dir = app.state::<AppState>().paths.data_dir.clone();
+                    let _ = commands::open_path(dir.to_string_lossy().into_owned());
+                }
+                _ => {}
             });
     }
 
@@ -155,6 +187,7 @@ fn main() {
             commands::start_recording,
             commands::stop_recording,
             commands::set_recording_title,
+            commands::keep_temporary_recording,
             commands::get_recording_status,
             commands::list_audio_devices,
             commands::check_audio_permissions,
@@ -169,12 +202,15 @@ fn main() {
             commands::apply_improve_edits,
             commands::cancel_job,
             commands::ask_assistant,
+            commands::respond_assistant_consent,
             commands::clear_assistant_chat,
             commands::list_recording_speakers,
             commands::rename_recording_speaker,
             commands::undo_speaker_edit,
             commands::edit_segment_text,
             commands::export_to_kb,
+            commands::preview_kb_relocate,
+            commands::run_kb_relocate,
             commands::delete_recording,
             commands::open_live_hud,
             commands::close_live_hud,
@@ -183,6 +219,7 @@ fn main() {
             commands::get_hud_pinned,
             commands::toggle_hud_maximize,
             commands::pick_chat_attachment,
+            commands::save_pasted_image,
             commands::show_main_window,
             commands::hide_tray_panel,
             commands::get_live_segments,
@@ -195,17 +232,28 @@ fn main() {
             commands::check_audio_process_tap,
             commands::get_hotwords,
             commands::save_hotwords,
+            commands::get_glossary,
+            commands::save_glossary,
+            commands::test_hook,
+            commands::get_hook_history,
+            commands::get_cli_status,
+            commands::install_cli_in_path,
             commands::get_replacements,
             commands::save_replacements,
             commands::apply_text_fix,
             commands::get_owner_voice,
             commands::enroll_owner_voice,
             commands::delete_owner_voice,
+            commands::derive_owner_voice,
+            commands::pick_and_set_voice_avatar,
+            commands::delete_voice_avatar,
             commands::list_llm_models,
             commands::get_diagnostics,
             commands::check_for_updates,
+            commands::download_and_install_update,
             commands::scan_legacy_cleanup,
             commands::run_legacy_cleanup,
+            commands::create_backup,
             commands::rediarize_recording,
             commands::split_recording_speaker,
             commands::preview_split_speaker,
@@ -216,6 +264,10 @@ fn main() {
             commands::save_categories,
             commands::list_groups,
             commands::save_groups,
+            commands::pty_spawn,
+            commands::pty_write,
+            commands::pty_resize,
+            commands::pty_kill,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();
@@ -244,6 +296,7 @@ fn main() {
         // финализируем идущую запись, чтобы аудио и meta.json не потерялись.
         RunEvent::Exit => {
             if let Some(st) = app_handle.try_state::<AppState>() {
+                st.pty.kill_all();
                 if st.recorder.is_recording() {
                     let _ = st.recorder.stop_recording(false);
                 }
@@ -263,8 +316,10 @@ fn request_graceful_quit(app: &tauri::AppHandle) {
         guard.0.store(true, Ordering::SeqCst);
     }
     let recorder = app.state::<AppState>().recorder.clone();
+    let pty = app.state::<AppState>().pty.clone();
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        pty.kill_all();
         if recorder.is_recording() {
             let _ = recorder.stop_recording(false);
         }
@@ -275,6 +330,8 @@ fn request_graceful_quit(app: &tauri::AppHandle) {
 #[cfg(target_os = "macos")]
 fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let about = PredefinedMenuItem::about(app, Some("О Meet"), None)?;
+    let sep0 = PredefinedMenuItem::separator(app)?;
+    let settings = MenuItem::with_id(app, "app_settings", "Настройки…", true, Some("CmdOrCtrl+,"))?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let hide = PredefinedMenuItem::hide(app, Some("Скрыть Meet"))?;
     let hide_others = PredefinedMenuItem::hide_others(app, Some("Скрыть остальные"))?;
@@ -285,7 +342,30 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
         app,
         "Meet",
         true,
-        &[&about, &sep1, &hide, &hide_others, &show_all, &sep2, &quit],
+        &[&about, &sep0, &settings, &sep1, &hide, &hide_others, &show_all, &sep2, &quit],
+    )?;
+
+    let toggle_rec = MenuItem::with_id(
+        app,
+        "app_record",
+        "Начать / остановить запись",
+        true,
+        Some("CmdOrCtrl+Shift+R"),
+    )?;
+    let open_hud = MenuItem::with_id(
+        app,
+        "app_hud",
+        "Живой ассистент (HUD)",
+        true,
+        Some("CmdOrCtrl+Shift+A"),
+    )?;
+    let sep_f = PredefinedMenuItem::separator(app)?;
+    let open_data = MenuItem::with_id(app, "app_data_dir", "Открыть папку данных", true, None::<&str>)?;
+    let file_sub = Submenu::with_items(
+        app,
+        "Файл",
+        true,
+        &[&toggle_rec, &open_hud, &sep_f, &open_data],
     )?;
 
     let undo = PredefinedMenuItem::undo(app, Some("Отменить"))?;
@@ -306,7 +386,7 @@ fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
     let close_win = PredefinedMenuItem::close_window(app, Some("Закрыть окно"))?;
     let win_sub = Submenu::with_items(app, "Окно", true, &[&minimize, &close_win])?;
 
-    Menu::with_items(app, &[&app_sub, &edit_sub, &win_sub])
+    Menu::with_items(app, &[&app_sub, &file_sub, &edit_sub, &win_sub])
 }
 
 fn create_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()> {
@@ -423,7 +503,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Some(icon) = app.default_window_icon().cloned() {
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-idle-32.png")) {
+        tray = tray.icon(icon);
+    } else if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);
     }
     tray.build(app)?;

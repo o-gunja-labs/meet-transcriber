@@ -91,6 +91,32 @@ export interface ChatEntry {
   after_meeting: boolean;
 }
 
+export interface ToolEventPayload {
+  recording_id?: string;
+  phase: "use" | "result";
+  id: string;
+  name?: string;
+  summary?: string;
+  ok?: boolean;
+  preview?: string;
+}
+
+export interface LiveToolCall {
+  id: string;
+  name: string;
+  summary?: string;
+  status: "running" | "ok" | "error";
+  preview?: string;
+}
+
+export interface ConsentRequestPayload {
+  request_id: string;
+  recording_id?: string | null;
+  tool: string;
+  target: string;
+  detail: string;
+}
+
 export interface RecordingDetail {
   summary: RecordingSummary;
   meta: Record<string, unknown>;
@@ -107,6 +133,7 @@ export interface VoiceProfile {
   sample_count: number;
   embedding_dim: number;
   last_date: string | null;
+  has_avatar?: boolean;
 }
 
 export interface LibraryStats {
@@ -148,7 +175,6 @@ export interface Settings {
     sys_device: string | null;
     mac_capture: "process_tap" | "screencapturekit";
     skip_bluetooth_mic: boolean;
-    sample_rate: number;
     opus_bitrate_kbps: number;
   };
   auto_record: {
@@ -166,6 +192,7 @@ export interface Settings {
     accelerator: "auto" | "gpu" | "cpu";
     voice_threshold: number;
     mic_dedupe: boolean;
+    mic_speakers: boolean;
     owner_name: string;
   };
   llm: {
@@ -173,6 +200,8 @@ export interface Settings {
     model: string | null;
     effort: string | null;
     openai_base_url: string | null;
+    openai_api_key?: string | null;
+    proxy?: string | null;
     auto_summary: boolean;
     auto_analysis: boolean;
     auto_title: boolean;
@@ -184,18 +213,31 @@ export interface Settings {
     frequency: "less" | "normal" | "more";
     kb_map: boolean;
     kb_exclude: string[];
-    voice_buttons: boolean;
   };
   export: {
     meetings_dir: string | null;
     folder_template: string;
     transcript_name: string;
     summary_name: string;
+    include_transcript?: boolean;
+    include_summary?: boolean;
     auto_export: boolean;
     include_srt: boolean;
     include_audio: boolean;
     jira_base_url: string | null;
     jira_projects: string[];
+    jira_project_aliases?: Record<string, string[]>;
+  };
+  hooks: {
+    post_record: boolean;
+    post_transcribe: boolean;
+    post_summary: boolean;
+    command: string[];
+    post_transcribe_command: string[];
+    post_summary_command: string[];
+    prompt: string;
+    recurring_window: [string, string] | null;
+    recurring_prompt: string;
   };
   developer: {
     enabled: boolean;
@@ -336,6 +378,8 @@ export interface SpeakerStats {
   duration_s: number;
   share_pct: number;
   sample_quote: string;
+  sample_start?: number | null;
+  sample_end?: number | null;
   has_embedding: boolean;
   in_voice_db: boolean;
   suggestions?: VoiceSuggestion[];
@@ -412,6 +456,23 @@ export interface UpdateInfo {
   url: string | null;
   notes: string | null;
   error: string | null;
+  asset_name?: string | null;
+  asset_url?: string | null;
+  checksums_url?: string | null;
+  asset_size?: number | null;
+}
+
+export interface UpdateProgress {
+  stage: "downloading" | "verifying" | "installing" | string;
+  downloaded_bytes: number;
+  total_bytes: number;
+}
+
+export interface UpdateInstallResult {
+  downloaded_path: string;
+  sha256_verified: boolean;
+  restarting: boolean;
+  message: string;
 }
 
 export interface LegacyArtifact {
@@ -420,6 +481,24 @@ export interface LegacyArtifact {
   path: string;
   bytes: number;
   is_dir: boolean;
+  default_selected?: boolean;
+  warning?: string | null;
+}
+
+export interface HookRunReport {
+  event: string;
+  recording_id: string;
+  launched: boolean;
+  command: string[];
+  message: string;
+  at: number;
+}
+
+export interface CliInstallStatus {
+  bundled_path: string | null;
+  in_path: boolean;
+  installed_path: string | null;
+  hint: string;
 }
 
 export interface LegacyCleanupReport {
@@ -480,4 +559,27 @@ export interface ImproveEdit {
   speaker: string;
   old_text: string;
   new_text: string;
+}
+
+export interface BackupResult {
+  path: string;
+  size_bytes: number;
+  files_count: number;
+}
+
+export interface KbRelocateItem {
+  id: string;
+  from: string;
+  to: string;
+}
+
+export interface KbRelocatePreview {
+  count: number;
+  items: KbRelocateItem[];
+}
+
+export interface KbRelocateResult {
+  moved: number;
+  skipped: number;
+  errors: string[];
 }

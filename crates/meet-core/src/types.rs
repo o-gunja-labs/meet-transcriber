@@ -266,6 +266,8 @@ pub struct VoiceProfile {
     pub sample_count: usize,
     pub embedding_dim: usize,
     pub last_date: Option<String>,
+    #[serde(default)]
+    pub has_avatar: bool,
 }
 
 /// Полный файл голоса на диске (`voices/<Имя>.json`).

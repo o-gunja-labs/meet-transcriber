@@ -20,6 +20,173 @@ pub struct ExportResult {
     pub renamed_from: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbRelocateItem {
+    pub id: String,
+    pub from: String,
+    pub to: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbRelocatePreview {
+    pub count: usize,
+    pub items: Vec<KbRelocateItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KbRelocateResult {
+    pub moved: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+fn compute_desired_dir(
+    base_dir: &Path,
+    recording_id: &str,
+    title: &str,
+    folder_template: &str,
+) -> PathBuf {
+    let date_part = recording_id.get(..10).unwrap_or("2026-01-01");
+    let year_part = date_part.get(0..4).unwrap_or("2026");
+    let month_part = date_part.get(5..7).unwrap_or("01");
+    let day_part = date_part.get(8..10).unwrap_or("01");
+    let time_part = recording_id.get(11..16).unwrap_or("00-00");
+
+    let rendered_template = folder_template
+        .replace("{date}", date_part)
+        .replace("{year}", year_part)
+        .replace("{month}", month_part)
+        .replace("{day}", day_part)
+        .replace("{time}", time_part)
+        .replace("{title}", title)
+        .replace("{id}", recording_id);
+
+    let mut desired_dir = base_dir.to_path_buf();
+    for seg in rendered_template.split(['/', '\\']) {
+        let clean = sanitize_filename(seg);
+        if !clean.is_empty() && clean != "." && clean != ".." {
+            desired_dir.push(clean);
+        }
+    }
+    if desired_dir == base_dir {
+        desired_dir.push(sanitize_filename(recording_id));
+    }
+    desired_dir
+}
+
+/// Проверить, какие ранее выгруженные встречи сменят путь при текущих `meetings_dir` / `folder_template`.
+pub fn preview_kb_relocate(
+    recordings_dir: &Path,
+    settings: &ExportSettings,
+) -> Result<KbRelocatePreview, StoreError> {
+    let base_raw = settings
+        .meetings_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            StoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Не указана папка встреч базы знаний",
+            ))
+        })?;
+    let base_dir = expand_tilde(base_raw);
+    let mut items = Vec::new();
+    let Ok(entries) = fs::read_dir(recordings_dir) else {
+        return Ok(KbRelocatePreview { count: 0, items });
+    };
+    for ent in entries.flatten() {
+        let rec_dir = ent.path();
+        if !rec_dir.is_dir() {
+            continue;
+        }
+        let Some(rec_id) = rec_dir.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(meta) = crate::reader::read_meta_checked(&rec_dir) else {
+            continue;
+        };
+        let Some(prev_str) = meta.kb_export.as_ref().and_then(|k| k.path.as_deref()) else {
+            continue;
+        };
+        let prev_path = PathBuf::from(prev_str);
+        if !prev_path.is_dir() {
+            continue;
+        }
+        let title = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(rec_id);
+        let desired = compute_desired_dir(&base_dir, rec_id, title, &settings.folder_template);
+        if prev_path != desired {
+            items.push(KbRelocateItem {
+                id: rec_id.to_string(),
+                from: prev_path.to_string_lossy().into_owned(),
+                to: desired.to_string_lossy().into_owned(),
+            });
+        }
+    }
+    items.sort_by(|a, b| b.id.cmp(&a.id));
+    Ok(KbRelocatePreview {
+        count: items.len(),
+        items,
+    })
+}
+
+/// Перенести ранее выгруженные папки встреч в новый `meetings_dir` / `folder_template`
+/// и обновить `meta.json -> kb_export.path`.
+pub fn run_kb_relocate(
+    recordings_dir: &Path,
+    settings: &ExportSettings,
+) -> Result<(KbRelocateResult, Vec<String>), StoreError> {
+    let preview = preview_kb_relocate(recordings_dir, settings)?;
+    let mut moved = 0usize;
+    let mut skipped = 0usize;
+    let mut errors = Vec::new();
+    let mut touched_ids = Vec::new();
+
+    for item in preview.items {
+        let src = PathBuf::from(&item.from);
+        let dst = unique_dir_path(&PathBuf::from(&item.to));
+        if !src.is_dir() {
+            skipped += 1;
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            if let Err(e) = fs::create_dir_all(parent) {
+                errors.push(format!("{}: {e}", item.id));
+                continue;
+            }
+        }
+        if let Err(e) = fs::rename(&src, &dst) {
+            errors.push(format!("{}: {e}", item.id));
+            continue;
+        }
+        let rec_dir = recordings_dir.join(&item.id);
+        if let Ok(mut meta) = crate::reader::read_meta_checked(&rec_dir) {
+            if let Some(ref mut kb) = meta.kb_export {
+                kb.path = Some(dst.to_string_lossy().into_owned());
+            }
+            if let Ok(json) = serde_json::to_string_pretty(&meta) {
+                let _ = write_atomic(&rec_dir.join("meta.json"), json.as_bytes());
+            }
+        }
+        moved += 1;
+        touched_ids.push(item.id);
+    }
+
+    Ok((
+        KbRelocateResult {
+            moved,
+            skipped,
+            errors,
+        },
+        touched_ids,
+    ))
+}
+
 /// Выгрузить встречу в Obsidian Vault согласно `ExportSettings`.
 pub fn export_to_kb(
     recording_dir: &Path,
@@ -50,37 +217,13 @@ pub fn export_to_kb(
     let summary_md: Option<String> = fs::read_to_string(recording_dir.join("summary.md")).ok();
 
     let date_part = recording_id.get(..10).unwrap_or("2026-01-01");
-    let year_part = date_part.get(0..4).unwrap_or("2026");
-    let month_part = date_part.get(5..7).unwrap_or("01");
-    let day_part = date_part.get(8..10).unwrap_or("01");
-    let time_part = recording_id.get(11..16).unwrap_or("00-00");
     let title = meta
         .title
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(recording_id);
-
-    let rendered_template = settings
-        .folder_template
-        .replace("{date}", date_part)
-        .replace("{year}", year_part)
-        .replace("{month}", month_part)
-        .replace("{day}", day_part)
-        .replace("{time}", time_part)
-        .replace("{title}", title)
-        .replace("{id}", recording_id);
-
-    let mut desired_dir = base_dir.clone();
-    for seg in rendered_template.split(['/', '\\']) {
-        let clean = sanitize_filename(seg);
-        if !clean.is_empty() && clean != "." && clean != ".." {
-            desired_dir.push(clean);
-        }
-    }
-    if desired_dir == base_dir {
-        desired_dir.push(sanitize_filename(recording_id));
-    }
+    let desired_dir = compute_desired_dir(&base_dir, recording_id, title, &settings.folder_template);
 
     // follow_title: переносим старую папку только если она осталась внутри base_dir
     // (если пользователь перенёс встречу в Personal/20 Meetings/, не возвращаем её в Work!).
@@ -138,8 +281,12 @@ pub fn export_to_kb(
     // 1. Итоги.md
     if settings.include_summary {
         if let Some(sum) = summary_md {
-            let linked =
-                link_jira_keys(&sum, settings.jira_base_url.as_deref(), &settings.jira_projects);
+            let linked = link_jira_keys_with_aliases(
+                &sum,
+                settings.jira_base_url.as_deref(),
+                &settings.jira_projects,
+                &settings.jira_project_aliases,
+            );
             let content = format!(
                 "{}\n{}",
                 build_frontmatter(date_part, title, &meta, &participants, duration_s, "summary"),
@@ -163,10 +310,11 @@ pub fn export_to_kb(
     if let Some(ref tr) = transcript {
         if settings.include_transcript {
             let raw_md = render_transcript_md(tr);
-            let linked = link_jira_keys(
+            let linked = link_jira_keys_with_aliases(
                 &raw_md,
                 settings.jira_base_url.as_deref(),
                 &settings.jira_projects,
+                &settings.jira_project_aliases,
             );
             let content = format!(
                 "{}\n{}",
@@ -376,50 +524,139 @@ fn fmt_srt_time(s: f64) -> String {
 
 /// Превратить упоминания ключей Jira (`SMDEV-123`) в Markdown-ссылки, если заданы `jira_base_url` и проекты.
 pub fn link_jira_keys(text: &str, base_url: Option<&str>, projects: &[String]) -> String {
+    link_jira_keys_with_aliases(text, base_url, projects, &HashMap::new())
+}
+
+fn fold_cyrillic_yo(s: &str) -> String {
+    s.to_lowercase().replace('ё', "е")
+}
+
+/// Линковка прямых (`SMDEV-123`, `SMDEV 123`) и устных (`смдев 123`, `фабрика-42`) упоминаний Jira-задач.
+pub fn link_jira_keys_with_aliases(
+    text: &str,
+    base_url: Option<&str>,
+    projects: &[String],
+    aliases: &HashMap<String, Vec<String>>,
+) -> String {
     let Some(base) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
         return text.to_string();
     };
-    if projects.is_empty() {
+    if projects.is_empty() && aliases.is_empty() {
         return text.to_string();
     }
     let base = base.trim_end_matches('/');
     let mut result = text.to_string();
+
+    // 1. Прямые ключи `PROJ-123` и `PROJ 123`
     for proj in projects {
-        let prefix = format!("{}-", proj.trim().to_uppercase());
-        if prefix.len() <= 1 {
+        let code = proj.trim().to_uppercase();
+        if code.is_empty() {
             continue;
         }
-        let mut out = String::with_capacity(result.len());
-        let bytes = result.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if result[i..].starts_with(&prefix) {
-                let prev_ok = i == 0
-                    || !result[..i]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '[' || c == '/');
-                if prev_ok {
-                    let num_start = i + prefix.len();
-                    let mut num_end = num_start;
-                    while num_end < bytes.len() && bytes[num_end].is_ascii_digit() {
-                        num_end += 1;
+        result = replace_jira_prefix(&result, &code, &code, base, false);
+    }
+
+    // 2. Устные кириллические/латинские алиасы (`смдев 123` -> `[SMDEV-123](...)`)
+    for (proj_key, alias_list) in aliases {
+        let code = proj_key.trim().to_uppercase();
+        if code.is_empty() {
+            continue;
+        }
+        let mut sorted: Vec<&String> = alias_list.iter().collect();
+        sorted.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
+        for alias in sorted {
+            let clean = alias.trim();
+            if clean.chars().count() < 2 {
+                continue;
+            }
+            result = replace_jira_prefix(&result, clean, &code, base, true);
+        }
+    }
+
+    result
+}
+
+fn replace_jira_prefix(
+    text: &str,
+    needle: &str,
+    target_code: &str,
+    base: &str,
+    case_insensitive: bool,
+) -> String {
+    let needle_folded = if case_insensitive {
+        fold_cyrillic_yo(needle)
+    } else {
+        needle.to_string()
+    };
+    let needle_chars: Vec<char> = needle_folded.chars().collect();
+    if needle_chars.is_empty() {
+        return text.to_string();
+    }
+
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut ci = 0usize;
+
+    while ci < chars.len() {
+        let (byte_pos, ch) = chars[ci];
+        let prev_ok = ci == 0
+            || !matches!(
+                chars[ci - 1].1,
+                c if c.is_alphanumeric() || c == '[' || c == '/' || c == '_'
+            );
+
+        if prev_ok && ci + needle_chars.len() < chars.len() {
+            let mut matched = true;
+            for (k, &nc) in needle_chars.iter().enumerate() {
+                let tc = chars[ci + k].1;
+                let norm = if case_insensitive {
+                    let lc = tc.to_lowercase().next().unwrap_or(tc);
+                    if lc == 'ё' { 'е' } else { lc }
+                } else {
+                    tc
+                };
+                if norm != nc {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let mut sep_i = ci + needle_chars.len();
+                let mut has_sep = false;
+                while sep_i < chars.len()
+                    && matches!(chars[sep_i].1, '-' | '–' | '—' | ' ' | '\u{00A0}' | '#')
+                {
+                    has_sep = true;
+                    sep_i += 1;
+                }
+                if has_sep && sep_i < chars.len() && chars[sep_i].1.is_ascii_digit() {
+                    let num_start_byte = chars[sep_i].0;
+                    let mut num_i = sep_i;
+                    while num_i < chars.len() && chars[num_i].1.is_ascii_digit() {
+                        num_i += 1;
                     }
-                    if num_end > num_start {
-                        let key = &result[i..num_end];
+                    let num_end_byte = if num_i < chars.len() {
+                        chars[num_i].0
+                    } else {
+                        text.len()
+                    };
+                    let after_ok = num_i >= chars.len() || !chars[num_i].1.is_alphanumeric();
+                    if after_ok {
+                        let digits = &text[num_start_byte..num_end_byte];
+                        let key = format!("{target_code}-{digits}");
                         out.push_str(&format!("[{key}]({base}/browse/{key})"));
-                        i = num_end;
+                        ci = num_i;
                         continue;
                     }
                 }
             }
-            let ch = result[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
         }
-        result = out;
+        let _ = byte_pos;
+        out.push(ch);
+        ci += 1;
     }
-    result
+
+    out
 }
 
 fn ensure_md_ext(name: &str) -> String {
@@ -501,5 +738,24 @@ mod tests {
         let res2 = export_to_kb(rec.path(), "2026-12-15_10-00", &settings, false).unwrap();
         assert_eq!(res2.skipped_modified, vec![sum_name]);
         assert_eq!(fs::read_to_string(&sum_path).unwrap(), "Мои ручные заметки");
+    }
+
+    #[test]
+    fn links_spoken_cyrillic_jira_aliases_without_double_wrapping() {
+        let mut aliases = HashMap::new();
+        aliases.insert("SMDEV".into(), vec!["смдев".into(), "эсэмдев".into()]);
+        aliases.insert("FACTORY".into(), vec!["фабрика".into()]);
+
+        let input = "Взяли смдев 412, закрыли Фабрика-19 и уже оформленную [SMDEV-99](https://tasks.example.ru/browse/SMDEV-99).";
+        let out = link_jira_keys_with_aliases(
+            input,
+            Some("https://tasks.example.ru"),
+            &["SMDEV".into(), "FACTORY".into()],
+            &aliases,
+        );
+        assert!(out.contains("[SMDEV-412](https://tasks.example.ru/browse/SMDEV-412)"));
+        assert!(out.contains("[FACTORY-19](https://tasks.example.ru/browse/FACTORY-19)"));
+        assert!(out.contains("[SMDEV-99](https://tasks.example.ru/browse/SMDEV-99)"));
+        assert!(!out.contains("[[SMDEV-99]"));
     }
 }

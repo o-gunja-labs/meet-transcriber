@@ -4,13 +4,17 @@ import {
   ArrowDown,
   ArrowUp,
   ArrowUpDown,
+  Camera,
   ChevronRight,
   ExternalLink,
   GitMerge,
   Mic,
   MoreHorizontal,
   Pencil,
+  Play,
   Search,
+  Sparkles,
+  Square,
   Trash2,
   Users,
   X,
@@ -33,7 +37,7 @@ import {
   formatShortDuration,
   speakerBadgeClass,
 } from "../../lib/format";
-import { api } from "../../lib/ipc";
+import { api, voiceAvatarUrl, voiceSampleUrl } from "../../lib/ipc";
 import { useUiStore } from "../../lib/store";
 import type { VoiceProfile } from "../../lib/types";
 import { OwnerVoiceDialog } from "./OwnerVoiceDialog";
@@ -104,6 +108,15 @@ export function VoicesView({ isMac }: Props) {
     queryKey: ["owner-voice"],
     queryFn: api.getOwnerVoice,
   });
+
+  const bootstrapQ = useQuery({
+    queryKey: ["bootstrap"],
+    queryFn: api.getBootstrap,
+    staleTime: Infinity,
+  });
+  const mediaPort = bootstrapQ.data?.media_port ?? 0;
+  const mediaToken = bootstrapQ.data?.media_token ?? "";
+  const [avatarRev, setAvatarRev] = useState(0);
 
   const [filter, setFilter] = useState("");
   const [sortField, setSortField] = useState<SortField>("samples");
@@ -183,6 +196,38 @@ export function VoicesView({ isMac }: Props) {
       showToast("Образец вашего голоса удалён", "success");
     },
     onError: (err) => setOwnerErr(String(err)),
+  });
+
+  const deriveOwnerMut = useMutation({
+    mutationFn: () => api.deriveOwnerVoice(),
+    onSuccess: () => {
+      setOwnerErr(null);
+      qc.invalidateQueries({ queryKey: ["owner-voice"] });
+      showToast("Образец вашего голоса извлечён из записей", "success");
+    },
+    onError: (err) => setOwnerErr(String(err)),
+  });
+
+  const setAvatarMut = useMutation({
+    mutationFn: (name: string) => api.pickAndSetVoiceAvatar(name),
+    onSuccess: (changed) => {
+      if (changed) {
+        setAvatarRev((r) => r + 1);
+        qc.invalidateQueries({ queryKey: ["voices"] });
+        showToast("Фотография обновлена", "success");
+      }
+    },
+    onError: (err) => setCardError(String(err)),
+  });
+
+  const deleteAvatarMut = useMutation({
+    mutationFn: (name: string) => api.deleteVoiceAvatar(name),
+    onSuccess: () => {
+      setAvatarRev((r) => r + 1);
+      qc.invalidateQueries({ queryKey: ["voices"] });
+      showToast("Фотография удалена", "success");
+    },
+    onError: (err) => setCardError(String(err)),
   });
 
   const renameMut = useMutation({
@@ -438,6 +483,27 @@ export function VoicesView({ isMac }: Props) {
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={deriveOwnerMut.isPending}
+                      className="h-8 gap-1.5 rounded-lg px-3 text-xs"
+                      onClick={() => deriveOwnerMut.mutate()}
+                    >
+                      {deriveOwnerMut.isPending ? (
+                        <Spinner size="sm" className="h-3.5 w-3.5" />
+                      ) : (
+                        <Sparkles className="h-3.5 w-3.5 text-accent" />
+                      )}
+                      Из прошлых записей
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    Собрать эталон вашего голоса автоматически из дорожки микрофона в прошлых встречах
+                  </TooltipContent>
+                </Tooltip>
                 <Button
                   size="sm"
                   variant={ownerEnrolled ? "outline" : "default"}
@@ -562,13 +628,21 @@ export function VoicesView({ isMac }: Props) {
                         >
                           <td className="px-4 py-2.5">
                             <div className="flex items-center gap-2.5">
-                              <span
-                                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${speakerBadgeClass(
-                                  v.name,
-                                )}`}
-                              >
-                                {v.name.slice(0, 1).toUpperCase()}
-                              </span>
+                              {v.has_avatar && mediaPort > 0 ? (
+                                <img
+                                  src={voiceAvatarUrl(mediaPort, mediaToken, v.name, avatarRev)}
+                                  alt={v.name}
+                                  className="h-8 w-8 shrink-0 rounded-full object-cover ring-1 ring-border/60"
+                                />
+                              ) : (
+                                <span
+                                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-semibold ${speakerBadgeClass(
+                                    v.name,
+                                  )}`}
+                                >
+                                  {v.name.slice(0, 1).toUpperCase()}
+                                </span>
+                              )}
                               <span className="truncate font-medium text-foreground">
                                 {v.name}
                               </span>
@@ -651,13 +725,22 @@ export function VoicesView({ isMac }: Props) {
           person={selectedPerson}
           others={voices.filter((v) => v.name !== selectedPerson.name)}
           recordings={personRecordings}
+          mediaPort={mediaPort}
+          mediaToken={mediaToken}
+          avatarRev={avatarRev}
           width={paneWidth}
           resizing={resizingPane}
           onStartResize={() => setResizingPane(true)}
           focusNameSignal={focusNameSignal}
           focusMergeSignal={focusMergeSignal}
           error={cardError}
-          busy={renameMut.isPending || roleMut.isPending || mergeMut.isPending}
+          busy={
+            renameMut.isPending ||
+            roleMut.isPending ||
+            mergeMut.isPending ||
+            setAvatarMut.isPending ||
+            deleteAvatarMut.isPending
+          }
           onClose={() => setSelectedName(null)}
           onRename={(newName) =>
             renameMut.mutate({ oldName: selectedPerson.name, newName })
@@ -665,6 +748,8 @@ export function VoicesView({ isMac }: Props) {
           onSaveRole={(role) =>
             roleMut.mutate({ name: selectedPerson.name, role })
           }
+          onPickAvatar={() => setAvatarMut.mutate(selectedPerson.name)}
+          onDeleteAvatar={() => deleteAvatarMut.mutate(selectedPerson.name)}
           onMergeRequest={(to) =>
             setMergeConfirm({ from: selectedPerson.name, to })
           }
@@ -733,6 +818,9 @@ interface PersonDetailPaneProps {
     started_at: string;
     duration_s: number;
   }[];
+  mediaPort: number;
+  mediaToken: string;
+  avatarRev: number;
   width: number;
   resizing: boolean;
   onStartResize: () => void;
@@ -743,6 +831,8 @@ interface PersonDetailPaneProps {
   onClose: () => void;
   onRename: (newName: string) => void;
   onSaveRole: (role: string) => void;
+  onPickAvatar: () => void;
+  onDeleteAvatar: () => void;
   onMergeRequest: (targetName: string) => void;
   onDeleteRequest: () => void;
   onOpenRecording: (id: string) => void;
@@ -753,6 +843,9 @@ function PersonDetailPane({
   person,
   others,
   recordings,
+  mediaPort,
+  mediaToken,
+  avatarRev,
   width,
   resizing,
   onStartResize,
@@ -763,6 +856,8 @@ function PersonDetailPane({
   onClose,
   onRename,
   onSaveRole,
+  onPickAvatar,
+  onDeleteAvatar,
   onMergeRequest,
   onDeleteRequest,
   onOpenRecording,
@@ -773,19 +868,58 @@ function PersonDetailPane({
   const [roleSaved, setRoleSaved] = useState(false);
   const [showAllMeetings, setShowAllMeetings] = useState(false);
   const [mergeSelectKey, setMergeSelectKey] = useState(0);
+  const [playingSample, setPlayingSample] = useState(false);
+  const [sampleErr, setSampleErr] = useState<string | null>(null);
+  const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
   const nameRef = useRef<HTMLInputElement>(null);
   const mergeBoxRef = useRef<HTMLDivElement>(null);
   const nameCancelledRef = useRef(false);
   const roleCancelledRef = useRef(false);
+
+  const stopSample = () => {
+    if (sampleAudioRef.current) {
+      sampleAudioRef.current.pause();
+      sampleAudioRef.current.src = "";
+      sampleAudioRef.current = null;
+    }
+    setPlayingSample(false);
+  };
 
   useEffect(() => {
     setNameDraft(person.name);
     setRoleDraft(person.role ?? "");
     setRoleSaved(false);
     setShowAllMeetings(false);
+    setSampleErr(null);
+    stopSample();
     nameCancelledRef.current = false;
     roleCancelledRef.current = false;
+    return () => stopSample();
   }, [person.name, person.role]);
+
+  const toggleSamplePlayback = () => {
+    if (playingSample) {
+      stopSample();
+      return;
+    }
+    if (mediaPort <= 0) {
+      setSampleErr("Прослушивание доступно в настольном приложении");
+      return;
+    }
+    setSampleErr(null);
+    const audio = new Audio(voiceSampleUrl(mediaPort, mediaToken, person.name));
+    sampleAudioRef.current = audio;
+    setPlayingSample(true);
+    audio.onended = () => setPlayingSample(false);
+    audio.onerror = () => {
+      setPlayingSample(false);
+      setSampleErr("Не удалось найти чистый фрагмент речи в записях");
+    };
+    audio.play().catch(() => {
+      setPlayingSample(false);
+      setSampleErr("Не удалось воспроизвести образец голоса");
+    });
+  };
 
   useEffect(() => {
     if (focusNameSignal > 0) {
@@ -863,13 +997,37 @@ function PersonDetailPane({
 
       {/* Шапка панели */}
       <div className="flex items-start gap-3 border-b border-separator/70 px-4 py-4">
-        <span
-          className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-sm font-semibold ${speakerBadgeClass(
-            person.name,
-          )}`}
-        >
-          {person.name.slice(0, 1).toUpperCase()}
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={onPickAvatar}
+              aria-label="Сменить фото"
+              className="group relative flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-full ring-1 ring-border/60 transition-opacity hover:opacity-90"
+            >
+              {person.has_avatar && mediaPort > 0 ? (
+                <img
+                  src={voiceAvatarUrl(mediaPort, mediaToken, person.name, avatarRev)}
+                  alt={person.name}
+                  className="h-full w-full object-cover"
+                />
+              ) : (
+                <span
+                  className={`flex h-full w-full items-center justify-center text-sm font-semibold ${speakerBadgeClass(
+                    person.name,
+                  )}`}
+                >
+                  {person.name.slice(0, 1).toUpperCase()}
+                </span>
+              )}
+              <span className="absolute inset-0 flex items-center justify-center bg-black/45 text-white opacity-0 transition-opacity group-hover:opacity-100">
+                <Camera className="h-3.5 w-3.5" />
+              </span>
+            </button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Загрузить фото (PNG, JPG или WebP)</TooltipContent>
+        </Tooltip>
         <div className="min-w-0 flex-1">
           <input
             ref={nameRef}
@@ -919,6 +1077,53 @@ function PersonDetailPane({
 
       {/* Тело панели */}
       <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4">
+        {/* Прослушивание образца голоса и управление фото */}
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            size="sm"
+            variant={playingSample ? "default" : "secondary"}
+            disabled={recordings.length === 0}
+            onClick={toggleSamplePlayback}
+            className="h-7.5 gap-1.5 rounded-lg px-2.5 text-xs"
+          >
+            {playingSample ? (
+              <>
+                <Square className="h-3 w-3 fill-current" />
+                Остановить
+              </>
+            ) : (
+              <>
+                <Play className="h-3 w-3 fill-current" />
+                Прослушать голос
+              </>
+            )}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            disabled={busy}
+            onClick={onPickAvatar}
+            className="h-7.5 gap-1.5 rounded-lg px-2.5 text-xs text-muted hover:text-foreground"
+          >
+            <Camera className="h-3 w-3" />
+            {person.has_avatar ? "Сменить фото" : "Добавить фото"}
+          </Button>
+          {person.has_avatar && (
+            <Button
+              size="sm"
+              variant="ghost"
+              disabled={busy}
+              onClick={onDeleteAvatar}
+              className="h-7.5 rounded-lg px-2 text-xs text-muted hover:text-danger"
+            >
+              Убрать фото
+            </Button>
+          )}
+        </div>
+        {sampleErr && (
+          <p className="text-[11px] text-amber-600 dark:text-amber-400">{sampleErr}</p>
+        )}
+
         {/* Поле «Кто это» */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">

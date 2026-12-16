@@ -418,7 +418,42 @@ fn join_word_texts(words: &[WordTiming]) -> String {
         .join(" ")
 }
 
-/// Записать `transcript.json`, `words.json` и (если есть спикеры) `<date>_speakers.json` атомарно.
+/// Отрендерить расшифровку в Markdown (`<date>_transcript.md`), совместимый с 0.6.8 и внешними скиллами.
+pub fn render_transcript_markdown(title: &str, segments: &[Segment]) -> String {
+    let mut out = format!("# {title}\n\n");
+    for seg in segments {
+        let total = seg.start.max(0.0).floor() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        let s = total % 60;
+        let ts = if h > 0 {
+            format!("{h:02}:{m:02}:{s:02}")
+        } else {
+            format!("{m:02}:{s:02}")
+        };
+        out.push_str(&format!("**[{ts}] {}:** {}\n\n", seg.speaker, seg.text));
+    }
+    out
+}
+
+/// Записать `<YYYY-MM-DD>_transcript.md` атомарно рядом с `transcript.json`.
+pub fn write_transcript_markdown(
+    recording_dir: &Path,
+    segments: &[Segment],
+) -> io::Result<std::path::PathBuf> {
+    let folder_name = recording_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("meeting");
+    let date_prefix = folder_name.get(0..10).unwrap_or("meeting");
+    let title = format!("Встреча — {date_prefix}");
+    let md = render_transcript_markdown(&title, segments);
+    let md_path = recording_dir.join(format!("{date_prefix}_transcript.md"));
+    write_atomic(&md_path, md.as_bytes())?;
+    Ok(md_path)
+}
+
+/// Записать `transcript.json`, `words.json`, `<date>_transcript.md` и (если есть спикеры) `<date>_speakers.json` атомарно.
 pub fn write_transcript_outputs(
     recording_dir: &Path,
     items: &[AttributedSegment],
@@ -426,12 +461,28 @@ pub fn write_transcript_outputs(
     asr_preset: &str,
     phase: Option<&str>,
 ) -> io::Result<()> {
+    write_transcript_outputs_with_meta(recording_dir, items, clusters, asr_preset, phase, None)
+}
+
+/// То же, что `write_transcript_outputs`, с сохранением отчёта `mic_split` в `transcript.json`.
+pub fn write_transcript_outputs_with_meta(
+    recording_dir: &Path,
+    items: &[AttributedSegment],
+    clusters: &[SpeakerCluster],
+    asr_preset: &str,
+    phase: Option<&str>,
+    mic_split: Option<serde_json::Value>,
+) -> io::Result<()> {
     let mut speakers_map = HashMap::new();
     for c in clusters {
         speakers_map.insert(c.label.clone(), c.display.clone());
     }
 
     let segments: Vec<Segment> = items.iter().map(|i| i.seg.clone()).collect();
+    let mut extra = serde_json::Map::new();
+    if let Some(ms) = mic_split {
+        extra.insert("mic_split".to_string(), ms);
+    }
     let transcript = Transcript {
         version: 1,
         title: None,
@@ -441,14 +492,14 @@ pub fn write_transcript_outputs(
         diarization: None,
         asr_note: None,
         speakers: speakers_map,
-        segments,
+        segments: segments.clone(),
         asr: Some(AsrInfo {
             backend: Some("sherpa-onnx".to_string()),
             device: Some("cpu".to_string()),
             model: Some(asr_preset.to_string()),
             extra: Default::default(),
         }),
-        extra: Default::default(),
+        extra,
     };
 
     let tr_bytes = serde_json::to_vec_pretty(&transcript)
@@ -471,6 +522,10 @@ pub fn write_transcript_outputs(
     let w_bytes = serde_json::to_vec(&words_json)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     write_atomic(&recording_dir.join("words.json"), &w_bytes)?;
+
+    if phase.is_none() {
+        let _ = write_transcript_markdown(recording_dir, &segments);
+    }
 
     if !clusters.is_empty() && phase.is_none() {
         let folder_name = recording_dir

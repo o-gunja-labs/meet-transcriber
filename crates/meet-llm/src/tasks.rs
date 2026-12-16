@@ -147,19 +147,56 @@ const SUMMARY_FINAL_SYSTEM: &str = concat!(
     "## Ключевые темы\n(краткий разбор обсуждения по темам с таймкодами [MM:SS])"
 );
 
+/// Загрузить объединённый глоссарий для LLM из `<data_dir>/glossary.txt` и `<data_dir>/hotwords.txt`.
+pub fn load_lexicon_for_llm(data_dir: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Ok(raw) = fs::read_to_string(data_dir.join("glossary.txt")) {
+        let cleaned = raw.trim();
+        if !cleaned.is_empty() {
+            let truncated: String = cleaned.chars().take(2500).collect();
+            parts.push(format!("Глоссарий команды (glossary.txt):\n{truncated}"));
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(data_dir.join("hotwords.txt")) {
+        let terms: Vec<&str> = raw
+            .lines()
+            .filter_map(|l| {
+                let t = l.split('#').next().unwrap_or("").trim();
+                (!t.is_empty()).then_some(t)
+            })
+            .collect();
+        if !terms.is_empty() {
+            let joined: String = terms.join(", ").chars().take(1000).collect();
+            parts.push(format!("Термины и имена (hotwords.txt):\n{joined}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n\n"))
+    }
+}
+
 /// 1. Сформировать структурированные итоги встречи (`summary.md`).
 ///
 /// Для длинных встреч (>160K символов) автоматически используется двухэтапный map-reduce по блокам ~80K символов.
 pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmError> {
     let tr = load_transcript(folder)?;
+    let lexicon = load_lexicon_for_llm(&meet_core::AppPaths::discover().data_dir)
+        .map(|g| format!("{g}\n\n"))
+        .unwrap_or_default();
 
     let final_md = if total_transcript_chars(&tr) <= MAX_PROMPT_CHARS {
         let body = format_transcript_for_llm(&tr, MAX_PROMPT_CHARS);
         let req = LlmRequest {
             system: SUMMARY_FINAL_SYSTEM.to_string(),
-            prompt: format!("Расшифровка встречи:\n\n{}", wrap_transcript_fence(&body)),
+            prompt: format!(
+                "{lexicon}Расшифровка встречи:\n\n{}",
+                wrap_transcript_fence(&body)
+            ),
             json_only: false,
             allow_mcp: false,
+            ..Default::default()
         };
         let resp = complete(cfg, &req)?;
         strip_think_blocks(&resp.text).trim().to_string()
@@ -178,7 +215,7 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
             let req = LlmRequest {
                 system: map_system.clone(),
                 prompt: format!(
-                    "Часть {} из {} (реплики #{}–#{}):\n\n{}",
+                    "{lexicon}Часть {} из {} (реплики #{}–#{}):\n\n{}",
                     i + 1,
                     total_chunks,
                     start,
@@ -187,6 +224,7 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
                 ),
                 json_only: false,
                 allow_mcp: false,
+                ..Default::default()
             };
             let resp = complete(cfg, &req)?;
             let clean = strip_think_blocks(&resp.text).trim().to_string();
@@ -197,12 +235,13 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
         let reduce_req = LlmRequest {
             system: SUMMARY_FINAL_SYSTEM.to_string(),
             prompt: format!(
-                "Ниже приведены промежуточные выжимки по частям длинной встречи. \
+                "{lexicon}Ниже приведены промежуточные выжимки по частям длинной встречи. \
                  Объедини их в единые связные структурированные итоги без повторов, сохранив все решения, задачи и таймкоды [MM:SS]:\n\n{}",
                 wrap_transcript_fence(&combined)
             ),
             json_only: false,
             allow_mcp: false,
+            ..Default::default()
         };
         let resp = complete(cfg, &reduce_req)?;
         strip_think_blocks(&resp.text).trim().to_string()
@@ -437,17 +476,21 @@ const ANALYSIS_SYSTEM: &str = concat!(
 pub fn generate_analysis(folder: &Path, cfg: &LlmConfig) -> Result<Analysis, LlmError> {
     let tr = load_transcript(folder)?;
     let seg_count = tr.segments.len();
+    let lexicon = load_lexicon_for_llm(&meet_core::AppPaths::discover().data_dir)
+        .map(|g| format!("{g}\n\n"))
+        .unwrap_or_default();
 
     let (merged, model_used) = if total_transcript_chars(&tr) <= MAX_PROMPT_CHARS {
         let body = format_transcript_for_llm(&tr, MAX_PROMPT_CHARS);
         let req = LlmRequest {
             system: ANALYSIS_SYSTEM.to_string(),
             prompt: format!(
-                "Всего реплик: {seg_count}.\n\nРасшифровка:\n\n{}",
+                "{lexicon}Всего реплик: {seg_count}.\n\nРасшифровка:\n\n{}",
                 wrap_transcript_fence(&body)
             ),
             json_only: true,
             allow_mcp: false,
+            ..Default::default()
         };
         let resp = complete(cfg, &req)?;
         let val = extract_json_block(&resp.text)?;
@@ -467,7 +510,7 @@ pub fn generate_analysis(folder: &Path, cfg: &LlmConfig) -> Result<Analysis, Llm
             let req = LlmRequest {
                 system: ANALYSIS_SYSTEM.to_string(),
                 prompt: format!(
-                    "Всего реплик во встрече: {seg_count}. Фрагмент {} из {} (реплики #{}–#{}).\n\nРасшифровка:\n\n{}",
+                    "{lexicon}Всего реплик во встрече: {seg_count}. Фрагмент {} из {} (реплики #{}–#{}).\n\nРасшифровка:\n\n{}",
                     w_idx + 1,
                     total_windows,
                     start,
@@ -476,6 +519,7 @@ pub fn generate_analysis(folder: &Path, cfg: &LlmConfig) -> Result<Analysis, Llm
                 ),
                 json_only: true,
                 allow_mcp: false,
+                ..Default::default()
             };
             let resp = complete(cfg, &req)?;
             last_model = resp.model.unwrap_or(resp.provider);
@@ -529,6 +573,7 @@ pub fn generate_title(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmError
         ),
         json_only: false,
         allow_mcp: false,
+        ..Default::default()
     };
 
     let resp = complete(cfg, &req)?;
@@ -579,11 +624,18 @@ pub fn preview_improve_transcript(
     }
 
     let body = format_transcript_for_llm(&tr, MAX_PROMPT_CHARS);
-    let gloss = glossary
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|g| format!("\nСловарь терминов и имён:\n{g}\n"))
-        .unwrap_or_default();
+    let auto_lexicon = load_lexicon_for_llm(&meet_core::AppPaths::discover().data_dir);
+    let gloss = match (
+        glossary.map(str::trim).filter(|s| !s.is_empty()),
+        auto_lexicon.as_deref(),
+    ) {
+        (Some(explicit), Some(auto)) if !auto.contains(explicit) => {
+            format!("\nСловарь терминов и имён:\n{explicit}\n\n{auto}\n")
+        }
+        (Some(explicit), _) => format!("\nСловарь терминов и имён:\n{explicit}\n"),
+        (None, Some(auto)) => format!("\n{auto}\n"),
+        (None, None) => String::new(),
+    };
 
     let scope_instruction = if scope == "all" {
         "Исправь искажённые термины, названия технологий, аббревиатуры, имена, а также явные ослышки и ошибки распознавания обычных слов."
@@ -603,6 +655,7 @@ pub fn preview_improve_transcript(
         ),
         json_only: true,
         allow_mcp: false,
+        ..Default::default()
     };
 
     let resp = complete(cfg, &req)?;

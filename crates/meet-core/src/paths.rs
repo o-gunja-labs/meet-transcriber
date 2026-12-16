@@ -62,6 +62,22 @@ impl AppPaths {
         self.data_dir.join("logs")
     }
 
+    pub fn hotwords_path(&self) -> PathBuf {
+        self.data_dir.join("hotwords.txt")
+    }
+
+    pub fn glossary_path(&self) -> PathBuf {
+        self.data_dir.join("glossary.txt")
+    }
+
+    pub fn api_token_path(&self) -> PathBuf {
+        self.data_dir.join("api.token")
+    }
+
+    pub fn daemon_json_path(&self) -> PathBuf {
+        self.data_dir.join("daemon.json")
+    }
+
     pub fn ensure_base_dirs(&self) -> io::Result<()> {
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(self.logs_dir())?;

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowRight,
   CheckCircle2,
@@ -11,13 +12,15 @@ import {
   Mic,
   ShieldCheck,
   Sparkles,
+  Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { Checkbox } from "./ui/checkbox";
 import { Spinner } from "./ui/spinner";
 import { Switch } from "./ui/switch";
-import { formatStorageBytes } from "./LegacyCleanupDialog";
+import { buildCleanupRows, formatStorageBytes } from "./LegacyCleanupDialog";
 import { api } from "../lib/ipc";
 import { useJobsStore } from "../lib/jobsStore";
 import type {
@@ -35,7 +38,7 @@ interface Props {
   voicesCount: number;
   legacyReport: LegacyCleanupReport | null;
   cleaningLegacy: boolean;
-  onCleanLegacy: () => void;
+  onCleanLegacy: (selectedIds: string[]) => void;
   onPatchSettings: (patch: Record<string, unknown>) => void;
   onOpenChange: (open: boolean) => void;
   onComplete: () => void;
@@ -150,28 +153,47 @@ export function UpgradeWizardDialog({
     (d) => d.stage !== "done",
   );
 
-  const legacyRows = useMemo(() => {
-    if (!legacyReport) return [];
-    const major: { key: string; label: string; bytes: number }[] = [];
-    let miscBytes = 0;
-    let miscCount = 0;
-    for (const item of legacyReport.items) {
-      if (item.is_dir || item.bytes >= 1024 * 1024) {
-        major.push({ key: item.path, label: item.label, bytes: item.bytes });
-      } else {
-        miscBytes += item.bytes;
-        miscCount += 1;
-      }
-    }
-    if (miscCount > 0) {
-      major.push({
-        key: "misc-files",
-        label: `Служебные файлы 0.6.x (${miscCount} шт.)`,
-        bytes: miscBytes,
-      });
-    }
-    return major;
-  }, [legacyReport]);
+  const legacyRows = useMemo(() => buildCleanupRows(legacyReport), [legacyReport]);
+  const [checkedLegacyKeys, setCheckedLegacyKeys] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!open) return;
+    setCheckedLegacyKeys(
+      new Set(legacyRows.filter((r) => r.defaultSelected).map((r) => r.key)),
+    );
+  }, [open, legacyRows]);
+
+  const toggleLegacyKey = (key: string) => {
+    setCheckedLegacyKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const selectedLegacyBytes = useMemo(
+    () =>
+      legacyRows
+        .filter((r) => checkedLegacyKeys.has(r.key))
+        .reduce((acc, r) => acc + r.bytes, 0),
+    [legacyRows, checkedLegacyKeys],
+  );
+
+  const selectedLegacyIds = useMemo(
+    () => legacyRows.filter((r) => checkedLegacyKeys.has(r.key)).flatMap((r) => r.ids),
+    [legacyRows, checkedLegacyKeys],
+  );
+
+  const cliStatusQ = useQuery({
+    queryKey: ["cli-status"],
+    queryFn: api.getCliStatus,
+    enabled: open && step === 2,
+  });
+  const installCliMut = useMutation({
+    mutationFn: () => api.installCliInPath(),
+    onSuccess: (st) => qc.setQueryData(["cli-status"], st),
+  });
 
   const hasLegacyFiles = Boolean(legacyReport && legacyReport.total_bytes > 0);
 
@@ -439,21 +461,72 @@ export function UpgradeWizardDialog({
 
                 {hasLegacyFiles && legacyReport ? (
                   <>
-                    <div className="max-h-48 space-y-1.5 overflow-y-auto rounded-2xl border border-border/70 bg-surface-secondary/45 p-3">
-                      {legacyRows.map((row) => (
-                        <div
-                          key={row.key}
-                          className="flex items-center justify-between gap-3 rounded-xl bg-surface/85 px-3 py-2 text-xs"
-                        >
-                          <span className="truncate font-medium text-foreground">
-                            {row.label}
-                          </span>
-                          <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
-                            {formatStorageBytes(row.bytes)}
-                          </span>
-                        </div>
-                      ))}
+                    <div className="max-h-52 space-y-1.5 overflow-y-auto rounded-2xl border border-border/70 bg-surface-secondary/45 p-3">
+                      {legacyRows.map((row) => {
+                        const checked = checkedLegacyKeys.has(row.key);
+                        return (
+                          <label
+                            key={row.key}
+                            className="flex cursor-pointer items-start gap-2.5 rounded-xl bg-surface/85 px-3 py-2 text-xs transition-colors hover:bg-surface"
+                          >
+                            <Checkbox
+                              checked={checked}
+                              disabled={cleaningLegacy}
+                              onCheckedChange={() => toggleLegacyKey(row.key)}
+                              className="mt-0.5"
+                            />
+                            <div className="min-w-0 flex-1">
+                              <div className="truncate font-medium text-foreground">
+                                {row.label}
+                              </div>
+                              {row.detail && (
+                                <div className="mt-0.5 truncate font-mono text-[10.5px] text-muted">
+                                  {row.detail}
+                                </div>
+                              )}
+                              {row.warning && (
+                                <div className="mt-1.5 flex items-start gap-1.5 rounded-lg bg-amber-500/10 px-2 py-1 text-[11px] leading-snug text-amber-700 dark:text-amber-400">
+                                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                                  <span>{row.warning}</span>
+                                </div>
+                              )}
+                            </div>
+                            <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                              {formatStorageBytes(row.bytes)}
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
+
+                    {cliStatusQ.data?.bundled_path && (
+                      <div className="flex items-center justify-between gap-3 rounded-2xl border border-border/70 bg-surface-secondary/35 px-3.5 py-2.5 text-xs">
+                        <div className="min-w-0">
+                          <div className="font-medium text-foreground">
+                            Встроенный CLI `meet` 1.0
+                          </div>
+                          <div className="text-[11px] text-muted">
+                            {cliStatusQ.data.in_path
+                              ? `Уже доступен в PATH (${cliStatusQ.data.installed_path})`
+                              : "Заменяет старый engine/.../meet для скриптов и агентских скиллов"}
+                          </div>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant={cliStatusQ.data.in_path ? "outline" : "secondary"}
+                          disabled={installCliMut.isPending}
+                          onClick={() => installCliMut.mutate()}
+                          className="h-7 shrink-0 gap-1.5 rounded-lg px-2.5 text-xs"
+                        >
+                          {installCliMut.isPending ? (
+                            <Spinner size="sm" className="h-3 w-3" />
+                          ) : (
+                            <Terminal className="h-3 w-3" />
+                          )}
+                          {cliStatusQ.data.in_path ? "Обновить" : "Установить в PATH"}
+                        </Button>
+                      </div>
+                    )}
 
                     <div className="flex items-start gap-2.5 rounded-2xl border border-emerald-500/25 bg-emerald-500/10 px-3.5 py-2.5 text-[11.5px] leading-relaxed text-emerald-700 dark:text-emerald-400">
                       <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0" />
@@ -465,16 +538,16 @@ export function UpgradeWizardDialog({
 
                     <div className="flex items-center justify-between gap-3 rounded-2xl border border-border/70 bg-surface-secondary/35 px-4 py-3">
                       <div className="text-xs text-muted">
-                        Освободится на диске:{" "}
+                        Выбрано к удалению:{" "}
                         <strong className="font-mono text-foreground">
-                          {formatStorageBytes(legacyReport.total_bytes)}
+                          {formatStorageBytes(selectedLegacyBytes)}
                         </strong>
                       </div>
                       <Button
                         size="sm"
                         variant="destructive"
-                        disabled={cleaningLegacy}
-                        onClick={onCleanLegacy}
+                        disabled={cleaningLegacy || selectedLegacyIds.length === 0}
+                        onClick={() => onCleanLegacy(selectedLegacyIds)}
                         className="h-8 gap-1.5 rounded-xl px-3.5 text-xs"
                       >
                         {cleaningLegacy ? (
@@ -485,7 +558,7 @@ export function UpgradeWizardDialog({
                         ) : (
                           <>
                             <Trash2 className="h-3.5 w-3.5" />
-                            Очистить ({formatStorageBytes(legacyReport.total_bytes)})
+                            Очистить выбранное ({formatStorageBytes(selectedLegacyBytes)})
                           </>
                         )}
                       </Button>

@@ -80,6 +80,8 @@ pub async fn start_media_server(store: Arc<Store>) -> Result<MediaServer, std::i
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any);
     let app = Router::new()
         .route("/audio/{id}", get(serve_audio))
+        .route("/voice-avatar/{name}", get(serve_voice_avatar))
+        .route("/voice-sample/{name}", get(serve_voice_sample))
         .layer(cors)
         .with_state(state);
 
@@ -122,7 +124,9 @@ async fn serve_audio(
         "opus" | "ogg" => "audio/ogg",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
-        "m4a" => "audio/mp4",
+        "m4a" | "mp4" => "audio/mp4",
+        "mov" => "video/quicktime",
+        "mkv" => "video/x-matroska",
         "flac" => "audio/flac",
         _ => "application/octet-stream",
     };
@@ -133,11 +137,219 @@ async fn serve_audio(
     }
 }
 
-/// Подготовить аудиофайл, который WKWebView (macOS) и WebView2 (Windows) гарантированно играют
-/// с точным позиционированием до миллисекунды:
-/// - Для `track=both` при наличии `sys.opus` и `mic.opus` сводит обе дорожки в 24 кГц WAV с выравниванием микрофона;
-/// - Для одиночных `.opus` декодирует в 24 кГц WAV (WKWebView на macOS искажает время Ogg/Opus);
-/// - Для `.wav`/`.mp3`/`.m4a`/`.webm` отдаёт исходный файл напрямую.
+#[derive(Deserialize)]
+struct TokenQuery {
+    token: String,
+}
+
+async fn serve_voice_avatar(
+    State(state): State<MediaState>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<TokenQuery>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    if query.token != state.token {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let Some(path) = state.store.voice_avatar_path(&name) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    let svc = ServeFile::new_with_mime(path, &mime.parse().unwrap());
+    match tower::ServiceExt::oneshot(svc, req).await {
+        Ok(mut res) => {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("no-cache"),
+            );
+            res.into_response()
+        }
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn serve_voice_sample(
+    State(state): State<MediaState>,
+    AxumPath(name): AxumPath<String>,
+    Query(query): Query<TokenQuery>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    if query.token != state.token {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let store = state.store.clone();
+    let cache_dir = state.cache_dir.clone();
+    let speaker_name = name.clone();
+    let resolved = tokio::task::spawn_blocking(move || {
+        prepare_voice_sample_wav(&store, &cache_dir, &speaker_name)
+    })
+    .await;
+
+    let path = match resolved {
+        Ok(Ok(p)) => p,
+        _ => return StatusCode::NOT_FOUND.into_response(),
+    };
+    let svc = ServeFile::new_with_mime(path, &"audio/wav".parse().unwrap());
+    match tower::ServiceExt::oneshot(svc, req).await {
+        Ok(res) => res.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Вырезать короткий чистый образец голоса спикера (2–7 с, 16 кГц WAV) из библиотеки для прослушивания.
+fn prepare_voice_sample_wav(
+    store: &Store,
+    cache_dir: &Path,
+    speaker_name: &str,
+) -> Result<PathBuf, String> {
+    let list = store
+        .list_recordings(&meet_core::LibraryQuery {
+            speaker: Some(speaker_name.to_string()),
+            limit: Some(15),
+            ..Default::default()
+        })
+        .map_err(|e| e.to_string())?;
+
+    let mut chosen: Option<(String, PathBuf, String, f64, f64)> = None;
+    let mut best_score = f64::NEG_INFINITY;
+
+    for rec in list {
+        let Ok(detail) = store.get_recording_detail(&rec.id) else {
+            continue;
+        };
+        let Ok(dir) = store.recording_dir(&rec.id) else {
+            continue;
+        };
+        let Some(tr) = detail.transcript else {
+            continue;
+        };
+        for seg in tr.segments {
+            if seg.speaker != speaker_name {
+                continue;
+            }
+            let dur = (seg.end - seg.start).max(0.0);
+            if dur < 1.0 {
+                continue;
+            }
+            let clean_bonus = if seg.overlap { 0.0 } else { 10.0 };
+            // Идеальная длительность образца — около 4–5 секунд
+            let dur_score = 6.0 - (dur.min(8.0) - 4.5).abs();
+            let score = clean_bonus + dur_score;
+            if score > best_score {
+                let track = seg.track.unwrap_or_else(|| "sys".into());
+                let audio = resolve_track_audio_file(&dir, &track);
+                if let Some(audio_path) = audio {
+                    best_score = score;
+                    chosen = Some((rec.id.clone(), audio_path, track, seg.start, seg.end));
+                }
+            }
+        }
+        if best_score >= 15.0 {
+            break;
+        }
+    }
+
+    let (rec_id, audio_path, track, start, end) =
+        chosen.ok_or_else(|| "Не найден подходящий фрагмент речи для прослушивания".to_string())?;
+
+    let clip_end = end.min(start + 7.0).max(start + 1.0);
+    let safe_id: String = rec_id
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    let cache_path = cache_dir.join(format!(
+        "vsample_{safe_id}_{track}_{}_{}.wav",
+        (start * 100.0) as u64,
+        (clip_end * 100.0) as u64
+    ));
+    let lock = cache_lock_for(&cache_path);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if cache_path.is_file() {
+        return Ok(cache_path);
+    }
+
+    let pcm = meet_ml::audio::decode_to_mono_16k(&audio_path).map_err(|e| e.to_string())?;
+    let i0 = ((start * 16_000.0).round() as usize).min(pcm.len());
+    let i1 = ((clip_end * 16_000.0).round() as usize).min(pcm.len());
+    if i1 <= i0 + 1600 {
+        return Err("Аудиофрагмент оказался слишком коротким".into());
+    }
+
+    let tmp_path = cache_path.with_extension("wav.tmp");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&tmp_path, spec).map_err(|e| e.to_string())?;
+    for &s in &pcm[i0..i1] {
+        let clamped = (s * 32767.0).clamp(-32768.0, 32767.0) as i16;
+        writer.write_sample(clamped).map_err(|e| e.to_string())?;
+    }
+    writer.finalize().map_err(|e| e.to_string())?;
+    fs::rename(&tmp_path, &cache_path).map_err(|e| e.to_string())?;
+    Ok(cache_path)
+}
+
+fn resolve_track_audio_file(dir: &Path, track: &str) -> Option<PathBuf> {
+    let primary = if track == "mic" {
+        dir.join("mic.opus")
+    } else {
+        dir.join("sys.opus")
+    };
+    if primary.is_file() {
+        return Some(primary);
+    }
+    for cand in ["sys.opus", "mic.opus", "sys.wav", "mic.wav"] {
+        let p = dir.join(cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.file_stem().and_then(|s| s.to_str()) == Some("source") && p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Прочитать сдвиг дорожки микрофона относительно `sys` (для старых записей 0.6.x).
+fn read_mic_track_offset_s(dir: &Path) -> f64 {
+    if let Ok(raw) = fs::read_to_string(dir.join("transcript.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(off) = val.get("track_offset_applied_s").and_then(|v| v.as_f64()) {
+                if off.is_finite() && off.abs() <= 30.0 {
+                    return off;
+                }
+            }
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(dir.join("meta.json")) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(off) = val.get("track_offset").and_then(|v| v.as_f64()) {
+                if off.is_finite() && off.abs() <= 30.0 {
+                    return off;
+                }
+            }
+        }
+    }
+    0.0
+}
+
 fn prepare_playable_file(
     store: &Store,
     cache_dir: &Path,
@@ -147,19 +359,22 @@ fn prepare_playable_file(
     let dir = store.recording_dir(id).map_err(|e| e.to_string())?;
     let sys_opus = dir.join("sys.opus");
     let mic_opus = dir.join("mic.opus");
+    let mic_offset_s = read_mic_track_offset_s(&dir);
+    let off_ms = (mic_offset_s * 1000.0).round() as i64;
 
     if track == "both" && sys_opus.is_file() && mic_opus.is_file() {
         let key = format!(
-            "{}_both_{}_{}.wav",
+            "{}_both_{}_{}_off{}.wav",
             sanitize(id),
             file_stamp(&sys_opus),
-            file_stamp(&mic_opus)
+            file_stamp(&mic_opus),
+            off_ms
         );
         let out = cache_dir.join(key);
         if out.is_file() {
             return Ok(out);
         }
-        stream_mix_both_to_wav(&sys_opus, &mic_opus, &out)?;
+        stream_mix_both_to_wav(&sys_opus, &mic_opus, mic_offset_s, &out)?;
         prune_cache(cache_dir);
         return Ok(out);
     }
@@ -174,17 +389,20 @@ fn prepare_playable_file(
         .to_ascii_lowercase();
 
     if ext == "opus" || ext == "ogg" {
+        let apply_off = if track == "mic" { mic_offset_s } else { 0.0 };
+        let apply_off_ms = (apply_off * 1000.0).round() as i64;
         let key = format!(
-            "{}_{}_{}.wav",
+            "{}_{}_{}_off{}.wav",
             sanitize(id),
             sanitize(track),
-            file_stamp(&raw_path)
+            file_stamp(&raw_path),
+            apply_off_ms
         );
         let out = cache_dir.join(key);
         if out.is_file() {
             return Ok(out);
         }
-        if stream_single_opus_to_wav(&raw_path, &out).is_ok() {
+        if stream_single_opus_to_wav(&raw_path, apply_off, &out).is_ok() {
             prune_cache(cache_dir);
             return Ok(out);
         }
@@ -202,11 +420,17 @@ struct OpusMonoStream {
     max_frame: usize,
     decode_buf: Vec<f32>,
     pending: VecDeque<f32>,
+    prepend_silence: usize,
+    skip_samples: usize,
     eof: bool,
 }
 
 impl OpusMonoStream {
     fn open(path: &Path) -> Result<Self, String> {
+        Self::open_with_offset(path, 0.0)
+    }
+
+    fn open_with_offset(path: &Path, offset_s: f64) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let reader = OggOpusReader::new(BufReader::new(file)).map_err(|e| format!("{e:?}"))?;
         let head = reader.head().clone();
@@ -216,6 +440,12 @@ impl OpusMonoStream {
             .map_err(|e| format!("{e:?}"))?;
         let trim = Trim::new(&head, PLAYBACK_RATE, ch).map_err(|e| format!("{e:?}"))?;
         let max_frame = (PLAYBACK_RATE as usize / 1000) * 120;
+        let shift = (offset_s * PLAYBACK_RATE as f64).round() as isize;
+        let (prepend_silence, skip_samples) = if shift > 0 {
+            (shift as usize, 0)
+        } else {
+            (0, (-shift) as usize)
+        };
         Ok(Self {
             reader,
             decoder,
@@ -224,14 +454,25 @@ impl OpusMonoStream {
             max_frame,
             decode_buf: vec![0.0f32; max_frame * ch],
             pending: VecDeque::with_capacity(max_frame * 2),
+            prepend_silence,
+            skip_samples,
             eof: false,
         })
     }
 
     fn read_chunk(&mut self, dst: &mut Vec<f32>, max_samples: usize) -> Result<usize, String> {
         dst.clear();
+        while self.prepend_silence > 0 && dst.len() < max_samples {
+            let take = self.prepend_silence.min(max_samples - dst.len());
+            dst.resize(dst.len() + take, 0.0);
+            self.prepend_silence -= take;
+        }
         while dst.len() < max_samples {
             while let Some(s) = self.pending.pop_front() {
+                if self.skip_samples > 0 {
+                    self.skip_samples -= 1;
+                    continue;
+                }
                 dst.push(s);
                 if dst.len() >= max_samples {
                     return Ok(dst.len());
@@ -330,7 +571,12 @@ fn unique_tmp_path(out: &Path) -> PathBuf {
     out.with_file_name(format!("{name}.tmp.{}", uuid::Uuid::new_v4().simple()))
 }
 
-fn stream_mix_both_to_wav(sys_opus: &Path, mic_opus: &Path, out: &Path) -> Result<(), String> {
+fn stream_mix_both_to_wav(
+    sys_opus: &Path,
+    mic_opus: &Path,
+    mic_offset_s: f64,
+    out: &Path,
+) -> Result<(), String> {
     let lock = cache_lock_for(out);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if out.is_file() {
@@ -354,7 +600,7 @@ fn stream_mix_both_to_wav(sys_opus: &Path, mic_opus: &Path, out: &Path) -> Resul
     let tmp = unique_tmp_path(out);
     let write_res = (|| -> Result<(), String> {
         let mut sys_stream = OpusMonoStream::open(sys_opus)?;
-        let mut mic_stream = OpusMonoStream::open(mic_opus)?;
+        let mut mic_stream = OpusMonoStream::open_with_offset(mic_opus, mic_offset_s)?;
         let mut writer = hound::WavWriter::create(&tmp, wav_spec_24k()).map_err(|e| e.to_string())?;
         let mut sys_chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
         let mut mic_chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
@@ -385,7 +631,11 @@ fn stream_mix_both_to_wav(sys_opus: &Path, mic_opus: &Path, out: &Path) -> Resul
     write_res
 }
 
-fn stream_single_opus_to_wav(raw_path: &Path, out: &Path) -> Result<(), String> {
+fn stream_single_opus_to_wav(
+    raw_path: &Path,
+    offset_s: f64,
+    out: &Path,
+) -> Result<(), String> {
     let lock = cache_lock_for(out);
     let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if out.is_file() {
@@ -394,7 +644,7 @@ fn stream_single_opus_to_wav(raw_path: &Path, out: &Path) -> Result<(), String> 
 
     let tmp = unique_tmp_path(out);
     let write_res = (|| -> Result<(), String> {
-        let mut stream = OpusMonoStream::open(raw_path)?;
+        let mut stream = OpusMonoStream::open_with_offset(raw_path, offset_s)?;
         let mut writer = hound::WavWriter::create(&tmp, wav_spec_24k()).map_err(|e| e.to_string())?;
         let mut chunk = Vec::with_capacity(MIX_CHUNK_SAMPLES);
 

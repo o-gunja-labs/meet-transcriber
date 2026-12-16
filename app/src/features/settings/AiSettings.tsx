@@ -166,7 +166,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Глубина анализа</span>
-                <InfoTip text="Чем выше уровень, тем внимательнее ИИ разбирает встречу, но ответ занимает больше времени." />
+                <InfoTip text="Управляет уровнем рассуждений в Antigravity (agy) и моделях с поддержкой effort. Чем выше уровень, тем подробнее разбор, но ответ занимает больше времени." />
               </div>
               <div className="text-[11px] text-muted">
                 Баланс между скоростью и подробностью
@@ -215,6 +215,53 @@ export function AiSettings({ settings, onPatch }: Props) {
                 })
               }
               placeholder="http://127.0.0.1:11434/v1"
+              className="w-56 rounded-xl bg-surface px-2.5 py-1.5 font-mono text-[11px] outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
+            />
+          </div>
+
+          {(settings.llm.provider === "openai" || Boolean(settings.llm.openai_base_url)) && (
+            <div className="flex items-center justify-between gap-4 py-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>API-ключ сервера</span>
+                  <InfoTip text="Не обязателен для локальной Ollama. Можно также передать через переменную среды OPENAI_API_KEY или MEET_OPENAI_API_KEY." />
+                </div>
+                <div className="text-[11px] text-muted">
+                  Не попадает в резервные копии config.json
+                </div>
+              </div>
+              <input
+                type="password"
+                defaultValue={settings.llm.openai_api_key ?? ""}
+                onBlur={(e) =>
+                  onPatch({
+                    llm: { openai_api_key: e.target.value.trim() || null },
+                  })
+                }
+                placeholder="sk-… (опционально)"
+                className="w-56 rounded-xl bg-surface px-2.5 py-1.5 font-mono text-[11px] outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
+              />
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Прокси для ИИ</span>
+                <InfoTip text="Если оставить пустым, Meet сам подхватит системный прокси или переменные HTTPS_PROXY." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Например http://127.0.0.1:7890 или socks5://127.0.0.1:1080
+              </div>
+            </div>
+            <input
+              defaultValue={settings.llm.proxy ?? ""}
+              onBlur={(e) =>
+                onPatch({
+                  llm: { proxy: e.target.value.trim() || null },
+                })
+              }
+              placeholder="Авто (системный)"
               className="w-56 rounded-xl bg-surface px-2.5 py-1.5 font-mono text-[11px] outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
             />
           </div>
@@ -310,7 +357,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Самостоятельность ассистента</span>
-                <InfoTip text="«Только чтение» — только отвечает на вопросы; «С подтверждением» — спрашивает перед изменениями; «Авто» — действует сам." />
+                <InfoTip text="«Только чтение» — только отвечает на вопросы; «С подтверждением» — чтение, скиллы и поиск свободно, запись файлов и команды отключены; «Авто» — полный доступ к инструментам." />
               </div>
               <div className="text-[11px] text-muted">
                 Какие действия ассистент может делать без запроса

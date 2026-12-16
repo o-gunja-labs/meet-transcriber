@@ -2,7 +2,7 @@ import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
 export type AppSection = "recordings" | "voices" | "settings";
-export type CardTab = "transcript" | "summary" | "assistant";
+export type CardTab = "transcript" | "summary" | "assistant" | "agent";
 export type TrackMode = "both" | "sys" | "mic";
 export type PeriodFilter = "all" | "today" | "7d" | "30d";
 export type HasFilter = "summary" | "analysis" | "transcript" | "no_transcript" | "kb";

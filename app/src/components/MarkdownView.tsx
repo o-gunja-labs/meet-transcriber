@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { api } from "../lib/ipc";
 import { playClock } from "../lib/store";
 
 interface Props {
@@ -287,12 +288,17 @@ function renderInline(text: string, onSeek: (sec: number) => void): ReactNode[] 
 
     const linkMatch = part.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
     if (linkMatch) {
+      const url = linkMatch[2];
       return (
         <a
           key={idx}
-          href={linkMatch[2]}
+          href={url}
           target="_blank"
           rel="noreferrer"
+          onClick={(e) => {
+            e.preventDefault();
+            api.openPath(url).catch(() => window.open(url, "_blank"));
+          }}
           className="font-medium text-accent underline-offset-2 hover:underline"
         >
           {linkMatch[1]}

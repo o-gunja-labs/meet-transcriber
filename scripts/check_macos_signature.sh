@@ -26,6 +26,7 @@ RES_BINARIES=(
     "libonnxruntime.dylib"
     "libsherpa-onnx-c-api.dylib"
     "meet-audiotap"
+    "meet"
 )
 
 step "Подпись $APP"
@@ -36,8 +37,9 @@ DR="$(requirement "$APP")"
 echo "designated requirement: $DR"
 [[ -n "$DR" ]] || fail "codesign не показал designated requirement"
 
-step "Smoke-test meet-audiotap"
+step "Smoke-test meet-audiotap и meet CLI"
 "$APP/Contents/Resources/meet-audiotap" --self-test
+"$APP/Contents/Resources/meet" --help >/dev/null
 
 step "Info.plist разрешения"
 plutil -extract NSMicrophoneUsageDescription raw -o - "$APP/Contents/Info.plist" >/dev/null \

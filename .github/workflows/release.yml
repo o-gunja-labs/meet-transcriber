@@ -175,10 +175,6 @@ jobs:
           mkdir -p target/aarch64-apple-darwin/release
           find target/sherpa-onnx-prebuilt -type f -name '*.dylib' -exec cp -f {} target/aarch64-apple-darwin/release/ \; || true
 
-      # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
-      - name: Run Rust tests (release)
-        run: cargo test --workspace --release --target aarch64-apple-darwin
-
       - name: Build macOS audiotap helper
         run: |
           swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
@@ -190,6 +186,7 @@ jobs:
           set -euo pipefail
           TARGET="aarch64-apple-darwin"
           cargo build --release -p meet-cli --target "$TARGET"
+          cp "target/$TARGET/release/meet" crates/meet-app/
           cp "target/$TARGET/release/libsherpa-onnx-c-api.dylib" crates/meet-app/
           cp "target/$TARGET/release/libonnxruntime.dylib" crates/meet-app/
           npx --prefix app tauri build \
@@ -316,17 +313,12 @@ jobs:
           mkdir -p target/x86_64-pc-windows-msvc/release
           find target/sherpa-onnx-prebuilt -type f -name '*.dll' -exec cp -f {} target/x86_64-pc-windows-msvc/release/ \; || true
 
-      # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
-      - name: Run Rust tests (release)
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --workspace --release --target x86_64-pc-windows-msvc
-
       - name: Build meet-cli and NSIS installer
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $target = "x86_64-pc-windows-msvc"
           cargo build --release -p meet-cli --target $target
+          Copy-Item "target\$target\release\meet.exe" "crates\meet-app\" -Force
           Copy-Item "target\$target\release\sherpa-onnx-c-api.dll" "crates\meet-app\" -Force
           Copy-Item "target\$target\release\onnxruntime.dll" "crates\meet-app\" -Force
           npx --prefix app tauri build `

@@ -20,10 +20,11 @@ describe("WhatsNewDialog", () => {
       />,
     );
 
+    expect(screen.getByAltText("Meet")).toBeInTheDocument();
     expect(screen.getByText(/1\.0\.0-beta/)).toBeInTheDocument();
     expect(screen.getAllByText("~50×").length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("3.8×").length).toBeGreaterThanOrEqual(1);
-    expect(screen.getByText("до 10×")).toBeInTheDocument();
+    expect(screen.getAllByText("до 10×").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText("< 1 мс")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /^Настройки$/i }));

@@ -31,11 +31,12 @@ RES_BINARIES=(
     "libonnxruntime.dylib"
     "libsherpa-onnx-c-api.dylib"
     "meet-audiotap"
+    "meet"
 )
 for bin in "${RES_BINARIES[@]}"; do
     [[ -f "$APP/Contents/Resources/$bin" ]] || fail "нет ресурса в пакете: $APP/Contents/Resources/$bin"
 done
-chmod +x "$APP/Contents/Resources/meet-audiotap"
+chmod +x "$APP/Contents/Resources/meet-audiotap" "$APP/Contents/Resources/meet"
 
 HARDENED=false
 [[ "${MEET_HARDENED_RUNTIME:-}" == "1" ]] && HARDENED=true

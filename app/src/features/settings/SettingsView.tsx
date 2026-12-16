@@ -1,21 +1,26 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
 import { Button } from "../../components/ui/button";
+import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { InfoTip } from "../../components/ui/info-tip";
 import { Switch } from "../../components/ui/switch";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
+  Archive,
   AudioLines,
   Bot,
   Check,
   Cpu,
+  Download,
   ExternalLink,
   FolderOpen,
   FolderOutput,
   Palette,
   RefreshCw,
   Search,
+  Terminal,
   Trash2,
   Wrench,
 } from "lucide-react";
@@ -23,15 +28,20 @@ import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type {
+  BackupResult,
   BootstrapPayload,
+  KbRelocatePreview,
   LegacyCleanupReport,
   Settings,
   UpdateInfo,
+  UpdateInstallResult,
+  UpdateProgress,
 } from "../../lib/types";
 import { formatStorageBytes } from "../../components/LegacyCleanupDialog";
 import { AiSettings } from "./AiSettings";
 import { AudioSettings } from "./AudioSettings";
 import { CategoriesGroupsCard } from "./CategoriesGroupsCard";
+import { HooksCard } from "./HooksCard";
 import { RecognitionSettings } from "./RecognitionSettings";
 
 interface Props {
@@ -68,7 +78,7 @@ const SECTIONS: {
     id: "recognition",
     title: "Распознавание и голоса",
     icon: Cpu,
-    keywords: ["gigaam", "whisper", "onnx", "язык", "спикеры", "эхо", "голос", "мой голос", "словарь", "автозамены", "порог", "hotwords"],
+    keywords: ["gigaam", "whisper", "parakeet", "onnx", "язык", "спикеры", "комната", "микрофон", "эхо", "голос", "мой голос", "словарь", "глоссарий", "glossary", "автозамены", "порог", "hotwords"],
   },
   {
     id: "ai",
@@ -80,13 +90,13 @@ const SECTIONS: {
     id: "export",
     title: "Экспорт и интеграции",
     icon: FolderOutput,
-    keywords: ["obsidian", "база знаний", "шаблон", "jira", "субтитры", "аудио", "имена файлов", "категории", "группы"],
+    keywords: ["obsidian", "база знаний", "шаблон", "jira", "субтитры", "аудио", "имена файлов", "категории", "группы", "хук", "hooks", "команда", "автоматизация", "скрипт", "claude"],
   },
   {
     id: "system",
     title: "Система",
     icon: Wrench,
-    keywords: ["диагностика", "config.json", "api", "разработчик", "версия", "воркер", "обновления", "диск", "порт", "очистка", "движок", "0.6", "мусор"],
+    keywords: ["диагностика", "config.json", "api", "разработчик", "версия", "воркер", "обновления", "диск", "порт", "очистка", "движок", "0.6", "мусор", "cli", "path", "терминал", "meet", "бэкап", "резервная копия", "backup"],
   },
 ];
 
@@ -121,12 +131,90 @@ export function SettingsView({
   const setActive = useUiStore((s) => s.setSettingsSection);
   const [search, setSearch] = useState("");
   const [updateResult, setUpdateResult] = useState<UpdateInfo | null>(null);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const [updateInstallMsg, setUpdateInstallMsg] = useState<string | null>(null);
+  const [updateInstallErr, setUpdateInstallErr] = useState<string | null>(null);
   const [autostartError, setAutostartError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) {
+      return;
+    }
+    let unlisten: (() => void) | null = null;
+    void listen<UpdateProgress>("update:progress", (ev) => {
+      setUpdateProgress(ev.payload);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   const diagnosticsQ = useQuery({
     queryKey: ["diagnostics"],
     queryFn: api.getDiagnostics,
     enabled: active === "system",
+  });
+
+  const cliStatusQ = useQuery({
+    queryKey: ["cli-status"],
+    queryFn: api.getCliStatus,
+    enabled: active === "system",
+  });
+
+  const [cliError, setCliError] = useState<string | null>(null);
+  const installCliMut = useMutation({
+    mutationFn: () => api.installCliInPath(),
+    onSuccess: (st) => {
+      setCliError(null);
+      qc.setQueryData(["cli-status"], st);
+    },
+    onError: (err) => setCliError(String(err)),
+  });
+
+  const [backupResult, setBackupResult] = useState<BackupResult | null>(null);
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const backupMut = useMutation({
+    mutationFn: () => api.createBackup(),
+    onSuccess: (res) => {
+      setBackupError(null);
+      setBackupResult(res);
+    },
+    onError: (err) => setBackupError(String(err)),
+  });
+
+  const [relocatePreview, setRelocatePreview] = useState<KbRelocatePreview | null>(null);
+  const [relocateConfirmOpen, setRelocateConfirmOpen] = useState(false);
+  const [relocateStatus, setRelocateStatus] = useState<string | null>(null);
+  const previewRelocateMut = useMutation({
+    mutationFn: () => api.previewKbRelocate(),
+    onSuccess: (prev) => {
+      setRelocatePreview(prev);
+      if (prev.count === 0) {
+        setRelocateStatus("Все выгруженные встречи уже находятся по актуальным путям");
+      } else {
+        setRelocateStatus(null);
+        setRelocateConfirmOpen(true);
+      }
+    },
+    onError: (err) => setRelocateStatus(`Ошибка проверки: ${String(err)}`),
+  });
+  const runRelocateMut = useMutation({
+    mutationFn: () => api.runKbRelocate(),
+    onSuccess: (res) => {
+      setRelocateConfirmOpen(false);
+      setRelocateStatus(
+        res.errors.length > 0
+          ? `Перенесено: ${res.moved}, ошибок: ${res.errors.length}`
+          : `Перенесено папок встреч: ${res.moved}`,
+      );
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+    },
+    onError: (err) => {
+      setRelocateConfirmOpen(false);
+      setRelocateStatus(`Ошибка переноса: ${String(err)}`);
+    },
   });
 
   const autostartMut = useMutation({
@@ -144,7 +232,11 @@ export function SettingsView({
       trackActivity({ id: "check-updates", label: "Проверяю обновления" }, () =>
         api.checkForUpdates(),
       ),
-    onSuccess: (info) => setUpdateResult(info),
+    onSuccess: (info) => {
+      setUpdateResult(info);
+      setUpdateInstallMsg(null);
+      setUpdateInstallErr(null);
+    },
     onError: (err) =>
       setUpdateResult({
         current: bootstrap.version,
@@ -154,6 +246,34 @@ export function SettingsView({
         notes: null,
         error: String(err),
       }),
+  });
+
+  const installUpdateMut = useMutation<UpdateInstallResult, unknown, UpdateInfo>({
+    mutationFn: (info) => {
+      if (!info.asset_url || !info.asset_name) {
+        throw new Error("В этом релизе нет готового установщика для вашей системы");
+      }
+      setUpdateInstallErr(null);
+      setUpdateInstallMsg(null);
+      setUpdateProgress({ stage: "downloading", downloaded_bytes: 0, total_bytes: info.asset_size ?? 0 });
+      return trackActivity(
+        { id: "install-update", label: `Загружаю Meet ${info.latest ?? ""}`.trim() },
+        () =>
+          api.downloadAndInstallUpdate(
+            info.asset_url!,
+            info.asset_name!,
+            info.checksums_url ?? null,
+          ),
+      );
+    },
+    onSuccess: (res) => {
+      setUpdateProgress(null);
+      setUpdateInstallMsg(res.message);
+    },
+    onError: (err) => {
+      setUpdateProgress(null);
+      setUpdateInstallErr(String(err));
+    },
   });
 
   async function pickAndPatchFolder(
@@ -500,6 +620,18 @@ export function SettingsView({
                     onCheckedChange={(v) => onPatch({ export: { auto_export: v } })}
                   />
                 </SettingRow>
+                <SettingRow label="Включать файл итогов">
+                  <Switch
+                    checked={settings.export.include_summary ?? true}
+                    onCheckedChange={(v) => onPatch({ export: { include_summary: v } })}
+                  />
+                </SettingRow>
+                <SettingRow label="Включать файл транскрипта">
+                  <Switch
+                    checked={settings.export.include_transcript ?? true}
+                    onCheckedChange={(v) => onPatch({ export: { include_transcript: v } })}
+                  />
+                </SettingRow>
                 <SettingRow label="Добавлять субтитры (Транскрипт.srt)">
                   <Switch
                     checked={settings.export.include_srt}
@@ -515,6 +647,30 @@ export function SettingsView({
                     onCheckedChange={(v) => onPatch({ export: { include_audio: v } })}
                   />
                 </SettingRow>
+                {settings.export.meetings_dir && (
+                  <SettingRow
+                    label="Перенести ранее выгруженные встречи"
+                    hint={
+                      relocateStatus ??
+                      "Если вы сменили папку или шаблон имени, Meet перенесёт старые папки и обновит ссылки"
+                    }
+                  >
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      disabled={previewRelocateMut.isPending || runRelocateMut.isPending}
+                      className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                      onClick={() => previewRelocateMut.mutate()}
+                    >
+                      {previewRelocateMut.isPending ? (
+                        <Spinner size="sm" className="h-3 w-3" />
+                      ) : (
+                        <FolderOutput className="h-3 w-3" />
+                      )}
+                      Проверить и перенести
+                    </Button>
+                  </SettingRow>
+                )}
               </SettingCard>
 
               <SettingCard title="Ссылки на Jira">
@@ -553,7 +709,43 @@ export function SettingsView({
                     className="w-64 rounded-xl bg-surface px-3 py-1.5 font-mono text-xs outline-none focus:ring-2 focus:ring-accent/50"
                   />
                 </SettingRow>
+                <div className="space-y-1.5 py-3">
+                  <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+                    <span>Устные алиасы проектов</span>
+                    <InfoTip text="Если на созвоне произносят «смдев 123» или «фабрика 42», Meet превратит упоминание в ссылку [SMDEV-123]. Формат: одна строка на проект — КЛЮЧ: алиас1, алиас2." />
+                  </div>
+                  <div className="text-xs text-muted">
+                    По одному проекту на строку: SMDEV: смдев, эсэмдев
+                  </div>
+                  <textarea
+                    rows={2}
+                    defaultValue={Object.entries(settings.export.jira_project_aliases ?? {})
+                      .map(([k, v]) => `${k}: ${v.join(", ")}`)
+                      .join("\n")}
+                    placeholder={"SMDEV: смдев, эсэмдев\nFACTORY: фабрика"}
+                    onBlur={(e) => {
+                      const next: Record<string, string[]> = {};
+                      for (const line of e.target.value.split("\n")) {
+                        const idx = line.indexOf(":");
+                        if (idx <= 0) continue;
+                        const key = line.slice(0, idx).trim().toUpperCase();
+                        const vals = line
+                          .slice(idx + 1)
+                          .split(",")
+                          .map((s) => s.trim())
+                          .filter(Boolean);
+                        if (key && vals.length > 0) {
+                          next[key] = vals;
+                        }
+                      }
+                      onPatch({ export: { jira_project_aliases: next } });
+                    }}
+                    className="w-full rounded-xl bg-surface px-3 py-2 font-mono text-xs outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
+                  />
+                </div>
               </SettingCard>
+
+              <HooksCard settings={settings} onPatch={onPatch} />
 
               <CategoriesGroupsCard />
             </>
@@ -573,14 +765,12 @@ export function SettingsView({
                       ? updateResult.error
                         ? `Не удалось проверить: ${updateResult.error}`
                         : updateResult.has_update
-                          ? updateResult.is_prerelease
-                            ? `Доступна бета-версия ${updateResult.latest}`
-                            : `Доступна новая версия ${updateResult.latest}`
+                          ? undefined
                           : "Установлена актуальная версия"
                       : undefined
                   }
                 >
-                  <div className="flex flex-wrap items-center justify-end gap-2">
+                  <div className="flex items-center gap-2">
                     <span className="font-mono text-xs font-medium">
                       {bootstrap.version}
                     </span>
@@ -608,19 +798,110 @@ export function SettingsView({
                       )}
                       Проверить обновления
                     </Button>
-                    {updateResult?.has_update && updateResult.url && (
-                      <Button
-                        size="sm"
-                        variant="default"
-                        className="h-7 gap-1 rounded-lg px-2.5 text-xs"
-                        onClick={() => updateResult.url && api.openPath(updateResult.url)}
-                      >
-                        <ExternalLink className="h-3 w-3" />
-                        Скачать
-                      </Button>
-                    )}
                   </div>
                 </SettingRow>
+                {updateResult?.has_update && (
+                  <div className="space-y-2.5 border-t border-separator/60 bg-accent/[0.04] px-4 py-3 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          {updateResult.is_prerelease
+                            ? `Доступна бета-версия ${updateResult.latest}`
+                            : `Доступна новая версия ${updateResult.latest}`}
+                        </div>
+                        {updateResult.asset_size ? (
+                          <div className="mt-0.5 text-[11px] text-muted">
+                            Установщик {formatStorageBytes(updateResult.asset_size)} с проверкой SHA-256
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        {updateResult.asset_url && updateResult.asset_name && (
+                          <Button
+                            size="sm"
+                            variant="default"
+                            disabled={installUpdateMut.isPending}
+                            className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                            onClick={() => installUpdateMut.mutate(updateResult)}
+                          >
+                            {installUpdateMut.isPending ? (
+                              <Spinner size="sm" />
+                            ) : (
+                              <Download className="h-3 w-3" />
+                            )}
+                            {installUpdateMut.isPending
+                              ? updateProgress?.stage === "verifying"
+                                ? "Проверка SHA-256…"
+                                : updateProgress?.stage === "installing"
+                                  ? "Установка…"
+                                  : "Скачивание…"
+                              : "Скачать и установить"}
+                          </Button>
+                        )}
+                        {updateResult.url && (
+                          <Button
+                            size="sm"
+                            variant={updateResult.asset_url ? "outline" : "default"}
+                            className="h-7 gap-1 rounded-lg px-2.5 text-xs"
+                            onClick={() => updateResult.url && api.openPath(updateResult.url)}
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            {updateResult.asset_url ? "Страница релиза" : "Скачать"}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                    {installUpdateMut.isPending && updateProgress && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] text-muted">
+                          <span>
+                            {updateProgress.stage === "verifying"
+                              ? "Проверяю контрольную сумму SHA-256…"
+                              : updateProgress.stage === "installing"
+                                ? "Распаковываю и запускаю обновление…"
+                                : "Загрузка установщика…"}
+                          </span>
+                          {updateProgress.total_bytes > 0 && (
+                            <span className="font-mono tabular-nums">
+                              {formatStorageBytes(updateProgress.downloaded_bytes)} из{" "}
+                              {formatStorageBytes(updateProgress.total_bytes)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
+                          <div
+                            className="h-full rounded-full bg-accent transition-[width] duration-200"
+                            style={{
+                              width:
+                                updateProgress.stage === "installing"
+                                  ? "100%"
+                                  : updateProgress.stage === "verifying"
+                                    ? "94%"
+                                    : updateProgress.total_bytes > 0
+                                      ? `${Math.min(
+                                          92,
+                                          Math.round(
+                                            (updateProgress.downloaded_bytes /
+                                              updateProgress.total_bytes) *
+                                              92,
+                                          ),
+                                        )}%`
+                                      : "30%",
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+                    {updateInstallMsg && (
+                      <p className="text-emerald-600 dark:text-emerald-400">
+                        {updateInstallMsg}
+                      </p>
+                    )}
+                    {updateInstallErr && (
+                      <p className="text-destructive">{updateInstallErr}</p>
+                    )}
+                  </div>
+                )}
                 <SettingRow
                   label="Библиотека встреч"
                   tip="Поисковый индекс обновляется автоматически и позволяет мгновенно искать по всем расшифровкам."
@@ -639,6 +920,38 @@ export function SettingsView({
                   >
                     Открыть мастер
                   </Button>
+                </SettingRow>
+                <SettingRow
+                  label="Команда meet в терминале (CLI)"
+                  hint={
+                    cliError
+                      ? `Ошибка: ${cliError}`
+                      : cliStatusQ.data?.installed_path
+                        ? `Доступна: ${cliStatusQ.data.installed_path}`
+                        : cliStatusQ.data?.hint ?? "Встроенный CLI для скриптов и агентских скиллов"
+                  }
+                >
+                  <div className="flex items-center gap-2">
+                    {cliStatusQ.data?.in_path && (
+                      <span className="rounded-lg bg-emerald-500/15 px-2 py-1 text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                        В PATH
+                      </span>
+                    )}
+                    <Button
+                      size="sm"
+                      variant={cliStatusQ.data?.in_path ? "outline" : "secondary"}
+                      disabled={installCliMut.isPending || !cliStatusQ.data?.bundled_path}
+                      className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                      onClick={() => installCliMut.mutate()}
+                    >
+                      {installCliMut.isPending ? (
+                        <Spinner size="sm" className="h-3 w-3" />
+                      ) : (
+                        <Terminal className="h-3 w-3" />
+                      )}
+                      {cliStatusQ.data?.in_path ? "Обновить ссылку" : "Установить в PATH"}
+                    </Button>
+                  </div>
                 </SettingRow>
               </SettingCard>
 
@@ -757,6 +1070,44 @@ export function SettingsView({
                       </div>
                     </div>
                     <SettingRow
+                      label="Резервная копия настроек и голосов"
+                      hint={
+                        backupError
+                          ? `Ошибка: ${backupError}`
+                          : backupResult
+                            ? `Сохранено ${backupResult.files_count} файлов (${formatStorageBytes(backupResult.size_bytes)})`
+                            : "Упаковывает config.json (без секретов), словари и всю базу голосов в архив .tar.bz2"
+                      }
+                    >
+                      <div className="flex items-center gap-1.5">
+                        {backupResult && (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            className="h-7 gap-1 rounded-lg px-2.5 text-xs"
+                            onClick={() => api.openPath(backupResult.path)}
+                          >
+                            <FolderOpen className="h-3 w-3" />
+                            Показать
+                          </Button>
+                        )}
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={backupMut.isPending}
+                          className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                          onClick={() => backupMut.mutate()}
+                        >
+                          {backupMut.isPending ? (
+                            <Spinner size="sm" className="h-3 w-3" />
+                          ) : (
+                            <Archive className="h-3 w-3" />
+                          )}
+                          Создать копию
+                        </Button>
+                      </div>
+                    </SettingRow>
+                    <SettingRow
                       label="Служебная папка данных"
                       hint={diagnosticsQ.data.data_dir}
                     >
@@ -800,6 +1151,7 @@ export function SettingsView({
                   <>
                     <SettingRow
                       label="Локальный HTTP API"
+                      hint="Применяется после перезапуска"
                       tip="Открывает доступ к API на 127.0.0.1 только с этого компьютера."
                     >
                       <Switch
@@ -865,6 +1217,16 @@ export function SettingsView({
           )}
         </div>
       </main>
+
+      <ConfirmDialog
+        open={relocateConfirmOpen}
+        onOpenChange={setRelocateConfirmOpen}
+        title={`Перенести ${relocatePreview?.count ?? 0} выгруженных встреч?`}
+        description="Папки встреч в базе знаний будут переименованы и перенесены по текущему шаблону, а ссылки в Meet обновятся."
+        confirmLabel="Перенести"
+        pending={runRelocateMut.isPending}
+        onConfirm={() => runRelocateMut.mutate()}
+      />
     </div>
   );
 }

@@ -346,7 +346,6 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
                   onClick={() =>
                     onPatch({
                       recording: {
-                        sample_rate: 48_000,
                         opus_bitrate_kbps: preset.kbps,
                       },
                     })

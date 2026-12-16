@@ -197,7 +197,10 @@ export function SpeakersDrawer({
           speakers.map((spk) => {
             const isEditing = editing === spk.name;
             const suggestions = spk.suggestions ?? [];
-            const sampleStart = sampleStartBySpeaker.get(spk.name);
+            const sampleStart =
+              typeof spk.sample_start === "number"
+                ? spk.sample_start
+                : sampleStartBySpeaker.get(spk.name);
             const isFiltered = speakerFilter === spk.name;
             const spkRole = roleByVoiceName.get(spk.name);
 

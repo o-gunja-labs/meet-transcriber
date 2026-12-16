@@ -71,7 +71,6 @@ const MOCK_SETTINGS: Settings = {
     sys_device: null,
     mac_capture: "process_tap",
     skip_bluetooth_mic: true,
-    sample_rate: 48000,
     opus_bitrate_kbps: 64,
   },
   auto_record: {
@@ -89,6 +88,7 @@ const MOCK_SETTINGS: Settings = {
     accelerator: "auto",
     voice_threshold: 0.75,
     mic_dedupe: true,
+    mic_speakers: true,
     owner_name: "Вы",
   },
   llm: {
@@ -107,7 +107,6 @@ const MOCK_SETTINGS: Settings = {
     frequency: "more",
     kb_map: true,
     kb_exclude: [],
-    voice_buttons: true,
   },
   export: {
     meetings_dir: null,
@@ -119,6 +118,17 @@ const MOCK_SETTINGS: Settings = {
     include_audio: false,
     jira_base_url: null,
     jira_projects: [],
+  },
+  hooks: {
+    post_record: false,
+    post_transcribe: false,
+    post_summary: false,
+    command: [],
+    post_transcribe_command: [],
+    post_summary_command: [],
+    prompt: "",
+    recurring_window: null,
+    recurring_prompt: "",
   },
   developer: {
     enabled: false,
@@ -146,6 +156,18 @@ vi.mock("../lib/ipc", () => ({
       audiotap_available: true,
     })),
     setAutostart: vi.fn(async () => MOCK_SETTINGS),
+    getCliStatus: vi.fn(async () => ({
+      bundled_path: "/Applications/Meet.app/Contents/Resources/meet",
+      in_path: false,
+      installed_path: null,
+      hint: "CLI готов",
+    })),
+    installCliInPath: vi.fn(async () => ({
+      bundled_path: "/Applications/Meet.app/Contents/Resources/meet",
+      in_path: true,
+      installed_path: "/usr/local/bin/meet",
+      hint: "Установлено",
+    })),
   },
 }));
 

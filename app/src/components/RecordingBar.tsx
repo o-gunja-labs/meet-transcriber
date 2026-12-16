@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
 import { ConfirmDialog } from "./ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
-import { AlertTriangle, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
+import { AlertTriangle, BookmarkCheck, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
 import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
@@ -70,9 +70,31 @@ export function RecordingBar({ onStopped }: Props) {
         />
 
         {rec.temporary && (
-          <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
-            Временная
-          </span>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <span className="rounded-full bg-amber-500/15 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300">
+              Временная
+            </span>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={async () => {
+                    const snap = await api.keepTemporaryRecording().catch(() => null);
+                    if (snap) useRecordingStore.getState().setRecording(snap);
+                  }}
+                  className="h-6 gap-1 rounded-lg px-2 text-[11px]"
+                >
+                  <BookmarkCheck className="h-3 w-3 text-emerald-500" />
+                  Сохранить
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">
+                Перевести в обычную запись, чтобы она осталась в библиотеке после остановки
+              </TooltipContent>
+            </Tooltip>
+          </div>
         )}
 
         {rec.auto_started && rec.call_app && (

@@ -1,6 +1,7 @@
 //! Типизированные команды Tauri IPC для фронтенда Meet 1.0.
 
 use crate::jobs::{JobInfo, JobManager};
+use crate::pty::PtyManager;
 use crate::recorder::{LiveSegment, RecorderManager};
 use crate::system::{
     self, CategoryDef, DiagnosticsPayload, GroupDef, OwnerVoiceStatus, ReplacementRule, UpdateInfo,
@@ -16,23 +17,26 @@ use meet_core::{
 };
 use meet_llm::{
     apply_improve_edits as llm_apply_improve_edits,
-    ask_assistant_streaming as llm_ask_assistant_streaming, clear_chat as llm_clear_chat,
-    detect_providers, generate_analysis as llm_generate_analysis,
+    ask_assistant_interactive as llm_ask_assistant_interactive,
+    clear_chat as llm_clear_chat, detect_providers, generate_analysis as llm_generate_analysis,
     generate_summary as llm_generate_summary, generate_title as llm_generate_title,
     improve_transcript as llm_improve_transcript, list_provider_models,
-    preview_improve_transcript as llm_preview_improve_transcript, ImproveEdit, LlmConfig,
-    ModelOption, ProviderInfo,
+    preview_improve_transcript as llm_preview_improve_transcript, AssistantStreamEvent,
+    ConsentPrompt, ImproveEdit, LlmConfig, ModelOption, ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
 use meet_ml::SplitPreview;
-use meet_store::{ExportResult, SpeakerPanelData, Store};
+use meet_store::{ExportResult, KbRelocatePreview, KbRelocateResult, SpeakerPanelData, Store};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use tauri::{AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
+
+pub type ConsentMap = Arc<Mutex<HashMap<String, mpsc::Sender<bool>>>>;
 
 pub struct AppState {
     pub paths: AppPaths,
@@ -42,6 +46,41 @@ pub struct AppState {
     pub recorder: Arc<RecorderManager>,
     pub media_port: u16,
     pub media_token: String,
+    pub pending_consents: ConsentMap,
+    pub pty: PtyManager,
+}
+
+/// Дождаться интерактивного ответа пользователя на карточку подтверждения (`ConsentGate`).
+/// Если пользователь не ответил за 120 с — действие отклоняется.
+pub fn wait_for_consent(
+    app: &AppHandle,
+    event_name: &str,
+    recording_id: Option<&str>,
+    pending: &ConsentMap,
+    prompt: ConsentPrompt,
+) -> bool {
+    let (tx, rx) = mpsc::channel::<bool>();
+    let req_id = prompt.id.clone();
+    if let Ok(mut map) = pending.lock() {
+        map.insert(req_id.clone(), tx);
+    }
+    let _ = app.emit(
+        event_name,
+        serde_json::json!({
+            "request_id": prompt.id,
+            "recording_id": recording_id,
+            "tool": prompt.tool,
+            "target": prompt.target,
+            "detail": prompt.detail,
+        }),
+    );
+    let allowed = rx
+        .recv_timeout(std::time::Duration::from_secs(120))
+        .unwrap_or(false);
+    if let Ok(mut map) = pending.lock() {
+        map.remove(&req_id);
+    }
+    allowed
 }
 
 #[derive(Serialize)]
@@ -354,6 +393,16 @@ pub async fn set_recording_title(
 }
 
 #[tauri::command]
+pub async fn keep_temporary_recording(
+    state: State<'_, AppState>,
+) -> Result<RecordingSnapshot, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.keep_temporary_recording())
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub fn get_recording_status(state: State<'_, AppState>) -> RecordingSnapshot {
     state.recorder.snapshot()
 }
@@ -391,16 +440,32 @@ pub async fn generate_summary(
     id: String,
 ) -> Result<String, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let settings = state.settings.read().unwrap().clone();
+    let cfg = LlmConfig::from(&settings.llm);
     let store = state.store.clone();
     let rec_id = id.clone();
+    let folder_bg = folder.clone();
     let md = tokio::task::spawn_blocking(move || {
-        let out = llm_generate_summary(&folder, &cfg).map_err(|e| e.to_string())?;
+        let out = llm_generate_summary(&folder_bg, &cfg).map_err(|e| e.to_string())?;
         let _ = store.reindex_id(&rec_id);
         Ok::<String, String>(out)
     })
     .await
     .map_err(|e| e.to_string())??;
+    let title = state
+        .store
+        .get_recording_detail(&id)
+        .ok()
+        .and_then(|d| d.meta.title);
+    let _ = crate::hooks::fire_hook(
+        &state.paths,
+        &settings,
+        crate::hooks::HookEvent::PostSummary,
+        &folder,
+        &id,
+        title.as_deref(),
+        false,
+    );
     let _ = app.emit("library:updated", &id);
     Ok(md)
 }
@@ -456,9 +521,12 @@ pub async fn improve_transcript(
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
     let store = state.store.clone();
+    let data_dir = state.paths.data_dir.clone();
     let rec_id = id.clone();
     let edited = tokio::task::spawn_blocking(move || {
-        let out = llm_improve_transcript(&folder, &cfg, None).map_err(|e| e.to_string())?;
+        let gloss = meet_llm::load_lexicon_for_llm(&data_dir);
+        let out = llm_improve_transcript(&folder, &cfg, gloss.as_deref())
+            .map_err(|e| e.to_string())?;
         let _ = store.reindex_id(&rec_id);
         Ok::<usize, String>(out)
     })
@@ -475,6 +543,7 @@ pub async fn ask_assistant(
     id: String,
     message: String,
     quote: Option<String>,
+    attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let (cfg, profile, autonomy, kb_exclude) = {
@@ -486,12 +555,22 @@ pub async fn ask_assistant(
             s.assist.kb_exclude.clone(),
         )
     };
+    let att_paths: Vec<PathBuf> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
     let store = state.store.clone();
     let rec_id = id.clone();
     let app_for_stream = app.clone();
+    let app_for_consent = app.clone();
     let stream_rec_id = id.clone();
+    let consent_rec_id = id.clone();
+    let pending_consents = state.pending_consents.clone();
     let reply = tokio::task::spawn_blocking(move || {
-        let (_user, assistant) = llm_ask_assistant_streaming(
+        let (_user, assistant) = llm_ask_assistant_interactive(
             &folder,
             &cfg,
             &profile,
@@ -499,14 +578,50 @@ pub async fn ask_assistant(
             &kb_exclude,
             &message,
             quote.as_deref(),
-            |delta| {
-                let _ = app_for_stream.emit(
-                    "assistant:chunk",
-                    serde_json::json!({
-                        "recording_id": stream_rec_id,
-                        "delta": delta,
-                    }),
-                );
+            &att_paths,
+            |ev| match ev {
+                AssistantStreamEvent::TextDelta { delta } => {
+                    let _ = app_for_stream.emit(
+                        "assistant:chunk",
+                        serde_json::json!({
+                            "recording_id": stream_rec_id,
+                            "delta": delta,
+                        }),
+                    );
+                }
+                AssistantStreamEvent::ToolUse { id, name, summary } => {
+                    let _ = app_for_stream.emit(
+                        "assistant:tool",
+                        serde_json::json!({
+                            "recording_id": stream_rec_id,
+                            "phase": "use",
+                            "id": id,
+                            "name": name,
+                            "summary": summary,
+                        }),
+                    );
+                }
+                AssistantStreamEvent::ToolResult { id, ok, preview } => {
+                    let _ = app_for_stream.emit(
+                        "assistant:tool",
+                        serde_json::json!({
+                            "recording_id": stream_rec_id,
+                            "phase": "result",
+                            "id": id,
+                            "ok": ok,
+                            "preview": preview,
+                        }),
+                    );
+                }
+            },
+            |prompt| {
+                wait_for_consent(
+                    &app_for_consent,
+                    "assistant:consent_request",
+                    Some(&consent_rec_id),
+                    &pending_consents,
+                    prompt,
+                )
             },
         )
         .map_err(|e| e.to_string())?;
@@ -517,6 +632,20 @@ pub async fn ask_assistant(
     .map_err(|e| e.to_string())??;
     let _ = app.emit("library:updated", &id);
     Ok(reply)
+}
+
+#[tauri::command]
+pub fn respond_assistant_consent(
+    state: State<'_, AppState>,
+    request_id: String,
+    allow: bool,
+) -> bool {
+    if let Ok(mut map) = state.pending_consents.lock() {
+        if let Some(tx) = map.remove(&request_id) {
+            return tx.send(allow).is_ok();
+        }
+    }
+    false
 }
 
 #[tauri::command]
@@ -611,11 +740,36 @@ pub fn export_to_kb(
 }
 
 #[tauri::command]
+pub fn preview_kb_relocate(state: State<'_, AppState>) -> Result<KbRelocatePreview, String> {
+    let exp_settings = state.settings.read().unwrap().export.clone();
+    state
+        .store
+        .preview_kb_relocate(&exp_settings)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_kb_relocate(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<KbRelocateResult, String> {
+    let exp_settings = state.settings.read().unwrap().export.clone();
+    let store = state.store.clone();
+    let res = tokio::task::spawn_blocking(move || store.run_kb_relocate(&exp_settings))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "");
+    Ok(res)
+}
+
+#[tauri::command]
 pub fn delete_recording(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    state.pty.kill_for_recording(&id);
     state.store.delete_recording(&id).map_err(|e| e.to_string())?;
     let _ = app.emit("library:updated", "");
     Ok(())
@@ -696,12 +850,81 @@ pub fn clear_live_chat(state: State<'_, AppState>) -> Result<(), String> {
 }
 
 #[tauri::command]
+pub fn save_pasted_image(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+    data_base64: String,
+    ext: Option<String>,
+) -> Result<String, String> {
+    let clean_ext = ext
+        .as_deref()
+        .unwrap_or("png")
+        .trim()
+        .trim_start_matches('.')
+        .to_ascii_lowercase();
+    let safe_ext = match clean_ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => clean_ext.as_str(),
+        _ => "png",
+    };
+    let payload = data_base64
+        .split_once("base64,")
+        .map(|(_, b)| b)
+        .unwrap_or(data_base64.as_str());
+    let bytes = decode_base64(payload).map_err(|e| format!("Некорректные данные изображения: {e}"))?;
+    if bytes.is_empty() || bytes.len() > 25 * 1024 * 1024 {
+        return Err("Размер вставленного изображения вне допустимого диапазона (до 25 МБ)".into());
+    }
+    let dir = if let Some(id) = recording_id.as_deref().filter(|s| !s.trim().is_empty()) {
+        state
+            .store
+            .recording_dir(id)
+            .map_err(|e| e.to_string())?
+            .join("assistant")
+            .join("files")
+    } else {
+        state.paths.data_dir.join("live-attachments")
+    };
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S");
+    let uid = &uuid::Uuid::new_v4().simple().to_string()[..6];
+    let target = dir.join(format!("paste-{stamp}-{uid}.{safe_ext}"));
+    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
+    Ok(target.to_string_lossy().into_owned())
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' | b'-' => 62,
+            b'/' | b'_' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return Err("недопустимый символ base64".into()),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
 pub async fn ask_live_assistant(
     state: State<'_, AppState>,
     message: String,
+    attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let recorder = state.recorder.clone();
-    tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message))
+    let att = attachments.unwrap_or_default();
+    tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message, att))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -836,6 +1059,60 @@ pub fn delete_owner_voice(state: State<'_, AppState>) -> Result<OwnerVoiceStatus
 }
 
 #[tauri::command]
+pub async fn derive_owner_voice(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+) -> Result<OwnerVoiceStatus, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    let store = state.store.clone();
+    tokio::task::spawn_blocking(move || {
+        system::derive_owner_voice(&paths, &settings, &store, recording_id.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn pick_and_set_voice_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<bool, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Выбрать фото для голоса")
+        .add_filter("Изображения", &["png", "jpg", "jpeg", "webp"])
+        .pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let Some(picked) = rx.await.ok().flatten().and_then(|p| p.into_path().ok()) else {
+        return Ok(false);
+    };
+    state
+        .store
+        .set_voice_avatar(&name, &picked)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "");
+    Ok(true)
+}
+
+#[tauri::command]
+pub fn delete_voice_avatar(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    state
+        .store
+        .delete_voice_avatar(&name)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "");
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn list_llm_models(
     state: State<'_, AppState>,
     provider: Option<String>,
@@ -863,6 +1140,41 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
+pub async fn download_and_install_update(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    asset_url: String,
+    asset_name: String,
+    checksums_url: Option<String>,
+) -> Result<system::UpdateInstallResult, String> {
+    if state.recorder.is_recording() {
+        return Err("Остановите текущую запись, чтобы установить обновление".into());
+    }
+    let app_prog = app.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        system::download_and_install_update(
+            &asset_url,
+            &asset_name,
+            checksums_url.as_deref(),
+            |p| {
+                let _ = app_prog.emit("update:progress", &p);
+            },
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    if res.restarting {
+        let app_exit = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(450));
+            app_exit.exit(0);
+        });
+    }
+    Ok(res)
+}
+
+#[tauri::command]
 pub async fn scan_legacy_cleanup(
     state: State<'_, AppState>,
 ) -> Result<system::LegacyCleanupReport, String> {
@@ -876,12 +1188,112 @@ pub async fn scan_legacy_cleanup(
 #[tauri::command]
 pub async fn run_legacy_cleanup(
     state: State<'_, AppState>,
+    selected_ids: Option<Vec<String>>,
 ) -> Result<system::LegacyCleanupResult, String> {
     let paths = state.paths.clone();
     let settings = state.settings.read().unwrap().clone();
-    tokio::task::spawn_blocking(move || system::clean_legacy_artifacts(&paths, &settings))
+    tokio::task::spawn_blocking(move || {
+        system::clean_legacy_artifacts_selected(&paths, &settings, selected_ids.as_deref())
+    })
+    .await
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn create_backup(
+    state: State<'_, AppState>,
+    target_dir: Option<String>,
+) -> Result<system::BackupResult, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    let dir_opt = target_dir
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    tokio::task::spawn_blocking(move || system::create_backup(&paths, &settings, dir_opt.as_deref()))
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_glossary(state: State<'_, AppState>) -> String {
+    system::read_glossary(&state.paths)
+}
+
+#[tauri::command]
+pub fn save_glossary(state: State<'_, AppState>, text: String) -> Result<(), String> {
+    system::write_glossary(&state.paths, &text)
+}
+
+#[tauri::command]
+pub async fn test_hook(
+    state: State<'_, AppState>,
+    event: Option<String>,
+    recording_id: Option<String>,
+) -> Result<crate::hooks::HookRunReport, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    let ev = crate::hooks::HookEvent::parse(event.as_deref().unwrap_or("post_record"));
+    let (rec_id, folder, title) = if let Some(id) = recording_id.filter(|s| !s.trim().is_empty()) {
+        let dir = state
+            .store
+            .recording_dir(&id)
+            .unwrap_or_else(|_| settings.recordings_dir(&paths).join(&id));
+        let t = state
+            .store
+            .get_recording_detail(&id)
+            .ok()
+            .and_then(|d| d.meta.title);
+        (id, dir, t)
+    } else if let Ok(list) = state.store.list_recordings(&LibraryQuery {
+        limit: Some(1),
+        ..Default::default()
+    }) {
+        if let Some(first) = list.first() {
+            let dir = state
+                .store
+                .recording_dir(&first.id)
+                .unwrap_or_else(|_| settings.recordings_dir(&paths).join(&first.id));
+            (first.id.clone(), dir, Some(first.title.clone()))
+        } else {
+            let sample_id = "2026-12-16_12-00".to_string();
+            (
+                sample_id.clone(),
+                settings.recordings_dir(&paths).join(&sample_id),
+                Some("Тестовая встреча".into()),
+            )
+        }
+    } else {
+        let sample_id = "2026-12-16_12-00".to_string();
+        (
+            sample_id.clone(),
+            settings.recordings_dir(&paths).join(&sample_id),
+            Some("Тестовая встреча".into()),
+        )
+    };
+    tokio::task::spawn_blocking(move || {
+        crate::hooks::fire_hook(&paths, &settings, ev, &folder, &rec_id, title.as_deref(), true)
+            .ok_or_else(|| "Не удалось выполнить тестовый запуск хука".to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_hook_history() -> Vec<crate::hooks::HookRunReport> {
+    crate::hooks::recent_hook_runs()
+}
+
+#[tauri::command]
+pub fn get_cli_status() -> system::CliInstallStatus {
+    system::cli_install_status()
+}
+
+#[tauri::command]
+pub async fn install_cli_in_path() -> Result<system::CliInstallStatus, String> {
+    tokio::task::spawn_blocking(system::install_cli_in_path)
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[derive(Debug, Deserialize)]
@@ -904,15 +1316,11 @@ pub async fn preview_improve_transcript(
 ) -> Result<Vec<ImproveEdit>, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
-    let hotwords = system::read_hotwords(&state.paths);
+    let data_dir = state.paths.data_dir.clone();
     let scope_val = scope.unwrap_or_else(|| "terms".to_string());
     tokio::task::spawn_blocking(move || {
-        let gloss = if hotwords.trim().is_empty() {
-            None
-        } else {
-            Some(hotwords.as_str())
-        };
-        llm_preview_improve_transcript(&folder, &cfg, gloss, &scope_val)
+        let gloss = meet_llm::load_lexicon_for_llm(&data_dir);
+        llm_preview_improve_transcript(&folder, &cfg, gloss.as_deref(), &scope_val)
             .map_err(|e| e.to_string())
     })
     .await
@@ -1057,6 +1465,11 @@ pub async fn merge_recordings(
 ) -> Result<RecordingSummary, String> {
     let store = state.store.clone();
     let keep = keep_originals.unwrap_or(true);
+    if !keep {
+        for id in &ids {
+            state.pty.kill_for_recording(id);
+        }
+    }
     let summary =
         tokio::task::spawn_blocking(move || system::merge_recordings(&store, &ids, title, keep))
             .await
@@ -1107,10 +1520,12 @@ pub async fn pick_and_import_audio(
     let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
-        .set_title("Импортировать аудиофайл")
+        .set_title("Импортировать аудио или видеофайл")
         .add_filter(
-            "Аудиофайлы",
-            &["opus", "wav", "mp3", "m4a", "ogg", "flac", "webm"],
+            "Аудио и видео",
+            &[
+                "opus", "wav", "mp3", "m4a", "ogg", "flac", "webm", "mp4", "mov", "mkv",
+            ],
         )
         .pick_file(move |p| {
             let _ = tx.send(p);
@@ -1173,6 +1588,65 @@ fn reveal_path(path: &Path) -> Result<(), String> {
             .map_err(|e| format!("Не удалось открыть папку: {e}"))?;
         Ok(())
     }
+}
+
+#[tauri::command]
+pub async fn pty_spawn(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    recording_id: String,
+    provider: String,
+    cols: u16,
+    rows: u16,
+    resume: Option<bool>,
+) -> Result<String, String> {
+    let folder = state
+        .store
+        .recording_dir(&recording_id)
+        .map_err(|e| e.to_string())?;
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    let pty = state.pty.clone();
+    let do_resume = resume.unwrap_or(false);
+    tokio::task::spawn_blocking(move || {
+        pty.spawn(
+            app,
+            recording_id,
+            folder,
+            &provider,
+            cols,
+            rows,
+            do_resume,
+            &paths,
+            &settings,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn pty_write(
+    state: State<'_, AppState>,
+    session_id: String,
+    data: String,
+) -> Result<(), String> {
+    state.pty.write(&session_id, &data)
+}
+
+#[tauri::command]
+pub fn pty_resize(
+    state: State<'_, AppState>,
+    session_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.pty.resize(&session_id, cols, rows)
+}
+
+#[tauri::command]
+pub fn pty_kill(state: State<'_, AppState>, session_id: String) {
+    state.pty.kill(&session_id);
 }
 
 fn launch_terminal_at(dir: &Path) -> Result<(), String> {

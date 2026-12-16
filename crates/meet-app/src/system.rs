@@ -10,6 +10,7 @@ use meet_ml::diarize::extract_voice_embedding;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -54,8 +55,31 @@ pub struct UpdateInfo {
     #[serde(default)]
     pub is_prerelease: bool,
     pub url: Option<String>,
+    #[serde(default)]
+    pub asset_name: Option<String>,
+    #[serde(default)]
+    pub asset_url: Option<String>,
+    #[serde(default)]
+    pub checksums_url: Option<String>,
+    #[serde(default)]
+    pub asset_size: Option<u64>,
     pub notes: Option<String>,
     pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateInstallResult {
+    pub installed_path: String,
+    pub sha256_verified: bool,
+    pub restarting: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,6 +89,22 @@ pub struct LegacyArtifact {
     pub path: String,
     pub bytes: u64,
     pub is_dir: bool,
+    #[serde(default = "default_true_bool")]
+    pub default_selected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CliInstallStatus {
+    pub bundled_path: Option<String>,
+    pub in_path: bool,
+    pub installed_path: Option<String>,
+    pub hint: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +118,62 @@ pub struct LegacyCleanupResult {
     pub freed_bytes: u64,
     pub removed_count: usize,
     pub errors: Vec<String>,
+}
+
+/// На macOS процессы, запущенные из Finder/Dock (через launchd), получают урезанный `PATH`
+/// (`/usr/bin:/bin:/usr/sbin:/sbin`). Подтягиваем пользовательский login `PATH` один раз при старте,
+/// чтобы хуки (`claude`, `agy`, `python3`, `meet`, `uv`) и CLI-провайдеры всегда находились.
+pub fn adopt_login_path() {
+    #[cfg(target_os = "macos")]
+    {
+        use std::collections::HashSet;
+        let cur = std::env::var("PATH").unwrap_or_default();
+        let mut entries: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut push_path = |p: &str| {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
+                entries.push(trimmed.to_string());
+            }
+        };
+
+        // 1. Login shell PATH (если shell ответит быстро)
+        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".to_string());
+        if let Ok(out) = Command::new(&shell)
+            .args(["-lc", "printf '%s' \"$PATH\""])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let raw = String::from_utf8_lossy(&out.stdout);
+                for part in raw.split(':') {
+                    push_path(part);
+                }
+            }
+        }
+
+        // 2. Стандартные пользовательские и Homebrew пути
+        if let Ok(home) = std::env::var("HOME") {
+            push_path(&format!("{home}/.local/bin"));
+            push_path(&format!("{home}/.cargo/bin"));
+            push_path(&format!("{home}/.npm-global/bin"));
+            push_path(&format!("{home}/.bun/bin"));
+        }
+        push_path("/opt/homebrew/bin");
+        push_path("/opt/homebrew/sbin");
+        push_path("/usr/local/bin");
+
+        // 3. Текущий PATH процесса
+        for part in cur.split(':') {
+            push_path(part);
+        }
+
+        if !entries.is_empty() {
+            let joined = entries.join(":");
+            std::env::set_var("PATH", joined);
+        }
+    }
 }
 
 /// Фактическая отображаемая версия сборки (учитывает `MEET_RELEASE_VERSION`, например `1.0.0-beta`).
@@ -310,6 +406,21 @@ pub fn save_replacements(paths: &AppPaths, rules: &[ReplacementRule]) -> Result<
 }
 
 /// Применить список правил автозамен к `transcript.json` записи.
+pub fn apply_replacements_to_text(input: &str, rules: &[ReplacementRule]) -> String {
+    let mut text = input.to_string();
+    for rule in rules {
+        if rule.find.trim().is_empty() {
+            continue;
+        }
+        if rule.case_sensitive {
+            text = text.replace(&rule.find, &rule.replace);
+        } else {
+            text = replace_case_insensitive(&text, &rule.find, &rule.replace);
+        }
+    }
+    text
+}
+
 pub fn apply_replacements_to_folder(folder: &Path, rules: &[ReplacementRule]) -> usize {
     if rules.is_empty() {
         return 0;
@@ -479,6 +590,139 @@ pub fn delete_owner_voice(paths: &AppPaths, settings: &Settings) -> Result<Owner
     Ok(get_owner_voice(paths, settings))
 }
 
+/// Вывести профиль «Мой голос» из существующих записей микрофона (без диктовки 5 с).
+pub fn derive_owner_voice(
+    paths: &AppPaths,
+    settings: &Settings,
+    store: &meet_store::Store,
+    recording_id: Option<&str>,
+) -> Result<OwnerVoiceStatus, String> {
+    let candidates: Vec<String> = if let Some(id) = recording_id.filter(|s| !s.trim().is_empty()) {
+        vec![id.to_string()]
+    } else {
+        store
+            .list_recordings(&meet_core::LibraryQuery {
+                limit: Some(15),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| r.tracks.mic)
+            .take(5)
+            .map(|r| r.id)
+            .collect()
+    };
+
+    if candidates.is_empty() {
+        return Err("В библиотеке пока нет записей с дорожкой микрофона".into());
+    }
+
+    let owner_name = settings.asr.owner_name.clone();
+    let models_dir = settings.models_dir(paths);
+    let mut collected_pcm: Vec<f32> = Vec::new();
+    let mut used_rec_id: Option<String> = None;
+    const TARGET_SAMPLES: usize = 16_000 * 18; // до 18 с чистой речи
+
+    for rec_id in candidates {
+        if collected_pcm.len() >= TARGET_SAMPLES {
+            break;
+        }
+        let Ok(dir) = store.recording_dir(&rec_id) else {
+            continue;
+        };
+        let mic_path = ["mic.opus", "mic.wav"]
+            .iter()
+            .map(|n| dir.join(n))
+            .find(|p| p.is_file());
+        let Some(mic_path) = mic_path else {
+            continue;
+        };
+        let Ok(pcm) = meet_ml::audio::decode_to_mono_16k(&mic_path) else {
+            continue;
+        };
+        if pcm.len() < 16_000 * 2 {
+            continue;
+        }
+
+        // Если есть расшифровка, выбираем чистые реплики владельца с дорожки mic
+        let mut took_from_segments = false;
+        if let Ok(detail) = store.get_recording_detail(&rec_id) {
+            if let Some(tr) = detail.transcript {
+                for seg in tr.segments {
+                    if collected_pcm.len() >= TARGET_SAMPLES {
+                        break;
+                    }
+                    let is_mic = seg.track.as_deref() == Some("mic");
+                    let is_owner = seg.speaker == owner_name || seg.speaker == "Вы";
+                    if !is_mic || !is_owner || seg.overlap || (seg.end - seg.start) < 1.2 {
+                        continue;
+                    }
+                    let i0 = ((seg.start * 16_000.0).round() as usize).min(pcm.len());
+                    let i1 = ((seg.end * 16_000.0).round() as usize).min(pcm.len());
+                    if i1 > i0 + 8_000 {
+                        let need = TARGET_SAMPLES.saturating_sub(collected_pcm.len());
+                        let end = (i0 + need).min(i1);
+                        collected_pcm.extend_from_slice(&pcm[i0..end]);
+                        took_from_segments = true;
+                        used_rec_id.get_or_insert_with(|| rec_id.clone());
+                    }
+                }
+            }
+        }
+
+        // Фолбэк: если расшифровки ещё нет — берём активные нетихие участки `mic`
+        if !took_from_segments && collected_pcm.len() < 16_000 * 5 {
+            for chunk in pcm.chunks(16_000 / 2) {
+                if collected_pcm.len() >= TARGET_SAMPLES {
+                    break;
+                }
+                let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len() as f32).sqrt();
+                if rms > 0.015 {
+                    collected_pcm.extend_from_slice(chunk);
+                    used_rec_id.get_or_insert_with(|| rec_id.clone());
+                }
+            }
+        }
+    }
+
+    if collected_pcm.len() < 16_000 * 3 {
+        return Err("Недостаточно чистой речи на дорожке микрофона (нужно минимум 3 с)".into());
+    }
+
+    let emb = extract_voice_embedding(&models_dir, &collected_pcm)
+        .map_err(|e| format!("Не удалось извлечь вектор голоса (проверьте модели ONNX): {e}"))?;
+
+    let path = settings.voices_dir(paths).join("_owner").join("owner.json");
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut vf: VoiceFile = fs::read_to_string(&path)
+        .or_else(|_| fs::read_to_string(paths.data_dir.join("owner_voice.json")))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    vf.samples.push(VoiceSample {
+        embedding: emb,
+        source: Some("derived".into()),
+        label: Some(owner_name.clone()),
+        date: Some(today.clone()),
+        recording: used_rec_id,
+        id: Some(Uuid::new_v4().simple().to_string()),
+        extra: Default::default(),
+    });
+    let json = serde_json::to_string_pretty(&vf).map_err(|e| e.to_string())?;
+    write_atomic(&path, json.as_bytes()).map_err(|e| e.to_string())?;
+
+    Ok(OwnerVoiceStatus {
+        enrolled: true,
+        owner_name,
+        sample_count: vf.samples.len(),
+        updated_at: Some(today),
+    })
+}
+
 pub fn get_diagnostics(paths: &AppPaths, settings: &Settings) -> DiagnosticsPayload {
     let rec_dir = settings.recordings_dir(paths);
     let voices_dir = settings.voices_dir(paths);
@@ -504,11 +748,39 @@ pub fn get_diagnostics(paths: &AppPaths, settings: &Settings) -> DiagnosticsPayl
     }
 }
 
+fn empty_update_info(current: &str, error: Option<String>) -> UpdateInfo {
+    UpdateInfo {
+        current: current.to_string(),
+        latest: None,
+        has_update: false,
+        is_prerelease: false,
+        url: None,
+        asset_name: None,
+        asset_url: None,
+        checksums_url: None,
+        asset_size: None,
+        notes: None,
+        error,
+    }
+}
+
+fn build_update_http_agent(timeout_secs: u64) -> ureq::Agent {
+    let mut cfg_builder = ureq::Agent::config_builder()
+        .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)));
+    if let Ok(p) = std::env::var("HTTPS_PROXY").or_else(|_| std::env::var("https_proxy")) {
+        if let Ok(parsed) = ureq::Proxy::new(&p) {
+            cfg_builder = cfg_builder.proxy(Some(parsed));
+        }
+    }
+    ureq::Agent::new_with_config(cfg_builder.build())
+}
+
 pub fn check_for_updates() -> UpdateInfo {
     let current = app_version().to_string();
-    // Список последних релизов включает и стабильные, и pre-release (бета-сборки).
     let url = "https://api.github.com/repos/rnv812/meet-transcriber/releases?per_page=15";
-    let res = ureq::get(url)
+    let agent = build_update_http_agent(15);
+    let res = agent
+        .get(url)
         .header("User-Agent", "Meet/1.0")
         .header("Accept", "application/vnd.github+json")
         .call();
@@ -517,49 +789,339 @@ pub fn check_for_updates() -> UpdateInfo {
         Ok(mut resp) => match resp.body_mut().read_to_string() {
             Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
                 Ok(v) => pick_best_release(&v, &current),
-                Err(e) => UpdateInfo {
-                    current,
-                    latest: None,
-                    has_update: false,
-                    is_prerelease: false,
-                    url: None,
-                    notes: None,
-                    error: Some(e.to_string()),
-                },
+                Err(e) => empty_update_info(&current, Some(e.to_string())),
             },
-            Err(e) => UpdateInfo {
-                current,
-                latest: None,
-                has_update: false,
-                is_prerelease: false,
-                url: None,
-                notes: None,
-                error: Some(e.to_string()),
-            },
+            Err(e) => empty_update_info(&current, Some(e.to_string())),
         },
-        Err(e) => UpdateInfo {
-            current,
-            latest: None,
-            has_update: false,
-            is_prerelease: false,
-            url: None,
-            notes: None,
-            error: Some(format!("Не удалось проверить обновления: {e}")),
-        },
+        Err(e) => empty_update_info(&current, Some(format!("Не удалось проверить обновления: {e}"))),
+    }
+}
+
+fn select_platform_assets(
+    assets: &[serde_json::Value],
+) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
+    let mut checksums_url: Option<String> = None;
+    let mut best_asset: Option<(i32, String, String, Option<u64>)> = None;
+
+    for a in assets {
+        let Some(name) = a.get("name").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(dl_url) = a.get("browser_download_url").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let size = a.get("size").and_then(|v| v.as_u64());
+        let lower = name.to_ascii_lowercase();
+        if lower == "sha256sums.txt" {
+            checksums_url = Some(dl_url.to_string());
+            continue;
+        }
+        let score = if cfg!(target_os = "macos") {
+            if lower.ends_with(".dmg") {
+                let arch_match = (cfg!(target_arch = "aarch64")
+                    && (lower.contains("aarch64") || lower.contains("arm64")))
+                    || (cfg!(target_arch = "x86_64")
+                        && (lower.contains("x86_64") || lower.contains("x64")));
+                if arch_match { 100 } else { 40 }
+            } else {
+                0
+            }
+        } else if cfg!(target_os = "windows") {
+            if lower.ends_with("-setup.exe") || lower.ends_with("setup.exe") {
+                100
+            } else if lower.ends_with(".msi") {
+                60
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if score > 0 && best_asset.as_ref().is_none_or(|b| score > b.0) {
+            best_asset = Some((score, name.to_string(), dl_url.to_string(), size));
+        }
+    }
+
+    match best_asset {
+        Some((_, n, u, sz)) => (Some(n), Some(u), sz, checksums_url),
+        None => (None, None, None, checksums_url),
+    }
+}
+
+pub fn parse_sha256_sums(raw: &str, filename: &str) -> Option<String> {
+    let target_lower = filename.trim().to_ascii_lowercase();
+    for line in raw.lines() {
+        let mut parts = line.split_whitespace();
+        let hash = parts.next()?.trim();
+        let fname = parts
+            .next()
+            .map(|s| s.trim_start_matches('*').trim())
+            .unwrap_or("");
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && fname.to_ascii_lowercase() == target_lower
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| format!("Не удалось открыть файл: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// Скачать установщик релиза, проверить контрольную сумму `SHA256SUMS.txt` и запустить установку.
+pub fn download_and_install_update<F>(
+    asset_url: &str,
+    asset_name: &str,
+    checksums_url: Option<&str>,
+    mut on_progress: F,
+) -> Result<UpdateInstallResult, String>
+where
+    F: FnMut(UpdateProgress),
+{
+    const ALLOWED_PREFIX: &str = "https://github.com/rnv812/meet-transcriber/releases/download/";
+    if !asset_url.starts_with(ALLOWED_PREFIX) {
+        return Err("Адрес файла обновления не принадлежит репозиторию Meet".into());
+    }
+    if let Some(cu) = checksums_url {
+        if !cu.starts_with(ALLOWED_PREFIX) {
+            return Err("Адрес SHA256SUMS.txt не принадлежит репозиторию Meet".into());
+        }
+    }
+    let clean_name = Path::new(asset_name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Некорректное имя файла обновления".to_string())?;
+
+    let dl_dir = std::env::temp_dir().join("meet-update");
+    fs::create_dir_all(&dl_dir).map_err(|e| e.to_string())?;
+    let target_path = dl_dir.join(clean_name);
+    let tmp_path = dl_dir.join(format!("{clean_name}.part"));
+
+    // 1. Потоковое скачивание файла обновления
+    on_progress(UpdateProgress {
+        stage: "downloading".into(),
+        downloaded_bytes: 0,
+        total_bytes: 0,
+    });
+    let agent = build_update_http_agent(300);
+    let mut resp = agent
+        .get(asset_url)
+        .header("User-Agent", "Meet/1.0")
+        .call()
+        .map_err(|e| format!("Не удалось скачать обновление: {e}"))?;
+    let total_bytes = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(0);
+
+    {
+        use std::io::{Read, Write};
+        let mut reader = resp.body_mut().as_reader();
+        let mut out = fs::File::create(&tmp_path).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded = 0u64;
+        let mut last_emit = std::time::Instant::now();
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .map_err(|e| format!("Обрыв загрузки обновления: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            downloaded += n as u64;
+            if last_emit.elapsed() >= std::time::Duration::from_millis(180) {
+                last_emit = std::time::Instant::now();
+                on_progress(UpdateProgress {
+                    stage: "downloading".into(),
+                    downloaded_bytes: downloaded,
+                    total_bytes,
+                });
+            }
+        }
+        out.flush().map_err(|e| e.to_string())?;
+        on_progress(UpdateProgress {
+            stage: "verifying".into(),
+            downloaded_bytes: downloaded,
+            total_bytes: total_bytes.max(downloaded),
+        });
+    }
+
+    // 2. Проверка контрольной суммы по SHA256SUMS.txt
+    let mut sha256_verified = false;
+    if let Some(cu) = checksums_url {
+        let mut sum_resp = agent
+            .get(cu)
+            .header("User-Agent", "Meet/1.0")
+            .call()
+            .map_err(|e| format!("Не удалось скачать SHA256SUMS.txt: {e}"))?;
+        let sums_raw = sum_resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| e.to_string())?;
+        if let Some(expected) = parse_sha256_sums(&sums_raw, clean_name) {
+            let actual = compute_file_sha256(&tmp_path)?;
+            if actual != expected {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(format!(
+                    "Файл обновления повреждён (SHA-256 не совпал: ожидалось {}, получено {})",
+                    &expected[..12],
+                    &actual[..12]
+                ));
+            }
+            sha256_verified = true;
+        }
+    }
+
+    let _ = fs::remove_file(&target_path);
+    fs::rename(&tmp_path, &target_path).map_err(|e| e.to_string())?;
+
+    on_progress(UpdateProgress {
+        stage: "installing".into(),
+        downloaded_bytes: total_bytes,
+        total_bytes,
+    });
+
+    // 3. Платформенная установка и перезапуск
+    #[cfg(target_os = "macos")]
+    {
+        install_macos_dmg(&target_path, sha256_verified)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new(&target_path)
+            .spawn()
+            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+        Ok(UpdateInstallResult {
+            installed_path: target_path.to_string_lossy().into_owned(),
+            sha256_verified,
+            restarting: true,
+            message: "Установщик запущен, Meet завершается для обновления".into(),
+        })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Ok(UpdateInstallResult {
+            installed_path: target_path.to_string_lossy().into_owned(),
+            sha256_verified,
+            restarting: false,
+            message: format!("Обновление скачано: {}", target_path.display()),
+        })
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn install_macos_dmg(dmg_path: &Path, sha256_verified: bool) -> Result<UpdateInstallResult, String> {
+    let mount_point = std::env::temp_dir().join(format!("meet-dmg-{}", Uuid::new_v4().simple()));
+    let _ = fs::create_dir_all(&mount_point);
+    let attach = Command::new("hdiutil")
+        .args([
+            "attach",
+            "-nobrowse",
+            "-readonly",
+            "-mountpoint",
+            &mount_point.to_string_lossy(),
+            &dmg_path.to_string_lossy(),
+        ])
+        .output()
+        .map_err(|e| format!("Не удалось смонтировать образ DMG: {e}"))?;
+    if !attach.status.success() {
+        let _ = Command::new("open").arg(dmg_path).spawn();
+        return Ok(UpdateInstallResult {
+            installed_path: dmg_path.to_string_lossy().into_owned(),
+            sha256_verified,
+            restarting: false,
+            message: "Образ обновления открыт в Finder — перетащите Meet.app в «Программы»".into(),
+        });
+    }
+
+    let app_in_dmg = mount_point.join("Meet.app");
+    let target_app = PathBuf::from("/Applications/Meet.app");
+    let exe_in_applications = std::env::current_exe()
+        .ok()
+        .is_some_and(|p| p.starts_with("/Applications/Meet.app"));
+
+    let mut installed_automatically = false;
+    if app_in_dmg.is_dir() && exe_in_applications {
+        let staging = PathBuf::from("/Applications/Meet.app.new");
+        let _ = fs::remove_dir_all(&staging);
+        let cp_ok = Command::new("ditto")
+            .args([
+                app_in_dmg.to_string_lossy().as_ref(),
+                staging.to_string_lossy().as_ref(),
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if cp_ok {
+            let backup = PathBuf::from("/Applications/Meet.app.prev");
+            let _ = fs::remove_dir_all(&backup);
+            if fs::rename(&target_app, &backup).is_ok() {
+                if fs::rename(&staging, &target_app).is_ok() {
+                    let _ = fs::remove_dir_all(&backup);
+                    installed_automatically = true;
+                } else {
+                    let _ = fs::rename(&backup, &target_app);
+                    let _ = fs::remove_dir_all(&staging);
+                }
+            } else {
+                let _ = fs::remove_dir_all(&staging);
+            }
+        }
+    }
+
+    let _ = Command::new("hdiutil")
+        .args(["detach", &mount_point.to_string_lossy(), "-quiet"])
+        .status();
+    let _ = fs::remove_dir_all(&mount_point);
+
+    if installed_automatically {
+        let _ = Command::new("open")
+            .args(["-n", target_app.to_string_lossy().as_ref()])
+            .spawn();
+        Ok(UpdateInstallResult {
+            installed_path: target_app.to_string_lossy().into_owned(),
+            sha256_verified,
+            restarting: true,
+            message: "Обновление установлено в /Applications/Meet.app, перезапускаю Meet".into(),
+        })
+    } else {
+        let _ = Command::new("open").arg(dmg_path).spawn();
+        Ok(UpdateInstallResult {
+            installed_path: dmg_path.to_string_lossy().into_owned(),
+            sha256_verified,
+            restarting: false,
+            message: "Образ обновления проверен и открыт в Finder — перетащите Meet в «Программы»"
+                .into(),
+        })
     }
 }
 
 fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
     let Some(items) = list.as_array() else {
-        return UpdateInfo {
-            current: current.to_string(),
-            latest: None,
-            has_update: false,
-            is_prerelease: false,
-            url: None,
-            notes: None,
-            error: Some("Неожиданный формат ответа GitHub Releases".into()),
-        };
+        return empty_update_info(current, Some("Неожиданный формат ответа GitHub Releases".into()));
     };
 
     struct ReleaseCandidate {
@@ -567,6 +1129,10 @@ fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
         version: String,
         is_prerelease: bool,
         html_url: Option<String>,
+        asset_name: Option<String>,
+        asset_url: Option<String>,
+        checksums_url: Option<String>,
+        asset_size: Option<u64>,
         notes: Option<String>,
     }
 
@@ -592,6 +1158,11 @@ fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
             .and_then(|s| s.as_str())
             .map(String::from);
         let notes = item.get("body").and_then(|s| s.as_str()).map(String::from);
+        let (asset_name, asset_url, asset_size, checksums_url) = item
+            .get("assets")
+            .and_then(|a| a.as_array())
+            .map(|arr| select_platform_assets(arr))
+            .unwrap_or((None, None, None, None));
 
         let replace = match &best {
             None => true,
@@ -603,6 +1174,10 @@ fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
                 version,
                 is_prerelease,
                 html_url,
+                asset_name,
+                asset_url,
+                checksums_url,
+                asset_size,
                 notes,
             });
         }
@@ -617,19 +1192,15 @@ fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
                 has_update,
                 is_prerelease: c.is_prerelease,
                 url: c.html_url,
+                asset_name: c.asset_name,
+                asset_url: c.asset_url,
+                checksums_url: c.checksums_url,
+                asset_size: c.asset_size,
                 notes: c.notes,
                 error: None,
             }
         }
-        None => UpdateInfo {
-            current: current.to_string(),
-            latest: None,
-            has_update: false,
-            is_prerelease: false,
-            url: None,
-            notes: None,
-            error: None,
-        },
+        None => empty_update_info(current, None),
     }
 }
 
@@ -763,36 +1334,49 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut items: Vec<LegacyArtifact> = Vec::new();
 
-    let mut push_path = |id: &str, label: &str, p: PathBuf| {
-        if !p.exists() {
-            return;
-        }
-        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-        if !seen.insert(canon) {
-            return;
-        }
-        let is_dir = p.is_dir();
-        let bytes = path_size(&p);
-        items.push(LegacyArtifact {
-            id: id.to_string(),
-            label: label.to_string(),
-            path: p.to_string_lossy().into_owned(),
-            bytes,
-            is_dir,
-        });
-    };
+    let mut push_path =
+        |id: &str, label: &str, p: PathBuf, default_selected: bool, warning: Option<&str>| {
+            if !p.exists() {
+                return;
+            }
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            if !seen.insert(canon) {
+                return;
+            }
+            let is_dir = p.is_dir();
+            let bytes = path_size(&p);
+            items.push(LegacyArtifact {
+                id: id.to_string(),
+                label: label.to_string(),
+                path: p.to_string_lossy().into_owned(),
+                bytes,
+                is_dir,
+                default_selected,
+                warning: warning.map(String::from),
+            });
+        };
 
     // 1. Старый Python-движок 0.6.x (`engine/` в data_dir или во внешней папке из storage.json)
+    // По умолчанию НЕ отмечаем галочкой, если включены хуки или внутри лежит CLI, чтобы не сломать
+    // внешние агентские скиллы, запускающие `engine/.../meet` или Python.
+    let engine_warning = Some(
+        "Если внешние скрипты или агентские скиллы запускают старый CLI/Python из engine/, снимите галочку или переведите их на встроенный `meet` из 1.0.",
+    );
+    let engine_default_sel = !settings.hooks.post_record && !settings.hooks.post_transcribe;
     push_path(
         "legacy-engine",
-        "Python-движок 0.6.x (venv, PyTorch, pyannote)",
+        "Python-движок 0.6.x (venv, PyTorch, pyannote, старый CLI)",
         paths.data_dir.join("engine"),
+        engine_default_sel,
+        engine_warning,
     );
     if let Some(ext_root) = read_legacy_pointer(&paths.data_dir, "storage.json") {
         push_path(
             "legacy-engine-ext",
             "Python-движок 0.6.x (внешняя папка)",
             ext_root.join("engine"),
+            engine_default_sel,
+            engine_warning,
         );
     }
 
@@ -812,7 +1396,13 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
     ];
     for root in model_roots {
         for (sub, label) in legacy_model_dirs {
-            push_path(&format!("legacy-model-{sub}"), label, root.join(sub));
+            push_path(
+                &format!("legacy-model-{sub}"),
+                label,
+                root.join(sub),
+                true,
+                None,
+            );
         }
     }
 
@@ -834,6 +1424,8 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
             &format!("legacy-file-{fname}"),
             &format!("Служебный файл 0.6.x ({fname})"),
             paths.data_dir.join(fname),
+            true,
+            None,
         );
     }
 
@@ -844,6 +1436,8 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
             "legacy-win-desktop",
             "Старый исполняемый файл meet-desktop.exe",
             paths.data_dir.join("meet-desktop.exe"),
+            true,
+            None,
         );
         let res_dir = paths.data_dir.join("resources");
         for bin in ["uv.exe", "ffmpeg.exe"] {
@@ -851,6 +1445,8 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
                 &format!("legacy-win-{bin}"),
                 &format!("Старый компонент 0.6.x ({bin})"),
                 res_dir.join(bin),
+                true,
+                None,
             );
         }
         if let Ok(entries) = fs::read_dir(&res_dir) {
@@ -865,6 +1461,8 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
                         &format!("legacy-win-whl-{name}"),
                         &format!("Установочный пакет 0.6.x ({name})"),
                         p,
+                        true,
+                        None,
                     );
                 }
             }
@@ -877,13 +1475,28 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
 }
 
 /// Удалить все найденные устаревшие артефакты 0.6.x.
+#[cfg(test)]
 pub fn clean_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCleanupResult {
+    clean_legacy_artifacts_selected(paths, settings, None)
+}
+
+/// Удалить только выбранные пользователем артефакты 0.6.x (`selected_ids = None` — удалить все).
+pub fn clean_legacy_artifacts_selected(
+    paths: &AppPaths,
+    settings: &Settings,
+    selected_ids: Option<&[String]>,
+) -> LegacyCleanupResult {
     let report = scan_legacy_artifacts(paths, settings);
     let mut freed_bytes = 0u64;
     let mut removed_count = 0usize;
     let mut errors = Vec::new();
 
     for item in report.items {
+        if let Some(ids) = selected_ids {
+            if !ids.iter().any(|s| s == &item.id) {
+                continue;
+            }
+        }
         let p = PathBuf::from(&item.path);
         if !p.exists() {
             continue;
@@ -909,6 +1522,292 @@ pub fn clean_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCl
         removed_count,
         errors,
     }
+}
+
+pub fn read_glossary(paths: &AppPaths) -> String {
+    fs::read_to_string(paths.glossary_path()).unwrap_or_default()
+}
+
+pub fn write_glossary(paths: &AppPaths, text: &str) -> Result<(), String> {
+    meet_core::paths::write_atomic(&paths.glossary_path(), text.as_bytes())
+        .map_err(|e| e.to_string())
+}
+
+/// Найти встроенный бинарь CLI `meet` / `meet.exe` внутри бандла или рядом с исполняемым файлом.
+pub fn find_bundled_cli() -> Option<PathBuf> {
+    let bin_name = if cfg!(windows) { "meet.exe" } else { "meet" };
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // 1. Рядом с исполняемым файлом (Windows NSIS или `target/release/meet`)
+            let beside = dir.join(bin_name);
+            if beside.is_file() {
+                return Some(beside);
+            }
+            // 2. macOS `.app`: `Contents/MacOS/meet-app` -> `Contents/Resources/meet`
+            if let Some(contents) = dir.parent() {
+                let res = contents.join("Resources").join(bin_name);
+                if res.is_file() {
+                    return Some(res);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn cli_install_status() -> CliInstallStatus {
+    let bundled = find_bundled_cli();
+    let in_path_bin = meet_llm::provider::find_binary("meet");
+    let installed_path = in_path_bin
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned());
+    let in_path = installed_path.is_some();
+    let hint = if in_path {
+        "Команда meet доступна в терминале и скриптах".into()
+    } else if bundled.is_some() {
+        "Утилита meet встроена в приложение — можно добавить в PATH одной кнопкой".into()
+    } else {
+        "В dev-сборке соберите meet-cli или установите релизный пакет".into()
+    };
+    CliInstallStatus {
+        bundled_path: bundled.map(|p| p.to_string_lossy().into_owned()),
+        in_path,
+        installed_path,
+        hint,
+    }
+}
+
+pub fn install_cli_in_path() -> Result<CliInstallStatus, String> {
+    let bundled = find_bundled_cli().ok_or_else(|| {
+        "Встроенный бинарь `meet` не найден рядом с приложением".to_string()
+    })?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "Не удалось определить HOME".to_string())?;
+        let bin_dir = home.join(".local").join("bin");
+        fs::create_dir_all(&bin_dir).map_err(|e| e.to_string())?;
+        let link_path = bin_dir.join("meet");
+        if link_path.exists() || fs::symlink_metadata(&link_path).is_ok() {
+            let _ = fs::remove_file(&link_path);
+        }
+        symlink(&bundled, &link_path)
+            .map_err(|e| format!("Не удалось создать ссылку {}: {e}", link_path.display()))?;
+
+        // Также пробуем `/usr/local/bin/meet`, если каталог доступен без sudo
+        let usr_local = PathBuf::from("/usr/local/bin/meet");
+        if Path::new("/usr/local/bin").is_dir() {
+            let _ = fs::remove_file(&usr_local);
+            let _ = symlink(&bundled, &usr_local);
+        }
+
+        // Убеждаемся, что `~/.local/bin` есть в `~/.zshrc`
+        let zshrc = home.join(".zshrc");
+        let existing = fs::read_to_string(&zshrc).unwrap_or_default();
+        if !existing.contains(".local/bin") {
+            let mut next = existing;
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str("\n# Meet CLI\nexport PATH=\"$HOME/.local/bin:$PATH\"\n");
+            let _ = fs::write(&zshrc, next);
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dir = bundled
+            .parent()
+            .ok_or_else(|| "Некорректный путь к meet.exe".to_string())?;
+        let dir_str = dir.to_string_lossy().into_owned();
+        let query = Command::new("reg")
+            .args(["query", r"HKCU\Environment", "/v", "Path"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| format!("Не удалось прочитать HKCU\\Environment\\Path: {e}"))?;
+        let out = String::from_utf8_lossy(&query.stdout);
+        let cur_path = out
+            .lines()
+            .find_map(|line| {
+                let t = line.trim();
+                if t.to_ascii_lowercase().starts_with("path") {
+                    let parts: Vec<&str> = t.splitn(3, char::is_whitespace).collect();
+                    parts.get(2).map(|s| s.trim().to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let already = cur_path
+            .split(';')
+            .any(|p| p.trim().eq_ignore_ascii_case(dir_str.trim()));
+        if !already {
+            let next = if cur_path.trim().is_empty() {
+                dir_str.clone()
+            } else {
+                format!("{};{dir_str}", cur_path.trim_end_matches(';'))
+            };
+            let st = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Environment",
+                    "/v",
+                    "Path",
+                    "/t",
+                    "REG_EXPAND_SZ",
+                    "/d",
+                    &next,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status()
+                .map_err(|e| format!("Не удалось обновить Path: {e}"))?;
+            if !st.success() {
+                return Err("Не удалось обновить переменную Path в реестре".into());
+            }
+        }
+    }
+
+    Ok(cli_install_status())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupResult {
+    pub path: String,
+    pub size_bytes: u64,
+    pub files_count: usize,
+}
+
+fn sanitize_config_for_backup(raw: &str) -> Vec<u8> {
+    if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(raw) {
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(llm) = obj.get_mut("llm").and_then(|v| v.as_object_mut()) {
+                llm.remove("openai_api_key");
+                llm.remove("api_key");
+            }
+            if let Some(api) = obj.get_mut("api").and_then(|v| v.as_object_mut()) {
+                api.remove("token");
+            }
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+            return bytes;
+        }
+    }
+    raw.as_bytes().to_vec()
+}
+
+fn append_bytes_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    archive_name: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(bytes.len() as u64);
+    header.set_mode(0o644);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, archive_name, bytes)
+        .map_err(|e| format!("Ошибка записи {archive_name} в архив: {e}"))
+}
+
+fn append_dir_recursive_to_tar<W: std::io::Write>(
+    builder: &mut tar::Builder<W>,
+    root: &Path,
+    prefix: &str,
+    count: &mut usize,
+) -> Result<(), String> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Ok(());
+    };
+    for ent in entries.flatten() {
+        let path = ent.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.ends_with(".tmp") {
+            continue;
+        }
+        let rel = format!("{prefix}/{name}");
+        if path.is_dir() {
+            append_dir_recursive_to_tar(builder, &path, &rel, count)?;
+        } else if path.is_file() {
+            if let Ok(bytes) = fs::read(&path) {
+                append_bytes_to_tar(builder, &rel, &bytes)?;
+                *count += 1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Создать резервную копию `config.json` (без секретов), словарей и базы голосов в `.tar.bz2`.
+pub fn create_backup(
+    paths: &AppPaths,
+    settings: &Settings,
+    target_dir: Option<&Path>,
+) -> Result<BackupResult, String> {
+    let out_dir = target_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| paths.data_dir.join("backups"));
+    fs::create_dir_all(&out_dir).map_err(|e| format!("Не удалось создать папку бэкапов: {e}"))?;
+
+    let stamp = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
+    let archive_path = out_dir.join(format!("meet-backup-{stamp}.tar.bz2"));
+
+    let file = fs::File::create(&archive_path)
+        .map_err(|e| format!("Не удалось создать файл архива: {e}"))?;
+    let encoder = bzip2::write::BzEncoder::new(file, bzip2::Compression::default());
+    let mut builder = tar::Builder::new(encoder);
+    let mut files_count = 0usize;
+
+    // 1. config.json (без секретов)
+    if let Ok(raw) = fs::read_to_string(paths.config_path()) {
+        let clean = sanitize_config_for_backup(&raw);
+        append_bytes_to_tar(&mut builder, "config.json", &clean)?;
+        files_count += 1;
+    }
+
+    // 2. Словари и пользовательские метаданные
+    for fname in [
+        "hotwords.txt",
+        "glossary.txt",
+        "replacements.json",
+        "categories.json",
+        "groups.json",
+    ] {
+        let p = paths.data_dir.join(fname);
+        if p.is_file() {
+            if let Ok(bytes) = fs::read(&p) {
+                append_bytes_to_tar(&mut builder, fname, &bytes)?;
+                files_count += 1;
+            }
+        }
+    }
+
+    // 3. База голосов (включая `_owner/owner.json` и аватары `.png`)
+    let voices_dir = settings.voices_dir(paths);
+    if voices_dir.is_dir() {
+        append_dir_recursive_to_tar(&mut builder, &voices_dir, "voices", &mut files_count)?;
+    }
+
+    let encoder = builder
+        .into_inner()
+        .map_err(|e| format!("Ошибка завершения tar: {e}"))?;
+    encoder
+        .finish()
+        .map_err(|e| format!("Ошибка сжатия архива: {e}"))?;
+
+    let size_bytes = fs::metadata(&archive_path).map(|m| m.len()).unwrap_or(0);
+    Ok(BackupResult {
+        path: archive_path.to_string_lossy().into_owned(),
+        size_bytes,
+        files_count,
+    })
 }
 
 // ── Категории и группы (совместимы с 0.6.x) ──────────────────────────────────
@@ -1399,6 +2298,76 @@ mod tests {
         assert_eq!(changed, 1);
         let after = fs::read_to_string(dir.join("transcript.json")).unwrap();
         assert!(after.contains("ClickHouse"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn creates_sanitized_backup_archive_with_config_and_voices() {
+        let data_dir =
+            std::env::temp_dir().join(format!("meet-backup-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(data_dir.join("voices/_owner")).unwrap();
+        fs::write(
+            data_dir.join("config.json"),
+            r#"{"version":3,"llm":{"provider":"agy","openai_api_key":"secret-123"}}"#,
+        )
+        .unwrap();
+        fs::write(data_dir.join("glossary.txt"), "SM — Smart Monitor\n").unwrap();
+        fs::write(data_dir.join("voices/alice.json"), r#"{"name":"Alice"}"#).unwrap();
+        fs::write(data_dir.join("voices/_owner/owner.json"), r#"{"embedding":[0.1]}"#).unwrap();
+
+        let paths = AppPaths {
+            data_dir: data_dir.clone(),
+        };
+        let settings = Settings::default();
+        let res = create_backup(&paths, &settings, None).unwrap();
+        assert!(Path::new(&res.path).is_file());
+        assert!(res.size_bytes > 0);
+        assert_eq!(res.files_count, 4);
+
+        // Проверяем содержимое архива и отсутствие секретов
+        let file = fs::File::open(&res.path).unwrap();
+        let mut archive = tar::Archive::new(bzip2::read::BzDecoder::new(file));
+        let mut names = Vec::new();
+        let mut cfg_content = String::new();
+        for ent in archive.entries().unwrap().flatten() {
+            let p = ent.path().unwrap().to_string_lossy().into_owned();
+            if p == "config.json" {
+                use std::io::Read;
+                let mut e = ent;
+                e.read_to_string(&mut cfg_content).unwrap();
+            }
+            names.push(p);
+        }
+        assert!(names.contains(&"config.json".to_string()));
+        assert!(names.contains(&"glossary.txt".to_string()));
+        assert!(names.contains(&"voices/alice.json".to_string()));
+        assert!(names.contains(&"voices/_owner/owner.json".to_string()));
+        assert!(!cfg_content.contains("secret-123"));
+
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn parse_sha256_sums_and_compute_file_sha256_work() {
+        let dir = std::env::temp_dir().join(format!("meet-sha-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Meet_1.0.0_aarch64.dmg");
+        fs::write(&file, b"meet-release-payload").unwrap();
+
+        let digest = compute_file_sha256(&file).unwrap();
+        assert_eq!(digest.len(), 64);
+
+        let sums = format!(
+            "{}  *Meet_1.0.0_aarch64.dmg\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Meet_1.0.0-setup.exe\n",
+            digest.to_uppercase()
+        );
+        assert_eq!(
+            parse_sha256_sums(&sums, "Meet_1.0.0_aarch64.dmg").as_deref(),
+            Some(digest.as_str())
+        );
+        assert!(parse_sha256_sums(&sums, "other.dmg").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

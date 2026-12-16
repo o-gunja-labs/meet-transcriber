@@ -4,15 +4,20 @@ import type {
   Analysis,
   AudioDevices,
   AudioPermissions,
+  BackupResult,
   BootstrapPayload,
   CategoryDef,
   ChatEntry,
+  CliInstallStatus,
   DiagnosticsPayload,
   ExportResult,
   FinishedRecording,
   GroupDef,
+  HookRunReport,
   ImproveEdit,
   JobInfo,
+  KbRelocatePreview,
+  KbRelocateResult,
   LegacyCleanupReport,
   LegacyCleanupResult,
   LibraryQuery,
@@ -32,6 +37,7 @@ import type {
   SplitPreview,
   SplitSpeakerResult,
   UpdateInfo,
+  UpdateInstallResult,
   VoiceProfile,
   WatcherSnapshot,
 } from "./types";
@@ -92,6 +98,8 @@ export const api = {
     invoke<FinishedRecording>("stop_recording", { discard }),
   setRecordingTitle: (title: string | null) =>
     invoke<RecordingSnapshot>("set_recording_title", { title }),
+  keepTemporaryRecording: () =>
+    invoke<RecordingSnapshot>("keep_temporary_recording"),
   getRecordingStatus: () => invoke<RecordingSnapshot>("get_recording_status"),
   listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
   checkAudioPermissions: () => invoke<AudioPermissions>("check_audio_permissions"),
@@ -111,12 +119,20 @@ export const api = {
   ) => invoke<number>("apply_improve_edits", { id, edits }),
   cancelJob: (recordingId: string) =>
     invoke<boolean>("cancel_job", { recordingId }),
-  askAssistant: (id: string, message: string, quote?: string | null) =>
+  askAssistant: (
+    id: string,
+    message: string,
+    quote?: string | null,
+    attachments?: string[],
+  ) =>
     invoke<ChatEntry>("ask_assistant", {
       id,
       message,
       quote: quote ?? null,
+      attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
+  respondAssistantConsent: (requestId: string, allow: boolean) =>
+    invoke<boolean>("respond_assistant_consent", { requestId, allow }),
   clearAssistantChat: (id: string) =>
     invoke<void>("clear_assistant_chat", { id }),
   listRecordingSpeakers: (id: string) =>
@@ -138,6 +154,8 @@ export const api = {
     invoke<boolean>("edit_segment_text", { id, index, text }),
   exportToKb: (id: string, force = false) =>
     invoke<ExportResult>("export_to_kb", { id, force }),
+  previewKbRelocate: () => invoke<KbRelocatePreview>("preview_kb_relocate"),
+  runKbRelocate: () => invoke<KbRelocateResult>("run_kb_relocate"),
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
   openLiveHud: () => invoke<void>("open_live_hud"),
   closeLiveHud: () => invoke<void>("close_live_hud"),
@@ -148,13 +166,26 @@ export const api = {
   getHudPinned: () => invoke<boolean>("get_hud_pinned"),
   toggleHudMaximize: () => invoke<boolean>("toggle_hud_maximize"),
   pickChatAttachment: () => invoke<string | null>("pick_chat_attachment"),
+  savePastedImage: (
+    recordingId: string | null,
+    dataBase64: string,
+    ext?: string,
+  ) =>
+    invoke<string>("save_pasted_image", {
+      recordingId,
+      dataBase64,
+      ext: ext ?? "png",
+    }),
   showMainWindow: () => invoke<void>("show_main_window"),
   hideTrayPanel: () => invoke<void>("hide_tray_panel"),
   getLiveSegments: () => invoke<LiveSegment[]>("get_live_segments"),
   getLiveChat: () => invoke<ChatEntry[]>("get_live_chat"),
   clearLiveChat: () => invoke<void>("clear_live_chat"),
-  askLiveAssistant: (message: string) =>
-    invoke<ChatEntry>("ask_live_assistant", { message }),
+  askLiveAssistant: (message: string, attachments?: string[]) =>
+    invoke<ChatEntry>("ask_live_assistant", {
+      message,
+      attachments: attachments && attachments.length > 0 ? attachments : null,
+    }),
   pickFolder: (title?: string) =>
     invoke<string | null>("pick_folder", { title: title ?? null }),
   openPath: (path: string) => invoke<void>("open_path", { path }),
@@ -164,6 +195,16 @@ export const api = {
     invoke<ProcessTapCheck>("check_audio_process_tap", { seconds }),
   getHotwords: () => invoke<string>("get_hotwords"),
   saveHotwords: (text: string) => invoke<void>("save_hotwords", { text }),
+  getGlossary: () => invoke<string>("get_glossary"),
+  saveGlossary: (text: string) => invoke<void>("save_glossary", { text }),
+  testHook: (event?: string | null, recordingId?: string | null) =>
+    invoke<HookRunReport>("test_hook", {
+      event: event ?? null,
+      recordingId: recordingId ?? null,
+    }),
+  getHookHistory: () => invoke<HookRunReport[]>("get_hook_history"),
+  getCliStatus: () => invoke<CliInstallStatus>("get_cli_status"),
+  installCliInPath: () => invoke<CliInstallStatus>("install_cli_in_path"),
   getReplacements: () => invoke<ReplacementRule[]>("get_replacements"),
   saveReplacements: (rules: ReplacementRule[]) =>
     invoke<void>("save_replacements", { rules }),
@@ -173,12 +214,35 @@ export const api = {
   enrollOwnerVoice: (seconds = 5) =>
     invoke<OwnerVoiceStatus>("enroll_owner_voice", { seconds }),
   deleteOwnerVoice: () => invoke<OwnerVoiceStatus>("delete_owner_voice"),
+  deriveOwnerVoice: (recordingId?: string | null) =>
+    invoke<OwnerVoiceStatus>("derive_owner_voice", {
+      recordingId: recordingId ?? null,
+    }),
+  pickAndSetVoiceAvatar: (name: string) =>
+    invoke<boolean>("pick_and_set_voice_avatar", { name }),
+  deleteVoiceAvatar: (name: string) =>
+    invoke<void>("delete_voice_avatar", { name }),
   listLlmModels: (provider?: string | null) =>
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  downloadAndInstallUpdate: (
+    assetUrl: string,
+    assetName: string,
+    checksumsUrl?: string | null,
+  ) =>
+    invoke<UpdateInstallResult>("download_and_install_update", {
+      assetUrl,
+      assetName,
+      checksumsUrl: checksumsUrl ?? null,
+    }),
   scanLegacyCleanup: () => invoke<LegacyCleanupReport>("scan_legacy_cleanup"),
-  runLegacyCleanup: () => invoke<LegacyCleanupResult>("run_legacy_cleanup"),
+  runLegacyCleanup: (selectedIds?: string[] | null) =>
+    invoke<LegacyCleanupResult>("run_legacy_cleanup", {
+      selectedIds: selectedIds ?? null,
+    }),
+  createBackup: (targetDir?: string | null) =>
+    invoke<BackupResult>("create_backup", { targetDir: targetDir ?? null }),
   rediarizeRecording: (
     id: string,
     voiceThreshold?: number | null,
@@ -214,6 +278,25 @@ export const api = {
     invoke<void>("save_categories", { categories }),
   listGroups: () => invoke<GroupDef[]>("list_groups"),
   saveGroups: (groups: GroupDef[]) => invoke<void>("save_groups", { groups }),
+  ptySpawn: (
+    recordingId: string,
+    provider: string,
+    cols: number,
+    rows: number,
+    resume = false,
+  ) =>
+    invoke<string>("pty_spawn", {
+      recordingId,
+      provider,
+      cols,
+      rows,
+      resume,
+    }),
+  ptyWrite: (sessionId: string, data: string) =>
+    invoke<void>("pty_write", { sessionId, data }),
+  ptyResize: (sessionId: string, cols: number, rows: number) =>
+    invoke<void>("pty_resize", { sessionId, cols, rows }),
+  ptyKill: (sessionId: string) => invoke<void>("pty_kill", { sessionId }),
 };
 
 export function audioUrl(
@@ -224,4 +307,23 @@ export function audioUrl(
 ): string {
   const params = new URLSearchParams({ token: mediaToken, track });
   return `http://127.0.0.1:${mediaPort}/audio/${encodeURIComponent(recordingId)}?${params.toString()}`;
+}
+
+export function voiceAvatarUrl(
+  mediaPort: number,
+  mediaToken: string,
+  name: string,
+  rev = 0,
+): string {
+  const params = new URLSearchParams({ token: mediaToken, v: String(rev) });
+  return `http://127.0.0.1:${mediaPort}/voice-avatar/${encodeURIComponent(name)}?${params.toString()}`;
+}
+
+export function voiceSampleUrl(
+  mediaPort: number,
+  mediaToken: string,
+  name: string,
+): string {
+  const params = new URLSearchParams({ token: mediaToken });
+  return `http://127.0.0.1:${mediaPort}/voice-sample/${encodeURIComponent(name)}?${params.toString()}`;
 }
