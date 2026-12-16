@@ -3,6 +3,7 @@ import * as DialogPrimitive from "@radix-ui/react-dialog";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Play, RefreshCw, Undo2, Users, X } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { InfoTip } from "../../components/ui/info-tip";
 import { Slider } from "../../components/ui/slider";
 import { Spinner } from "../../components/ui/spinner";
 import { formatDuration, formatShortDuration, speakerBadgeClass } from "../../lib/format";
@@ -179,7 +180,7 @@ export function RediarizeDialog({
                       }`}
                     >
                       <div className="text-xs font-semibold text-foreground">
-                        Быстро по кэшу
+                        Быстро
                       </div>
                       <p className="mt-1 text-[11px] leading-snug text-muted">
                         Пересверяет голоса с обновлённой базой за пару секунд
@@ -198,7 +199,7 @@ export function RediarizeDialog({
                         Полный по аудио
                       </div>
                       <p className="mt-1 text-[11px] leading-snug text-muted">
-                        Заново запускает Pyannote и WeSpeaker по дорожке
+                        Заново разделяет голоса по исходной аудиозаписи
                       </p>
                     </button>
                   </div>
@@ -206,8 +207,9 @@ export function RediarizeDialog({
 
                 <div className="space-y-2 rounded-xl border border-border/65 bg-surface-secondary/35 p-3.5">
                   <div className="flex items-center justify-between text-xs">
-                    <span className="font-medium text-foreground">
-                      Порог узнавания голосов
+                    <span className="flex items-center gap-1.5 font-medium text-foreground">
+                      <span>Точность узнавания голосов</span>
+                      <InfoTip text="Если разные люди слились в одного — сдвиньте правее. Если одного человека разбило на двоих — левее." />
                     </span>
                     <span className="font-mono text-[11.5px] font-semibold tabular-nums text-accent">
                       {thresholdPct}%
@@ -291,12 +293,17 @@ export function RediarizeDialog({
                           className="rounded-xl border border-border/60 bg-surface-secondary/35 p-3 text-xs"
                         >
                           <div className="flex items-center justify-between gap-2">
-                            <span
-                              className={`truncate rounded-md px-2 py-0.5 font-medium ${speakerBadgeClass(
-                                spk.name,
-                              )}`}
-                            >
-                              {spk.name}
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${speakerBadgeClass(
+                                  spk.name,
+                                )}`}
+                              >
+                                {spk.name.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span className="truncate font-semibold text-foreground">
+                                {spk.name}
+                              </span>
                             </span>
                             <span className="font-mono text-[11px] tabular-nums text-muted">
                               {spk.share_pct}% ({formatShortDuration(spk.duration_s)}, реплик: {spk.segment_count})

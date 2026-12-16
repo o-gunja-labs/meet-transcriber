@@ -3,7 +3,6 @@ import { listen } from "@tauri-apps/api/event";
 import {
   Bell,
   BellOff,
-  Bot,
   Check,
   Clock,
   Copy,
@@ -476,7 +475,7 @@ export function LiveHud() {
           open={stopTempOpen}
           onOpenChange={setStopTempOpen}
           title="Завершить временную встречу?"
-          description="Аудиодорожки и живой чат временной встречи не сохраняются на диск после остановки."
+          description="Аудио и живой чат временной встречи не сохраняются после остановки."
           confirmLabel="Завершить"
           destructive
           onConfirm={() => stopRec(false)}
@@ -1100,61 +1099,50 @@ export function LiveHud() {
                       .filter((m) => m.text && m.text.trim())
                       .map((m) => {
                         const isUser = m.kind === "user";
-                        return (
-                          <div
-                            key={m.id}
-                            className={`group flex gap-2 ${isUser ? "justify-end" : "justify-start"}`}
-                          >
-                            {!isUser && (
-                              <div className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg bg-accent/15 text-accent">
-                                <Bot className="h-3.5 w-3.5" />
-                              </div>
-                            )}
-                            <div
-                              className={`relative max-w-[85%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
-                                isUser
-                                  ? "bg-accent text-accent-foreground"
-                                  : "border border-border/50 bg-surface text-foreground shadow-2xs"
-                              }`}
-                            >
-                              {isUser ? (
+                        if (isUser) {
+                          return (
+                            <div key={m.id} className="flex justify-end">
+                              <div className="max-w-[85%] rounded-2xl border border-border/60 bg-surface-secondary/85 px-3 py-2 text-xs leading-relaxed text-foreground">
                                 <p className="whitespace-pre-wrap">{m.text}</p>
-                              ) : (
-                                <>
-                                  <MarkdownView content={m.text ?? ""} />
-                                  <div className="mt-1.5 flex justify-end opacity-0 transition-opacity group-hover:opacity-100">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        navigator.clipboard
-                                          ?.writeText(m.text ?? "")
-                                          .catch(() => {});
-                                        setCopiedId(m.id);
-                                        setTimeout(
-                                          () =>
-                                            setCopiedId((cur) =>
-                                              cur === m.id ? null : cur,
-                                            ),
-                                          1200,
-                                        );
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
-                                    >
-                                      {copiedId === m.id ? (
-                                        <>
-                                          <Check className="h-3 w-3 text-emerald-500" />
-                                          Скопировано
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Copy className="h-3 w-3" />
-                                          Копировать
-                                        </>
-                                      )}
-                                    </button>
-                                  </div>
-                                </>
-                              )}
+                              </div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div key={m.id} className="group space-y-1">
+                            <div className="text-xs leading-relaxed text-foreground/95">
+                              <MarkdownView content={m.text ?? ""} />
+                            </div>
+                            <div className="flex justify-start opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  navigator.clipboard
+                                    ?.writeText(m.text ?? "")
+                                    .catch(() => {});
+                                  setCopiedId(m.id);
+                                  setTimeout(
+                                    () =>
+                                      setCopiedId((cur) =>
+                                        cur === m.id ? null : cur,
+                                      ),
+                                    1200,
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
+                              >
+                                {copiedId === m.id ? (
+                                  <>
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                    Скопировано
+                                  </>
+                                ) : (
+                                  <>
+                                    <Copy className="h-3 w-3" />
+                                    Копировать
+                                  </>
+                                )}
+                              </button>
                             </div>
                           </div>
                         );
@@ -1334,7 +1322,7 @@ export function LiveHud() {
         open={discardOpen}
         onOpenChange={setDiscardOpen}
         title="Остановить запись без сохранения?"
-        description="Аудиодорожки и живой чат этой встречи будут удалены без сохранения на диск."
+        description="Аудио и живой чат этой встречи будут удалены без сохранения."
         confirmLabel="Удалить запись"
         destructive
         onConfirm={() => stopRec(true)}

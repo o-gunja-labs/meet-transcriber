@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   AudioLines,
+  Megaphone,
   Mic,
   RefreshCw,
   Search,
@@ -19,8 +20,10 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 interface Props {
   isMac: boolean;
   syncing: boolean;
+  hasUnreadWhatsNew?: boolean;
   onSync: () => void;
   onToggleRecord: () => void;
+  onOpenWhatsNew?: () => void;
 }
 
 const TOP_NAV_ITEMS: {
@@ -50,7 +53,14 @@ const TOP_NAV_ITEMS: {
  * Левая рейка разделов (структура 0.6.8 на shadcn/ui):
  * сверху запись, «Записи» и «Голоса», внизу HUD, поиск, синхронизация и «Настройки».
  */
-export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
+export function AppRail({
+  isMac,
+  syncing,
+  hasUnreadWhatsNew,
+  onSync,
+  onToggleRecord,
+  onOpenWhatsNew,
+}: Props) {
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -68,9 +78,11 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
   return (
     <aside
       data-tauri-drag-region
-      className="flex h-full w-[58px] shrink-0 flex-col items-center justify-between border-r border-separator/70 bg-surface-secondary/55 py-3 select-none"
+      className={`flex h-full shrink-0 flex-col items-center justify-between border-r border-separator/70 bg-surface-secondary/55 py-3 select-none ${
+        isMac ? "w-[80px]" : "w-[58px]"
+      }`}
     >
-      <div className={`flex flex-col items-center gap-2 ${isMac ? "pt-7" : "pt-1"}`}>
+      <div className={`flex flex-col items-center gap-2 ${isMac ? "pt-8" : "pt-1"}`}>
         <Tooltip>
           <TooltipTrigger asChild>
             <Button
@@ -205,10 +217,33 @@ export function AppRail({ isMac, syncing, onSync, onToggleRecord }: Props) {
               />
             </Button>
           </TooltipTrigger>
-          <TooltipContent side="right">Обновить индекс библиотеки</TooltipContent>
+          <TooltipContent side="right">Обновить список встреч</TooltipContent>
         </Tooltip>
 
         <div className="my-1 h-px w-6 bg-separator/70" />
+
+        {onOpenWhatsNew && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label="Что нового"
+                className="group relative h-9 w-9 rounded-xl text-muted hover:text-foreground"
+                onClick={onOpenWhatsNew}
+              >
+                <Megaphone className="h-[17px] w-[17px] transition-transform duration-150 group-hover:scale-110" />
+                {hasUnreadWhatsNew && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-accent ring-2 ring-surface"
+                  />
+                )}
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">Что нового в Meet 1.0</TooltipContent>
+          </Tooltip>
+        )}
 
         <Tooltip>
           <TooltipTrigger asChild>

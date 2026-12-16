@@ -24,6 +24,7 @@ interface Props {
   onToggleTheme: () => void;
   onSync: () => void;
   onOpenTerms?: () => void;
+  onOpenWhatsNew?: () => void;
   onToggleRecord: () => void;
   isDark: boolean;
 }
@@ -32,6 +33,7 @@ export function CommandPalette({
   onToggleTheme,
   onSync,
   onOpenTerms,
+  onOpenWhatsNew,
   onToggleRecord,
   isDark,
 }: Props) {
@@ -113,11 +115,22 @@ export function CommandPalette({
       },
       {
         id: "act-sync",
-        label: "Обновить индекс библиотеки",
+        label: "Обновить список встреч",
         shortcut: null,
         icon: RefreshCw,
         run: onSync,
       },
+      ...(onOpenWhatsNew
+        ? [
+            {
+              id: "act-whats-new",
+              label: "Что нового в Meet 1.0",
+              shortcut: null,
+              icon: Sparkles,
+              run: onOpenWhatsNew,
+            },
+          ]
+        : []),
       ...(onOpenTerms
         ? [
             {

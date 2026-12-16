@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AudioLines, ChevronRight, Circle, Upload } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { categoryLabel, formatDateTime, formatShortDuration } from "../../lib/format";
+import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { useRecordingStore } from "../../lib/recordingStore";
@@ -80,7 +81,10 @@ export function LibraryHome({
             const paths = event.payload.paths.filter((p) => supported.test(p));
             for (const p of paths) {
               try {
-                const imported = await api.importAudioFile(p, true);
+                const imported = await trackActivity(
+                  { id: `import-${p}`, label: "Импортирую аудиофайл" },
+                  () => api.importAudioFile(p, true),
+                );
                 onSelectRecording(imported.id);
               } catch (err) {
                 showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
@@ -106,7 +110,10 @@ export function LibraryHome({
 
   const handleImport = async () => {
     try {
-      const imported = await api.pickAndImportAudio();
+      const imported = await trackActivity(
+        { id: "import-audio", label: "Импортирую аудиофайл" },
+        () => api.pickAndImportAudio(),
+      );
       if (imported) onSelectRecording(imported.id);
     } catch (err) {
       showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
@@ -219,8 +226,8 @@ export function LibraryHome({
             </h3>
             <p className="text-xs leading-relaxed text-muted">
               {autoRecord.enabled
-                ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать и вручную или импортировать готовый аудиофайл."
-                : "Начните запись вручную или импортируйте готовый аудиофайл с диска."}
+                ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать вручную или загрузить готовый аудиофайл."
+                : "Начните запись вручную или загрузите готовый аудиофайл."}
             </p>
           </div>
 

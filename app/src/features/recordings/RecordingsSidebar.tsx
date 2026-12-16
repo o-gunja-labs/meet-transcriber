@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   BookOpen,
   Check,
@@ -47,6 +46,7 @@ import {
   formatShortDuration,
   speakerBadgeClass,
 } from "../../lib/format";
+import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { useRecordingStore } from "../../lib/recordingStore";
@@ -246,7 +246,10 @@ export function RecordingsSidebar({
 
   const mergeMut = useMutation({
     mutationFn: (p: { ids: string[]; title: string; keepOriginals: boolean }) =>
-      api.mergeRecordings(p.ids, p.title, p.keepOriginals),
+      trackActivity(
+        { id: "merge-recordings", label: "Объединяю встречи", detail: p.title },
+        () => api.mergeRecordings(p.ids, p.title, p.keepOriginals),
+      ),
     onSuccess: (merged) => {
       setMergeDialogOpen(false);
       setSelectMode(false);
@@ -448,7 +451,10 @@ export function RecordingsSidebar({
             const paths = event.payload.paths.filter((p) => supported.test(p));
             for (const p of paths) {
               try {
-                const imported = await api.importAudioFile(p, true);
+                const imported = await trackActivity(
+                  { id: `import-${p}`, label: "Импортирую аудиофайл" },
+                  () => api.importAudioFile(p, true),
+                );
                 selectRecording(imported.id);
               } catch (err) {
                 showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
@@ -503,12 +509,16 @@ export function RecordingsSidebar({
     return { rows: flat, sectionKeys: groupsMap.map((g) => g.key) };
   }, [collapsedSections, recordings]);
 
-  const rowVirtualizer = useVirtualizer({
-    count: rows.length,
-    getScrollElement: () => listRef.current,
-    estimateSize: (i) => (rows[i]?.type === "header" ? 30 : 90),
-    overscan: 10,
-  });
+  const scrollToRecording = useCallback((id: string) => {
+    const container = listRef.current;
+    if (!container) return;
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(id)
+        : id.replace(/"/g, '\\"');
+    const el = container.querySelector<HTMLElement>(`[data-rec-id="${escaped}"]`);
+    el?.scrollIntoView({ block: "nearest" });
+  }, []);
 
   const anyOverlayOpen =
     commandPaletteOpen ||
@@ -550,16 +560,14 @@ export function RecordingsSidebar({
         const next = cur < recordings.length - 1 ? cur + 1 : 0;
         const nextId = recordings[next].id;
         selectRecording(nextId);
-        const rowIdx = rows.findIndex((r) => r.type === "item" && r.rec.id === nextId);
-        if (rowIdx >= 0) rowVirtualizer.scrollToIndex(rowIdx, { align: "auto" });
+        scrollToRecording(nextId);
       } else if (e.key === "ArrowUp" || e.key === "k") {
         e.preventDefault();
         const cur = recordings.findIndex((r) => r.id === selectedId);
         const prev = cur > 0 ? cur - 1 : recordings.length - 1;
         const prevId = recordings[prev].id;
         selectRecording(prevId);
-        const rowIdx = rows.findIndex((r) => r.type === "item" && r.rec.id === prevId);
-        if (rowIdx >= 0) rowVirtualizer.scrollToIndex(rowIdx, { align: "auto" });
+        scrollToRecording(prevId);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -568,8 +576,7 @@ export function RecordingsSidebar({
     anyOverlayOpen,
     recordings,
     renamingId,
-    rows,
-    rowVirtualizer,
+    scrollToRecording,
     selectMode,
     selectRecording,
     selectedId,
@@ -796,7 +803,10 @@ export function RecordingsSidebar({
                   className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
                   onClick={async () => {
                     try {
-                      const imported = await api.pickAndImportAudio();
+                      const imported = await trackActivity(
+                        { id: "import-audio", label: "Импортирую аудиофайл" },
+                        () => api.pickAndImportAudio(),
+                      );
                       if (imported) selectRecording(imported.id);
                     } catch (err) {
                       showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
@@ -1034,7 +1044,7 @@ export function RecordingsSidebar({
 
         {/* Панель фильтров (раскрывается по клику) */}
         {filtersOpen && stats && (
-          <div className="meet-popover space-y-2.5 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
+          <div className="meet-slide-down space-y-2.5 rounded-xl bg-surface p-2.5 text-xs shadow-sm ring-1 ring-border/50">
             <div>
               <div className="mb-1 text-[11px] font-medium text-muted">Период</div>
               <div className="flex flex-wrap gap-1">
@@ -1201,17 +1211,8 @@ export function RecordingsSidebar({
             )}
           </div>
         ) : (
-          <div
-            style={{
-              height: `${rowVirtualizer.getTotalSize()}px`,
-              position: "relative",
-              width: "100%",
-            }}
-          >
-            {rowVirtualizer.getVirtualItems().map((vRow) => {
-              const row = rows[vRow.index];
-              if (!row) return null;
-
+          <div className="flex w-full flex-col">
+            {rows.map((row) => {
               if (row.type === "header") {
                 const isCollapsed = Boolean(collapsedSections[row.key]);
                 const selectedInSection = row.itemIds.filter((id) =>
@@ -1227,15 +1228,6 @@ export function RecordingsSidebar({
                 return (
                   <div
                     key={`h-${row.key}`}
-                    data-index={vRow.index}
-                    ref={rowVirtualizer.measureElement}
-                    style={{
-                      position: "absolute",
-                      top: 0,
-                      left: 0,
-                      width: "100%",
-                      transform: `translateY(${vRow.start}px)`,
-                    }}
                     className="group/sec pb-1 pt-2 first:pt-0.5"
                   >
                     <div className="flex items-center gap-1 rounded-lg px-1.5 py-0.5 transition-colors hover:bg-surface/60">
@@ -1257,11 +1249,11 @@ export function RecordingsSidebar({
                         className="flex min-w-0 flex-1 items-center justify-between py-0.5 text-[11px] font-semibold tracking-tight text-muted transition-colors hover:text-foreground"
                       >
                         <span className="flex items-center gap-1 truncate">
-                          {isCollapsed ? (
-                            <ChevronRight className="h-3 w-3 shrink-0" />
-                          ) : (
-                            <ChevronDown className="h-3 w-3 shrink-0" />
-                          )}
+                          <ChevronDown
+                            className={`h-3 w-3 shrink-0 transition-transform duration-200 ease-out ${
+                              isCollapsed ? "-rotate-90" : "rotate-0"
+                            }`}
+                          />
                           <span className="truncate">{row.label}</span>
                         </span>
                         <span className="font-mono text-[10px] font-normal tabular-nums text-muted/80">
@@ -1305,16 +1297,8 @@ export function RecordingsSidebar({
 
               return (
                 <div
-                  key={rec.id}
-                  data-index={vRow.index}
-                  ref={rowVirtualizer.measureElement}
-                  style={{
-                    position: "absolute",
-                    top: 0,
-                    left: 0,
-                    width: "100%",
-                    transform: `translateY(${vRow.start}px)`,
-                  }}
+                  key={`r-${rec.id}`}
+                  data-rec-id={rec.id}
                   className="pb-1"
                 >
                   <div className="group/row relative">
@@ -1347,12 +1331,12 @@ export function RecordingsSidebar({
                           }
                         }
                       }}
-                      className={`relative flex w-full cursor-pointer flex-col gap-1.5 rounded-xl px-3 py-2.5 text-left outline-none transition-all focus-visible:ring-2 focus-visible:ring-accent/60 ${
+                      className={`relative flex w-full cursor-pointer flex-col gap-1.5 rounded-xl border px-3 py-2.5 text-left outline-none transition-all duration-150 ease-out active:scale-[0.99] focus-visible:ring-2 focus-visible:ring-accent/60 ${
                         selectMode && isChecked
-                          ? "bg-accent/12 text-foreground ring-1 ring-accent/45"
+                          ? "border-accent/45 bg-accent/12 text-foreground"
                           : active
-                            ? "bg-surface text-foreground shadow-xs ring-1 ring-accent/35"
-                            : "text-foreground/90 hover:bg-surface/65"
+                            ? "border-border/90 bg-surface text-foreground shadow-2xs"
+                            : "border-transparent text-foreground/90 hover:bg-surface/65"
                       }`}
                     >
                       <div className="flex items-start justify-between gap-2">
@@ -1440,16 +1424,30 @@ export function RecordingsSidebar({
                             </span>
                           )}
                           {rec.has_summary && (
-                            <CheckCircle2
-                              className="h-3 w-3 shrink-0 text-emerald-500"
-                              aria-label="Есть итоги"
-                            />
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="inline-flex shrink-0">
+                                  <CheckCircle2
+                                    className="h-3 w-3 text-emerald-500"
+                                    aria-label="Готовы итоги"
+                                  />
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">Готовы итоги</TooltipContent>
+                            </Tooltip>
                           )}
                           {rec.has_analysis && (
-                            <Sparkles
-                              className="h-3 w-3 shrink-0 text-accent"
-                              aria-label="Есть анализ"
-                            />
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <span className="inline-flex shrink-0">
+                                  <Sparkles
+                                    className="h-3 w-3 text-accent"
+                                    aria-label="Есть главы и важные моменты"
+                                  />
+                                </span>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">Есть главы и важные моменты</TooltipContent>
+                            </Tooltip>
                           )}
                         </div>
                       </div>
@@ -1805,7 +1803,7 @@ export function RecordingsSidebar({
         open={batchDeleteOpen}
         onOpenChange={setBatchDeleteOpen}
         title={`Удалить выбранные встречи (${checkedIds.length})?`}
-        description="Все выбранные встречи, их аудиодорожки и расшифровки будут удалены с диска без возможности восстановления."
+        description="Все выбранные встречи, их аудиозаписи и расшифровки будут удалены навсегда."
         confirmLabel={`Удалить (${checkedIds.length})`}
         destructive
         pending={batchDeleteMut.isPending}
@@ -1820,7 +1818,7 @@ export function RecordingsSidebar({
         title="Удалить встречу?"
         description={
           deleteTarget
-            ? `Встреча «${deleteTarget.title}», её аудиодорожки и расшифровка будут удалены с диска без возможности восстановления.`
+            ? `Встреча «${deleteTarget.title}», её аудиозапись и расшифровка будут удалены навсегда.`
             : ""
         }
         confirmLabel="Удалить"

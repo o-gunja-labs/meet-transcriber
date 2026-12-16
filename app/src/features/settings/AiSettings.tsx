@@ -2,8 +2,10 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, CircleDashed, Plus, RefreshCw, X } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { InfoTip } from "../../components/ui/info-tip";
 import { SelectField } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
 import type { Settings } from "../../lib/types";
 
@@ -45,17 +47,23 @@ export function AiSettings({ settings, onPatch }: Props) {
       {/* Обнаруженные провайдеры */}
       <section className="overflow-hidden rounded-2xl border border-border/70 bg-surface-secondary/35">
         <div className="flex items-center justify-between border-b border-separator/60 px-4 py-2.5">
-          <span className="text-xs font-semibold text-foreground/90">
-            Доступные нейросети на этом компьютере
+          <span className="flex items-center gap-1.5 text-xs font-semibold text-foreground/90">
+            <span>Сервисы ИИ на этом компьютере</span>
+            <InfoTip text="Meet автоматически находит уже установленные и авторизованные инструменты ИИ, чтобы не просить лишние ключи." />
           </span>
-          <button
-            type="button"
-            onClick={() => refetch()}
-            className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
-          >
-            <RefreshCw className={`h-3 w-3 ${isFetching ? "animate-spin" : ""}`} />
-            Проверить
-          </button>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                onClick={() => refetch()}
+                className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
+              >
+                <RefreshCw className={`h-3 w-3 ${isFetching ? "animate-spin" : ""}`} />
+                Проверить
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom">Повторно проверить доступные сервисы</TooltipContent>
+          </Tooltip>
         </div>
         <div className="divide-y divide-separator/50 px-4">
           {providers.map((p) => (
@@ -102,7 +110,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="text-xs font-medium">Провайдер</div>
               <div className="text-[11px] text-muted">
-                В режиме «Авто» выбирается первый доступный CLI или API
+                В режиме «Автоматически» выбирается первый готовый сервис
               </div>
             </div>
             <SelectField
@@ -111,10 +119,10 @@ export function AiSettings({ settings, onPatch }: Props) {
               onValueChange={(v) => onPatch({ llm: { provider: v } })}
               options={[
                 { value: "auto", label: "Автоматически" },
-                { value: "agy", label: "Antigravity CLI (agy)" },
+                { value: "agy", label: "Antigravity" },
                 { value: "claude", label: "Claude Code" },
                 { value: "codex", label: "OpenAI Codex" },
-                { value: "openai", label: "OpenAI-совместимый API / Ollama" },
+                { value: "openai", label: "Свой сервер (OpenAI / Ollama)" },
               ]}
               className="w-60"
             />
@@ -125,8 +133,8 @@ export function AiSettings({ settings, onPatch }: Props) {
               <div className="text-xs font-medium">Модель</div>
               <div className="text-[11px] text-muted">
                 {models.length > 0
-                  ? `Загружено из провайдера: ${models.length}`
-                  : "Пусто — модель по умолчанию выбранного CLI"}
+                  ? `Доступно моделей: ${models.length}`
+                  : "Если оставить пустым — используется модель по умолчанию"}
               </div>
             </div>
             {models.length > 0 ? (
@@ -156,18 +164,21 @@ export function AiSettings({ settings, onPatch }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
-              <div className="text-xs font-medium">Уровень рассуждений (effort)</div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Глубина анализа</span>
+                <InfoTip text="Чем выше уровень, тем внимательнее ИИ разбирает встречу, но ответ занимает больше времени." />
+              </div>
               <div className="text-[11px] text-muted">
-                Баланс между скоростью ответа и глубиной анализа
+                Баланс между скоростью и подробностью
               </div>
             </div>
             <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
               {(
                 [
                   ["", "Авто"],
-                  ["low", "Низкий"],
-                  ["medium", "Средний"],
-                  ["high", "Высокий"],
+                  ["low", "Быстро"],
+                  ["medium", "Средне"],
+                  ["high", "Глубоко"],
                 ] as const
               ).map(([id, label]) => (
                 <button
@@ -188,7 +199,10 @@ export function AiSettings({ settings, onPatch }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
-              <div className="text-xs font-medium">URL OpenAI-совместимого API</div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Адрес своего сервера</span>
+                <InfoTip text="Нужно только если вы выбрали «Свой сервер (OpenAI / Ollama)» — например, локальная Ollama или корпоративный шлюз." />
+              </div>
               <div className="text-[11px] text-muted">
                 Например http://127.0.0.1:11434/v1 для Ollama
               </div>
@@ -294,9 +308,12 @@ export function AiSettings({ settings, onPatch }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
-              <div className="text-xs font-medium">Режим автономии</div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Самостоятельность ассистента</span>
+                <InfoTip text="«Только чтение» — только отвечает на вопросы; «С подтверждением» — спрашивает перед изменениями; «Авто» — действует сам." />
+              </div>
               <div className="text-[11px] text-muted">
-                Определяет, какие действия ассистент может выполнять без запроса
+                Какие действия ассистент может делать без запроса
               </div>
             </div>
             <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">

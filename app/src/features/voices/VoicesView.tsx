@@ -17,6 +17,7 @@ import {
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
+import { InfoTip } from "../../components/ui/info-tip";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -890,10 +891,16 @@ function PersonDetailPane({
             }}
             className="w-full rounded-lg border border-transparent bg-transparent px-1.5 py-0.5 text-sm font-semibold text-foreground outline-none transition-colors hover:border-border/70 focus:border-accent/60 focus:bg-surface focus:ring-2 focus:ring-accent/20"
           />
-          <p className="mt-0.5 px-1.5 text-[11px] text-muted">
-            Образцов: {person.sample_count}
-            {lastDateLabel ? `, обновлён ${lastDateLabel}` : ""}
-          </p>
+          <div className="mt-0.5 flex items-center gap-1.5 px-1.5 text-[11px] text-muted">
+            <span>
+              Образцов: {person.sample_count}
+              {lastDateLabel ? `, обновлён ${lastDateLabel}` : ""}
+            </span>
+            <InfoTip
+              side="bottom"
+              text="Чем больше встреч с этим человеком, тем точнее Meet узнаёт его голос."
+            />
+          </div>
         </div>
         <Tooltip>
           <TooltipTrigger asChild>
@@ -915,12 +922,18 @@ function PersonDetailPane({
         {/* Поле «Кто это» */}
         <div className="space-y-1.5">
           <div className="flex items-center justify-between">
-            <label
-              htmlFor="person-role-input"
-              className="text-[11.5px] font-semibold text-muted"
-            >
-              Кто это
-            </label>
+            <div className="flex items-center gap-1.5">
+              <label
+                htmlFor="person-role-input"
+                className="text-[11.5px] font-semibold text-muted"
+              >
+                Кто это
+              </label>
+              <InfoTip
+                side="top"
+                text="Подпись отображается рядом с именем в расшифровке и помогает ИИ лучше понимать роли участников."
+              />
+            </div>
             {roleSaved && (
               <span className="text-[11px] text-emerald-600 dark:text-emerald-400">
                 Сохранено

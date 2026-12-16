@@ -1,8 +1,10 @@
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "../../components/ui/button";
+import { InfoTip } from "../../components/ui/info-tip";
 import { Switch } from "../../components/ui/switch";
 import { Spinner } from "../../components/ui/spinner";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import {
   AudioLines,
   Bot,
@@ -16,6 +18,7 @@ import {
   Search,
   Wrench,
 } from "lucide-react";
+import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
 import type { BootstrapPayload, Settings, UpdateInfo } from "../../lib/types";
@@ -31,6 +34,7 @@ interface Props {
   saving: boolean;
   isMac: boolean;
   onOpenWizard: () => void;
+  onOpenWhatsNew?: () => void;
 }
 
 const SECTIONS: {
@@ -99,6 +103,7 @@ export function SettingsView({
   saving,
   isMac,
   onOpenWizard,
+  onOpenWhatsNew,
 }: Props) {
   const qc = useQueryClient();
   const active = useUiStore((s) => s.settingsSection);
@@ -124,7 +129,10 @@ export function SettingsView({
   });
 
   const updateMut = useMutation({
-    mutationFn: () => api.checkForUpdates(),
+    mutationFn: () =>
+      trackActivity({ id: "check-updates", label: "Проверяю обновления" }, () =>
+        api.checkForUpdates(),
+      ),
     onSuccess: (info) => setUpdateResult(info),
     onError: (err) =>
       setUpdateResult({
@@ -212,7 +220,7 @@ export function SettingsView({
 
       {/* Контент выбранного раздела */}
       <main className="flex-1 overflow-y-auto px-8 pb-12 pt-10">
-        <div className="mx-auto max-w-2xl space-y-6">
+        <div key={active} className="meet-panel-enter mx-auto max-w-2xl space-y-6">
           {active === "general" && (
             <>
               <SectionHeader
@@ -252,26 +260,31 @@ export function SettingsView({
                 <SettingRow label="Цвет акцента">
                   <div className="flex items-center gap-2">
                     {PALETTES.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        title={p.label}
-                        onClick={() => onPatch({ ui: { aurora: p.id } })}
-                        className={`flex h-6 w-6 items-center justify-center rounded-full transition-transform ${
-                          settings.ui.aurora === p.id
-                            ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-surface-secondary"
-                            : "opacity-75 hover:opacity-100"
-                        }`}
-                      >
-                        <span className={`h-4 w-4 rounded-full ${p.dot}`} />
-                      </button>
+                      <Tooltip key={p.id}>
+                        <TooltipTrigger asChild>
+                          <button
+                            type="button"
+                            aria-label={p.label}
+                            onClick={() => onPatch({ ui: { aurora: p.id } })}
+                            className={`flex h-6 w-6 items-center justify-center rounded-full transition-transform ${
+                              settings.ui.aurora === p.id
+                                ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-surface-secondary"
+                                : "opacity-75 hover:opacity-100"
+                            }`}
+                          >
+                            <span className={`h-4 w-4 rounded-full ${p.dot}`} />
+                          </button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">{p.label}</TooltipContent>
+                      </Tooltip>
                     ))}
                   </div>
                 </SettingRow>
 
                 <SettingRow
                   label="Плавные анимации"
-                  hint="Отключите для мгновенного отклика без переходов"
+                  hint="Отключите для мгновенного отклика"
+                  tip="Убирает плавные переходы панелей, вкладок и окон — полезно, если нужен максимально быстрый интерфейс."
                 >
                   <Switch
                     checked={settings.ui.motion}
@@ -284,7 +297,7 @@ export function SettingsView({
                   hint={
                     autostartError
                       ? `Ошибка: ${autostartError}`
-                      : "Meet запускается свернутым в трее и готов к автозаписи звонков"
+                      : "Открывать Meet свернутым в трее при запуске компьютера"
                   }
                 >
                   <Switch
@@ -298,7 +311,8 @@ export function SettingsView({
               <SettingCard title="Хранилище">
                 <FolderSettingRow
                   label="Папка записей"
-                  hint="Архив встреч в формате папок (совместим с 0.6.x и Syncthing)"
+                  hint="Где хранятся встречи, аудио и расшифровки"
+                  tip="Каждая встреча хранится в отдельной папке — удобно синхронизировать между устройствами через Syncthing или облако."
                   path={bootstrap.recordings_dir}
                   onPick={() =>
                     pickAndPatchFolder("Выберите папку записей", (p) => ({
@@ -309,7 +323,8 @@ export function SettingsView({
                 />
                 <FolderSettingRow
                   label="Папка базы голосов"
-                  hint="Векторы WeSpeaker 256-dim"
+                  hint="Сохранённые профили голосов"
+                  tip="Здесь хранятся только цифровые слепки голосов, без исходных аудиозаписей."
                   path={bootstrap.voices_dir}
                   onPick={() =>
                     pickAndPatchFolder("Выберите папку базы голосов", (p) => ({
@@ -319,11 +334,12 @@ export function SettingsView({
                   onOpen={() => api.openPath(bootstrap.voices_dir)}
                 />
                 <FolderSettingRow
-                  label="Папка моделей ONNX"
-                  hint="Локальные веса GigaAM, Whisper и диаризации"
+                  label="Папка моделей"
+                  hint="Файлы для распознавания речи и голосов"
+                  tip="Локальные модели позволяют расшифровывать встречи и различать спикеров без интернета."
                   path={bootstrap.models_dir}
                   onPick={() =>
-                    pickAndPatchFolder("Выберите папку моделей ONNX", (p) => ({
+                    pickAndPatchFolder("Выберите папку моделей", (p) => ({
                       recording: { models_dir: p },
                     }))
                   }
@@ -337,7 +353,7 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="Запись и звук"
-                subtitle="Двухдорожечный захват 48 кГц Fullband Opus без виртуальных кабелей и лишних процессов."
+                subtitle="Запись вашего микрофона и звука собеседников на отдельные дорожки."
               />
               <AudioSettings
                 settings={settings}
@@ -351,7 +367,7 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="Распознавание и голоса"
-                subtitle="Нативный ONNX-движок без PyTorch и без токена Hugging Face, ваш голосовой профиль, словарь терминов и автозамены."
+                subtitle="Язык расшифровки, ваш голос, словарь терминов и автозамены."
               />
               <RecognitionSettings settings={settings} onPatch={onPatch} />
             </>
@@ -361,7 +377,7 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="ИИ и ассистент"
-                subtitle="Подключение нейросети (Antigravity CLI, Claude Code, Codex, Ollama/OpenAI) для итогов, анализа и чата по встрече."
+                subtitle="Подключение ИИ для итогов, глав, анализа и чата по встрече."
               />
               <AiSettings settings={settings} onPatch={onPatch} />
             </>
@@ -371,9 +387,12 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="Экспорт и интеграции"
-                subtitle="Выгрузка встреч в Obsidian с защитой ваших правок по SHA-256 и ссылки Jira."
+                subtitle="Выгрузка заметок в Obsidian и автоматические ссылки на задачи Jira."
               />
-              <SettingCard title="База знаний (Obsidian)">
+              <SettingCard
+                title="База знаний (Obsidian)"
+                tip="Если вы отредактировали заметку в Obsidian вручную, Meet заметит это и не затрёт ваши правки при повторной выгрузке."
+              >
                 <SettingRow label="Папка встреч в базе знаний">
                   <div className="flex items-center gap-1.5">
                     <input
@@ -402,18 +421,23 @@ export function SettingsView({
                       Выбрать…
                     </Button>
                     {settings.export.meetings_dir && (
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        title="Открыть папку"
-                        className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-                        onClick={() =>
-                          settings.export.meetings_dir &&
-                          api.openPath(settings.export.meetings_dir)
-                        }
-                      >
-                        <FolderOpen className="h-3.5 w-3.5" />
-                      </Button>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="icon-sm"
+                            variant="ghost"
+                            aria-label="Открыть папку"
+                            className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                            onClick={() =>
+                              settings.export.meetings_dir &&
+                              api.openPath(settings.export.meetings_dir)
+                            }
+                          >
+                            <FolderOpen className="h-3.5 w-3.5" />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="bottom">Открыть папку</TooltipContent>
+                      </Tooltip>
                     )}
                   </div>
                 </SettingRow>
@@ -528,7 +552,7 @@ export function SettingsView({
             <>
               <SectionHeader
                 title="Система"
-                subtitle="Сведения о приложении, индекс SQLite FTS5 и режим разработчика."
+                subtitle="Версия приложения, состояние системы и инструменты диагностики."
               />
               <SettingCard title="О программе">
                 <SettingRow
@@ -547,6 +571,16 @@ export function SettingsView({
                     <span className="font-mono text-xs font-medium">
                       {bootstrap.version}
                     </span>
+                    {onOpenWhatsNew && (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 rounded-lg px-2.5 text-xs"
+                        onClick={onOpenWhatsNew}
+                      >
+                        Что нового
+                      </Button>
+                    )}
                     <Button
                       size="sm"
                       variant="secondary"
@@ -574,10 +608,13 @@ export function SettingsView({
                     )}
                   </div>
                 </SettingRow>
-                <SettingRow label="Индекс библиотеки">
+                <SettingRow
+                  label="Библиотека встреч"
+                  tip="Поисковый индекс обновляется автоматически и позволяет мгновенно искать по всем расшифровкам."
+                >
                   <span className="text-xs text-muted">
-                    {bootstrap.stats.total_recordings} встреч проиндексировано за{" "}
-                    {bootstrap.stats.indexed_in_ms} мс
+                    {bootstrap.stats.total_recordings} встреч в быстром поиске (
+                    {bootstrap.stats.indexed_in_ms} мс)
                   </span>
                 </SettingRow>
                 <SettingRow label="Мастер первоначальной настройки">
@@ -602,7 +639,7 @@ export function SettingsView({
                   <>
                     <SettingRow
                       label="Занято на диске"
-                      hint="Записи, локальные веса ONNX и временный кэш аудиоплеера"
+                      hint="Записи, модели распознавания и кэш плеера"
                     >
                       <div className="flex flex-wrap justify-end gap-1.5 text-[11px]">
                         <span className="rounded-lg bg-surface px-2 py-1 font-mono text-muted">
@@ -618,46 +655,64 @@ export function SettingsView({
                     </SettingRow>
                     <SettingRow
                       label="Разрешения и захват"
-                      hint="Микрофон и нативный захват системного звука"
+                      hint="Доступ к микрофону и звуку собеседников"
                     >
                       <div className="flex flex-wrap justify-end gap-1.5 text-[11px]">
                         <span
                           className={`rounded-lg px-2 py-1 font-medium ${
                             diagnosticsQ.data.permissions.microphone === "granted"
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                              : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                              : "bg-amber-500/15 text-amber-700 dark:text-amber-400"
                           }`}
                         >
-                          Микрофон: {diagnosticsQ.data.permissions.microphone}
+                          Микрофон:{" "}
+                          {diagnosticsQ.data.permissions.microphone === "granted"
+                            ? "разрешён"
+                            : "нет доступа"}
                         </span>
-                        <span
-                          className={`rounded-lg px-2 py-1 font-medium ${
-                            diagnosticsQ.data.permissions.process_tap_supported ||
-                            diagnosticsQ.data.permissions.screen_recording
-                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                              : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                          }`}
-                        >
-                          Системный звук:{" "}
-                          {diagnosticsQ.data.permissions.process_tap_supported
-                            ? "Process Tap"
-                            : diagnosticsQ.data.permissions.screen_recording
-                              ? "ScreenCaptureKit"
-                              : "нет доступа"}
-                        </span>
+                        <Tooltip>
+                          <TooltipTrigger asChild>
+                            <span
+                              className={`rounded-lg px-2 py-1 font-medium ${
+                                diagnosticsQ.data.permissions.process_tap_supported ||
+                                diagnosticsQ.data.permissions.screen_recording
+                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-400"
+                                  : "bg-amber-500/15 text-amber-700 dark:text-amber-400"
+                              }`}
+                            >
+                              Системный звук:{" "}
+                              {diagnosticsQ.data.permissions.process_tap_supported ||
+                              diagnosticsQ.data.permissions.screen_recording
+                                ? "готов"
+                                : "нет доступа"}
+                            </span>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">
+                            {diagnosticsQ.data.permissions.process_tap_supported
+                              ? "Используется прямой захват звука (Process Tap)"
+                              : diagnosticsQ.data.permissions.screen_recording
+                                ? "Используется системный захват (ScreenCaptureKit)"
+                                : "Выдайте разрешение на запись аудио в системных настройках"}
+                          </TooltipContent>
+                        </Tooltip>
                       </div>
                     </SettingRow>
-                    <SettingRow
-                      label="Найденные AI-провайдеры"
-                      hint="Доступные локальные CLI и API для итогов и ассистента"
-                    >
-                      <div className="flex flex-wrap justify-end gap-1.5 text-[11px]">
+                    <div className="space-y-2 py-3">
+                      <div>
+                        <div className="text-[13px] font-medium text-foreground">
+                          Подключения ИИ
+                        </div>
+                        <div className="mt-0.5 text-xs text-muted">
+                          Найденные сервисы на этом компьютере
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[11px]">
                         {diagnosticsQ.data.providers.map((p) => (
                           <span
                             key={p.id}
                             className={`rounded-lg px-2 py-1 ${
                               p.available
-                                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                ? "bg-emerald-500/15 font-medium text-emerald-700 dark:text-emerald-400"
                                 : "bg-surface text-muted"
                             }`}
                           >
@@ -665,7 +720,7 @@ export function SettingsView({
                           </span>
                         ))}
                       </div>
-                    </SettingRow>
+                    </div>
                     <SettingRow
                       label="Служебная папка данных"
                       hint={diagnosticsQ.data.data_dir}
@@ -697,8 +752,9 @@ export function SettingsView({
 
               <SettingCard title="Для разработчиков">
                 <SettingRow
-                  label="Показать инженерные настройки"
-                  hint="Локальный HTTP API, TTL ML-воркера и прямой доступ к config.json"
+                  label="Показать расширенные параметры"
+                  hint="Локальный API, управление памятью и файл настроек"
+                  tip="Обычно не требуется: нужно для интеграций с внешними скриптами и тонкой отладки."
                 >
                   <Switch
                     checked={settings.developer.enabled}
@@ -707,7 +763,10 @@ export function SettingsView({
                 </SettingRow>
                 {settings.developer.enabled && (
                   <>
-                    <SettingRow label="Локальный HTTP API (127.0.0.1)">
+                    <SettingRow
+                      label="Локальный HTTP API"
+                      tip="Открывает доступ к API на 127.0.0.1 только с этого компьютера."
+                    >
                       <Switch
                         checked={settings.developer.http_api_enabled}
                         onCheckedChange={(v) =>
@@ -717,7 +776,7 @@ export function SettingsView({
                     </SettingRow>
                     <SettingRow
                       label="Порт HTTP API"
-                      hint="Применяется после перезапуска Meet (по умолчанию 8766)"
+                      hint="Применяется после перезапуска (по умолчанию 8766)"
                     >
                       <input
                         type="number"
@@ -734,8 +793,9 @@ export function SettingsView({
                       />
                     </SettingRow>
                     <SettingRow
-                      label="Выгрузка ML-моделей из RAM (сек)"
-                      hint="Через сколько секунд простоя освобождать память (0 — не выгружать)"
+                      label="Выгрузка моделей из памяти (сек)"
+                      hint="Через сколько секунд простоя освобождать память"
+                      tip="Укажите 0, чтобы держать модели загруженными для мгновенного старта расшифровки."
                     >
                       <input
                         type="number"
@@ -785,14 +845,19 @@ function SectionHeader({ title, subtitle }: { title: string; subtitle: string })
 
 function SettingCard({
   title,
+  tip,
   children,
 }: {
   title: string;
+  tip?: string;
   children: React.ReactNode;
 }) {
   return (
     <section className="space-y-2">
-      <h3 className="px-1 text-xs font-semibold text-muted">{title}</h3>
+      <div className="flex items-center gap-1.5 px-1">
+        <h3 className="text-xs font-semibold text-muted">{title}</h3>
+        {tip && <InfoTip text={tip} />}
+      </div>
       <div className="divide-y divide-separator/60 rounded-2xl border border-border/65 bg-surface-secondary/40 px-4 shadow-2xs">
         {children}
       </div>
@@ -803,16 +868,21 @@ function SettingCard({
 function SettingRow({
   label,
   hint,
+  tip,
   children,
 }: {
   label: string;
   hint?: string;
+  tip?: string;
   children: React.ReactNode;
 }) {
   return (
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
-        <div className="text-[13px] font-medium text-foreground">{label}</div>
+        <div className="flex items-center gap-1.5 text-[13px] font-medium text-foreground">
+          <span>{label}</span>
+          {tip && <InfoTip text={tip} />}
+        </div>
         {hint && <div className="mt-0.5 text-xs text-muted">{hint}</div>}
       </div>
       <div className="shrink-0">{children}</div>
@@ -823,25 +893,31 @@ function SettingRow({
 function FolderSettingRow({
   label,
   hint,
+  tip,
   path,
   onPick,
   onOpen,
 }: {
   label: string;
   hint?: string;
+  tip?: string;
   path: string;
   onPick: () => void;
   onOpen: () => void;
 }) {
   return (
-    <SettingRow label={label} hint={hint}>
+    <SettingRow label={label} hint={hint} tip={tip}>
       <div className="flex items-center gap-1.5">
-        <span
-          title={path}
-          className="max-w-[210px] truncate rounded-lg bg-surface px-2.5 py-1 font-mono text-[11px] text-muted"
-        >
-          {path}
-        </span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span className="max-w-[210px] truncate rounded-lg bg-surface px-2.5 py-1 font-mono text-[11px] text-muted">
+              {path}
+            </span>
+          </TooltipTrigger>
+          <TooltipContent side="bottom" className="max-w-[360px] break-all font-mono text-[11px]">
+            {path}
+          </TooltipContent>
+        </Tooltip>
         <Button
           size="sm"
           variant="secondary"
@@ -850,15 +926,20 @@ function FolderSettingRow({
         >
           Выбрать…
         </Button>
-        <Button
-          size="icon-sm"
-          variant="ghost"
-          title="Открыть папку"
-          className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
-          onClick={onOpen}
-        >
-          <FolderOpen className="h-3.5 w-3.5" />
-        </Button>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Открыть папку"
+              className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+              onClick={onOpen}
+            >
+              <FolderOpen className="h-3.5 w-3.5" />
+            </Button>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Открыть папку</TooltipContent>
+        </Tooltip>
       </div>
     </SettingRow>
   );

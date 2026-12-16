@@ -6,6 +6,7 @@ import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Spinner } from "../../components/ui/spinner";
 import { formatDuration, speakerBadgeClass } from "../../lib/format";
+import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { playClock, useUiStore } from "../../lib/store";
 import type { ImproveEdit } from "../../lib/types";
@@ -50,7 +51,14 @@ export function ImproveDialog({
 
   const previewMut = useMutation({
     mutationFn: (chosenScope: "terms" | "all") =>
-      api.previewImproveTranscript(recordingId, chosenScope),
+      trackActivity(
+        {
+          id: `improve-preview-${recordingId}`,
+          label: "Проверяю термины и ошибки",
+          recordingId,
+        },
+        () => api.previewImproveTranscript(recordingId, chosenScope),
+      ),
     onMutate: () => {
       setErr(null);
       setPhase("loading");
@@ -70,7 +78,14 @@ export function ImproveDialog({
       const selected = edits
         .filter((e) => e.checked && e.new_text.trim() && e.new_text.trim() !== e.old_text)
         .map((e) => ({ index: e.index, new_text: e.new_text.trim() }));
-      return api.applyImproveEdits(recordingId, selected);
+      return trackActivity(
+        {
+          id: `improve-apply-${recordingId}`,
+          label: "Применяю правки расшифровки",
+          recordingId,
+        },
+        () => api.applyImproveEdits(recordingId, selected),
+      );
     },
     onSuccess: (count) => {
       onApplied();
@@ -157,7 +172,7 @@ export function ImproveDialog({
                         Термины и ошибки речи
                       </div>
                       <p className="mt-1 text-[11px] leading-snug text-muted">
-                        Дополнительно находит явные ослышки ASR в обычных словах без переписывания стиля
+                        Исправляет явные ошибки распознавания в обычных словах, не меняя смысл фраз
                       </p>
                     </button>
                   </div>

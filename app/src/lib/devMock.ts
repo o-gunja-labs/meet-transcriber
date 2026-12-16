@@ -408,7 +408,14 @@ function buildDetail(id: string): RecordingDetail {
             { title: "Финальная проверка и выпуск 1.0", short: "Выпуск 1.0", start_i: 4, end_i: 5 },
           ],
           importance: { "0": 0.45, "1": 0.6, "2": 0.92, "3": 0.78, "4": 0.88, "5": 0.55 },
-          phrase_types: { "2": "decision", "4": "task", "5": "decision" },
+          phrase_types: {
+            "0": "statement",
+            "1": "objection",
+            "2": "decision",
+            "3": "action",
+            "4": "task",
+            "5": "agreement",
+          },
           insights: [
             {
               id: "i1",

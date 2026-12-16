@@ -14,7 +14,12 @@ import {
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
-import { formatDuration, formatShortDuration, speakerBadgeClass } from "../../lib/format";
+import {
+  formatDuration,
+  formatShortDuration,
+  speakerBadgeClass,
+  speakerBarClass,
+} from "../../lib/format";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, useUiStore } from "../../lib/store";
@@ -74,6 +79,14 @@ export function SpeakersDrawer({
       .filter((v) => !q || v.name.toLowerCase().includes(q))
       .slice(0, 6);
   }, [draftName, editing, voices]);
+
+  const roleByVoiceName = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const v of voices) {
+      if (v.role) map.set(v.name, v.role);
+    }
+    return map;
+  }, [voices]);
 
   const sampleStartBySpeaker = useMemo(() => {
     const map = new Map<string, number>();
@@ -186,6 +199,7 @@ export function SpeakersDrawer({
             const suggestions = spk.suggestions ?? [];
             const sampleStart = sampleStartBySpeaker.get(spk.name);
             const isFiltered = speakerFilter === spk.name;
+            const spkRole = roleByVoiceName.get(spk.name);
 
             return (
               <div
@@ -194,15 +208,27 @@ export function SpeakersDrawer({
                   isFiltered ? "border-accent/60 ring-1 ring-accent/25" : "border-border/60"
                 }`}
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`truncate rounded-md px-2 py-0.5 text-xs font-medium ${speakerBadgeClass(
-                      spk.name,
-                    )}`}
-                  >
-                    {spk.name}
-                  </span>
-                  <div className="flex shrink-0 items-center gap-1">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[11px] font-semibold ${speakerBadgeClass(
+                        spk.name,
+                      )}`}
+                    >
+                      {spk.name.slice(0, 1).toUpperCase()}
+                    </span>
+                    <div className="min-w-0">
+                      <div className="truncate text-[13px] font-semibold leading-tight text-foreground">
+                        {spk.name}
+                      </div>
+                      {spkRole && (
+                        <div className="truncate text-[10.5px] leading-tight text-muted">
+                          {spkRole}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1 pt-0.5">
                     <Tooltip>
                       <TooltipTrigger asChild>
                         <button
@@ -235,27 +261,35 @@ export function SpeakersDrawer({
                   </div>
                 </div>
 
-                {/* Полоса доли речи */}
-                <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-surface-secondary">
+                {/* Полоса доли речи в цвете спикера */}
+                <div className="mt-2.5 h-1 w-full overflow-hidden rounded-full bg-surface-secondary">
                   <div
-                    className="h-full rounded-full bg-accent/75"
+                    className={`h-full rounded-full ${speakerBarClass(spk.name)}`}
                     style={{ width: `${Math.max(4, spk.share_pct)}%` }}
                   />
                 </div>
 
-                <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted">
+                <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-muted">
                   <span>
                     {formatShortDuration(spk.duration_s)}, реплик: {spk.segment_count}
                   </span>
                   {spk.in_voice_db && (
-                    <span className="flex items-center gap-0.5 text-emerald-600 dark:text-emerald-400">
-                      <UserCheck className="h-3 w-3" />В базе
-                    </span>
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <span className="inline-flex items-center gap-1 rounded-md bg-surface-secondary/80 px-1.5 py-0.5 text-[10.5px] font-medium text-muted">
+                          <UserCheck className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                          В базе
+                        </span>
+                      </TooltipTrigger>
+                      <TooltipContent side="left">
+                        Голос сохранён и узнаётся в новых встречах
+                      </TooltipContent>
+                    </Tooltip>
                   )}
                 </div>
 
                 {spk.sample_quote && (
-                  <div className="mt-2 flex items-start gap-2 rounded-lg bg-surface-secondary/45 px-2 py-1.5">
+                  <div className="mt-2 flex items-start gap-2 rounded-lg border border-border/45 bg-surface-secondary/40 px-2.5 py-1.5">
                     {hasAudio && sampleStart !== undefined && (
                       <Tooltip>
                         <TooltipTrigger asChild>
@@ -263,7 +297,7 @@ export function SpeakersDrawer({
                             type="button"
                             aria-label={`Прослушать голос «${spk.name}»`}
                             onClick={() => playClock.seek(sampleStart)}
-                            className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-accent/15 text-accent transition-colors hover:bg-accent hover:text-accent-foreground"
+                            className="mt-0.5 flex h-5 w-5 shrink-0 items-center justify-center rounded-full border border-border/70 bg-surface text-foreground transition-colors hover:border-accent hover:bg-accent hover:text-accent-foreground"
                           >
                             <Play className="h-2.5 w-2.5 translate-x-[0.5px] fill-current" />
                           </button>
@@ -281,25 +315,47 @@ export function SpeakersDrawer({
 
                 {/* Подсказки похожих голосов из базы (в 1 клик) */}
                 {suggestions.length > 0 && !isEditing && (
-                  <div className="mt-2 flex flex-wrap items-center gap-1">
-                    <span className="text-[10px] text-muted">Похож на:</span>
-                    {suggestions.map((s) => (
-                      <button
-                        key={s.name}
-                        type="button"
-                        disabled={renameMut.isPending}
-                        onClick={() =>
-                          renameMut.mutate({
-                            oldName: spk.name,
-                            newName: s.name,
-                            save: spk.has_embedding,
-                          })
-                        }
-                        className="rounded-md bg-accent/10 px-1.5 py-0.5 text-[10px] font-medium text-accent transition-colors hover:bg-accent/20"
-                      >
-                        {s.name} ({s.score_pct}%)
-                      </button>
-                    ))}
+                  <div className="mt-2.5 space-y-1.5">
+                    <div className="text-[10.5px] font-medium text-muted">
+                      Похож на
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {suggestions.map((s) => (
+                        <Tooltip key={s.name}>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              disabled={renameMut.isPending}
+                              onClick={() =>
+                                renameMut.mutate({
+                                  oldName: spk.name,
+                                  newName: s.name,
+                                  save: spk.has_embedding,
+                                })
+                              }
+                              className="inline-flex max-w-full items-center gap-1.5 rounded-lg border border-border/70 bg-surface-secondary/45 px-2 py-1 text-[11px] transition-colors hover:border-accent/55 hover:bg-surface"
+                            >
+                              <span
+                                className={`flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[8.5px] font-semibold ${speakerBadgeClass(
+                                  s.name,
+                                )}`}
+                              >
+                                {s.name.slice(0, 1).toUpperCase()}
+                              </span>
+                              <span className="truncate font-medium text-foreground">
+                                {s.name}
+                              </span>
+                              <span className="shrink-0 font-mono text-[10px] tabular-nums text-muted">
+                                {s.score_pct}%
+                              </span>
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="top">
+                            Переименовать в «{s.name}» (сходство {s.score_pct}%)
+                          </TooltipContent>
+                        </Tooltip>
+                      ))}
+                    </div>
                   </div>
                 )}
 
@@ -391,7 +447,7 @@ export function SpeakersDrawer({
                         setDraftName(spk.name);
                         setSaveVoice(!spk.in_voice_db && spk.has_embedding);
                       }}
-                      className="text-[11px] font-medium text-accent hover:underline"
+                      className="text-[11px] font-medium text-foreground/80 transition-colors hover:text-accent"
                     >
                       Переименовать или объединить
                     </button>
@@ -435,7 +491,7 @@ export function SpeakersDrawer({
             </Button>
           </TooltipTrigger>
           <TooltipContent side="top">
-            Настроить и переразделить спикеров без повторного ASR
+            Разделить голоса заново, не переделывая текст
           </TooltipContent>
         </Tooltip>
       </div>

@@ -12,7 +12,6 @@ import { SelectField } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   BookUp,
   Calendar,
@@ -46,12 +45,16 @@ import { MarkdownView } from "../../components/MarkdownView";
 import {
   CATEGORY_LABELS,
   PHRASE_TYPE_LABELS,
+  PHRASE_TYPE_ORDER,
   categoryLabel,
   formatDateFull,
   formatDuration,
   formatShortDuration,
+  isVisiblePhraseType,
+  normalizePhraseType,
   speakerBadgeClass,
 } from "../../lib/format";
+import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/store";
@@ -215,34 +218,82 @@ export function RecordingCard({
   };
 
   const summaryMut = useMutation({
-    mutationFn: () => api.generateSummary(recordingId),
+    mutationFn: () =>
+      trackActivity(
+        {
+          id: `summary-${recordingId}`,
+          label: "Составляю итоги",
+          detail: detail?.summary.title,
+          recordingId,
+        },
+        () => api.generateSummary(recordingId),
+      ),
     onSuccess: () => {
       setAiMessage(null);
+      showToast("Итоги встречи готовы", "success");
       refreshCard();
     },
-    onError: (e) => setAiMessage(String(e)),
+    onError: (e) => {
+      setAiMessage(String(e));
+      showToast(`Не удалось составить итоги: ${String(e)}`, "error");
+    },
   });
 
   const analysisMut = useMutation({
-    mutationFn: () => api.generateAnalysis(recordingId),
+    mutationFn: () =>
+      trackActivity(
+        {
+          id: `analysis-${recordingId}`,
+          label: "Главы и важные моменты",
+          detail: detail?.summary.title,
+          recordingId,
+        },
+        () => api.generateAnalysis(recordingId),
+      ),
     onSuccess: () => {
       setAiMessage(null);
+      showToast("Главы и важные моменты обновлены", "success");
       refreshCard();
     },
-    onError: (e) => setAiMessage(String(e)),
+    onError: (e) => {
+      setAiMessage(String(e));
+      showToast(`Ошибка анализа: ${String(e)}`, "error");
+    },
   });
 
   const titleMut = useMutation({
-    mutationFn: () => api.generateTitle(recordingId),
+    mutationFn: () =>
+      trackActivity(
+        {
+          id: `title-${recordingId}`,
+          label: "Подбираю название",
+          detail: detail?.summary.title,
+          recordingId,
+        },
+        () => api.generateTitle(recordingId),
+      ),
     onSuccess: () => {
       setAiMessage(null);
+      showToast("Название встречи обновлено", "success");
       refreshCard();
     },
-    onError: (e) => setAiMessage(String(e)),
+    onError: (e) => {
+      setAiMessage(String(e));
+      showToast(`Не удалось подобрать название: ${String(e)}`, "error");
+    },
   });
 
   const exportKbMut = useMutation({
-    mutationFn: () => api.exportToKb(recordingId, false),
+    mutationFn: () =>
+      trackActivity(
+        {
+          id: `export-kb-${recordingId}`,
+          label: "Выгружаю в базу знаний",
+          detail: detail?.summary.title,
+          recordingId,
+        },
+        () => api.exportToKb(recordingId, false),
+      ),
     onSuccess: (res) => {
       const skipped =
         res.skipped_modified.length > 0
@@ -344,10 +395,13 @@ export function RecordingCard({
   const analysis = detail?.analysis ?? null;
 
   const chapterBySeg = useMemo(() => {
-    const map = new Map<number, Chapter>();
-    for (const ch of analysis?.chapters ?? []) {
-      map.set(ch.start_i, ch);
-    }
+    const map = new Map<number, { chapter: Chapter; order: number }>();
+    const sorted = [...(analysis?.chapters ?? [])].sort(
+      (a, b) => a.start_i - b.start_i,
+    );
+    sorted.forEach((ch, idx) => {
+      map.set(ch.start_i, { chapter: ch, order: idx + 1 });
+    });
     return map;
   }, [analysis]);
 
@@ -355,7 +409,7 @@ export function RecordingCard({
     const out: {
       idx: number;
       seg: Segment;
-      chapter?: Chapter;
+      chapter?: { chapter: Chapter; order: number };
       sameAsPrevSpeaker: boolean;
     }[] = [];
     for (let i = 0; i < segments.length; i++) {
@@ -365,7 +419,7 @@ export function RecordingCard({
         if (imp < 0.65) continue;
       }
       if (phraseTypeFilter) {
-        const pt = analysis?.phrase_types[String(i)];
+        const pt = normalizePhraseType(analysis?.phrase_types[String(i)]);
         if (pt !== phraseTypeFilter) continue;
       }
       if (speakerFilter && seg.speaker !== speakerFilter) {
@@ -377,7 +431,7 @@ export function RecordingCard({
         !chapter &&
           prev &&
           prev.seg.speaker === seg.speaker &&
-          seg.start - prev.seg.end < 45,
+          seg.start - prev.seg.end < 90,
       );
       out.push({ idx: i, seg, chapter, sameAsPrevSpeaker });
     }
@@ -387,10 +441,29 @@ export function RecordingCard({
   const availablePhraseTypes = useMemo(() => {
     if (!analysis) return [];
     const counts = new Map<string, number>();
-    for (const pt of Object.values(analysis.phrase_types)) {
+    for (const rawPt of Object.values(analysis.phrase_types)) {
+      if (!isVisiblePhraseType(rawPt)) continue;
+      const pt = normalizePhraseType(rawPt);
       counts.set(pt, (counts.get(pt) ?? 0) + 1);
     }
-    return Array.from(counts.entries());
+    const orderMap = new Map<string, number>(
+      PHRASE_TYPE_ORDER.map((k, idx) => [k, idx]),
+    );
+    return Array.from(counts.entries()).sort(([a], [b]) => {
+      const ia = orderMap.get(a) ?? 999;
+      const ib = orderMap.get(b) ?? 999;
+      if (ia !== ib) return ia - ib;
+      return a.localeCompare(b, "ru");
+    });
+  }, [analysis]);
+
+  const importantCount = useMemo(() => {
+    if (!analysis) return 0;
+    let count = 0;
+    for (const val of Object.values(analysis.importance)) {
+      if (val >= 0.7) count++;
+    }
+    return count;
   }, [analysis]);
 
   const categoryOptions = useMemo(() => {
@@ -420,14 +493,16 @@ export function RecordingCard({
   }, [detail?.summary.group_id, groups]);
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const virtualizer = useVirtualizer({
-    count: visibleSegments.length,
-    getScrollElement: () => scrollRef.current,
-    estimateSize: () => 74,
-    overscan: 14,
-  });
-  const virtualizerRef = useRef(virtualizer);
-  virtualizerRef.current = virtualizer;
+
+  const scrollToSegment = useCallback(
+    (segIdx: number, block: ScrollLogicalPosition = "center") => {
+      const container = scrollRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(`[data-seg-idx="${segIdx}"]`);
+      el?.scrollIntoView({ block, behavior: "auto" });
+    },
+    [],
+  );
 
   const activeSearchQuery =
     cardTab === "transcript" && searchOpen ? searchQuery.trim() : "";
@@ -477,26 +552,22 @@ export function RecordingCard({
     }
     const target = searchMatches[safeMatchIdx];
     if (!target) return;
-    virtualizerRef.current.scrollToIndex(target.visibleRowIdx, { align: "center" });
-  }, [activeSearchQuery, cardTab, safeMatchIdx, searchMatches]);
+    scrollToSegment(target.segIdx, "center");
+  }, [activeSearchQuery, cardTab, safeMatchIdx, scrollToSegment, searchMatches]);
 
   const goNextMatch = useCallback(() => {
     if (searchMatches.length === 0) return;
     const next = (safeMatchIdx + 1) % searchMatches.length;
     setActiveMatchIdx(next);
-    virtualizerRef.current.scrollToIndex(searchMatches[next].visibleRowIdx, {
-      align: "center",
-    });
-  }, [safeMatchIdx, searchMatches]);
+    scrollToSegment(searchMatches[next].segIdx, "center");
+  }, [safeMatchIdx, scrollToSegment, searchMatches]);
 
   const goPrevMatch = useCallback(() => {
     if (searchMatches.length === 0) return;
     const prev = (safeMatchIdx - 1 + searchMatches.length) % searchMatches.length;
     setActiveMatchIdx(prev);
-    virtualizerRef.current.scrollToIndex(searchMatches[prev].visibleRowIdx, {
-      align: "center",
-    });
-  }, [safeMatchIdx, searchMatches]);
+    scrollToSegment(searchMatches[prev].segIdx, "center");
+  }, [safeMatchIdx, scrollToSegment, searchMatches]);
 
   const openTextFixWithSelection = useCallback(() => {
     const sel = window.getSelection?.()?.toString().trim() ?? "";
@@ -544,20 +615,21 @@ export function RecordingCard({
 
   const playTime = usePlayTime();
 
-  const activePlayingRowIdx = useMemo(() => {
+  const activePlayingSegIdx = useMemo(() => {
     if (playTime <= 0 || cardTab !== "transcript") return -1;
-    return visibleSegments.findIndex(
+    const hit = visibleSegments.find(
       ({ seg }) => playTime >= seg.start && playTime <= seg.end + 0.15,
     );
+    return hit ? hit.idx : -1;
   }, [cardTab, playTime, visibleSegments]);
 
   const lastFollowedIdxRef = useRef(-1);
   useEffect(() => {
-    if (!followPlayback || activePlayingRowIdx < 0) return;
-    if (activePlayingRowIdx === lastFollowedIdxRef.current) return;
-    lastFollowedIdxRef.current = activePlayingRowIdx;
-    virtualizerRef.current.scrollToIndex(activePlayingRowIdx, { align: "auto" });
-  }, [activePlayingRowIdx, followPlayback]);
+    if (!followPlayback || activePlayingSegIdx < 0) return;
+    if (activePlayingSegIdx === lastFollowedIdxRef.current) return;
+    lastFollowedIdxRef.current = activePlayingSegIdx;
+    scrollToSegment(activePlayingSegIdx, "nearest");
+  }, [activePlayingSegIdx, followPlayback, scrollToSegment]);
 
   const jumpToSegment = useCallback(
     (segIdx: number) => {
@@ -569,10 +641,10 @@ export function RecordingCard({
       setOnlyImportant(false);
       playClock.seek(targetSeg.start);
       requestAnimationFrame(() => {
-        virtualizerRef.current.scrollToIndex(segIdx, { align: "center" });
+        scrollToSegment(segIdx, "center");
       });
     },
-    [segments, setCardTab, setOnlyImportant, setPhraseTypeFilter, setSpeakerFilter],
+    [scrollToSegment, segments, setCardTab, setOnlyImportant, setPhraseTypeFilter, setSpeakerFilter],
   );
 
   if (isLoading) {
@@ -883,20 +955,33 @@ export function RecordingCard({
             {/* Правый блок действий */}
             <div className="flex shrink-0 items-center gap-1.5">
               {summary.has_transcript ? (
-                <Button
-                  size="sm"
-                  variant={summary.kb_export_path ? "secondary" : "default"}
-                  disabled={exportKbMut.isPending}
-                  className="h-8 gap-1.5 rounded-xl px-3 text-xs shadow-2xs"
-                  onClick={() => exportKbMut.mutate()}
-                >
-                  <BookUp className="h-3.5 w-3.5" />
-                  {exportKbMut.isPending
-                    ? "Выгружаю…"
-                    : summary.kb_export_path
-                      ? "Обновить в базе"
-                      : "В базу знаний"}
-                </Button>
+                <Tooltip>
+                  <TooltipTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant={summary.kb_export_path ? "secondary" : "default"}
+                      disabled={exportKbMut.isPending}
+                      className="h-8 gap-1.5 rounded-xl px-3 text-xs shadow-2xs"
+                      onClick={() => exportKbMut.mutate()}
+                    >
+                      {exportKbMut.isPending ? (
+                        <Spinner size="sm" />
+                      ) : (
+                        <BookUp className="h-3.5 w-3.5" />
+                      )}
+                      {exportKbMut.isPending
+                        ? "Выгружаю…"
+                        : summary.kb_export_path
+                          ? "Обновить в базе"
+                          : "В базу знаний"}
+                    </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">
+                    {summary.kb_export_path
+                      ? "Обновить заметку и расшифровку в базе знаний"
+                      : "Сохранить итоги и расшифровку в вашу базу знаний"}
+                  </TooltipContent>
+                </Tooltip>
               ) : summary.has_audio ? (
                 <Button
                   size="sm"
@@ -905,10 +990,14 @@ export function RecordingCard({
                   className="h-8 gap-1.5 rounded-xl px-3.5 text-xs shadow-2xs"
                   onClick={() => transcribeMut.mutate()}
                 >
-                  <RefreshCw
-                    className={`h-3.5 w-3.5 ${isJobRunning ? "animate-spin" : ""}`}
-                  />
-                  Расшифровать
+                  {isJobRunning || transcribeMut.isPending ? (
+                    <Spinner size="sm" />
+                  ) : (
+                    <RefreshCw className="h-3.5 w-3.5" />
+                  )}
+                  {isJobRunning || transcribeMut.isPending
+                    ? "Расшифровываю…"
+                    : "Расшифровать"}
                 </Button>
               ) : null}
 
@@ -987,52 +1076,96 @@ export function RecordingCard({
                     <MoreHorizontal className="h-4 w-4" />
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-60">
+                <DropdownMenuContent align="end" className="w-72">
                   {summary.has_audio && summary.has_transcript && (
-                    <DropdownMenuItem onSelect={() => setRediarizeOpen(true)}>
-                      <Users className="h-3.5 w-3.5 text-muted" />
-                      Переразделить на спикеров…
+                    <DropdownMenuItem
+                      onSelect={() => setRediarizeOpen(true)}
+                      className="items-start py-2"
+                    >
+                      <Users className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          Переразделить спикеров…
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          Заново определить, кто говорит, не меняя текст
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   )}
                   {summary.has_audio && (
                     <DropdownMenuItem
                       disabled={isJobRunning || transcribeMut.isPending}
                       onSelect={triggerTranscribe}
+                      className="items-start py-2"
                     >
-                      <RefreshCw className="h-3.5 w-3.5 text-muted" />
-                      {summary.has_transcript
-                        ? "Перерасшифровать запись…"
-                        : "Запустить расшифровку"}
+                      <RefreshCw className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          {summary.has_transcript
+                            ? "Перерасшифровать запись…"
+                            : "Запустить расшифровку"}
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          Распознать речь с аудиофайла с нуля
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   )}
                   {summary.has_transcript && (
-                    <DropdownMenuItem onSelect={() => setImproveOpen(true)}>
-                      <Wand2 className="h-3.5 w-3.5 text-muted" />
-                      Улучшить расшифровку…
+                    <DropdownMenuItem
+                      onSelect={() => setImproveOpen(true)}
+                      className="items-start py-2"
+                    >
+                      <Wand2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          Поправить термины и ошибки…
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          ИИ найдёт искажённые названия и покажет правки
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   )}
                   {summary.has_transcript && (
                     <DropdownMenuItem
                       disabled={aiBusy}
                       onSelect={triggerAnalysis}
+                      className="items-start py-2"
                     >
-                      <Layers className="h-3.5 w-3.5 text-muted" />
-                      {analysisMut.isPending
-                        ? "Анализирую…"
-                        : analysis
-                          ? "Переанализировать…"
-                          : "Разбить на главы и важность"}
+                      <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          {analysisMut.isPending
+                            ? "Обновляю главы…"
+                            : analysis
+                              ? "Обновить главы и важность…"
+                              : "Главы и важные моменты"}
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          Разбить встречу на темы и отметить главное
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   )}
                   {summary.has_transcript && (
                     <DropdownMenuItem
                       disabled={aiBusy}
                       onSelect={() => titleMut.mutate()}
+                      className="items-start py-2"
                     >
-                      <Sparkles className="h-3.5 w-3.5 text-muted" />
-                      {titleMut.isPending
-                        ? "Подбираю название…"
-                        : "Предложить название"}
+                      <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          {titleMut.isPending
+                            ? "Подбираю название…"
+                            : "Подобрать название"}
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          ИИ предложит короткий заголовок по смыслу
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem
@@ -1042,12 +1175,12 @@ export function RecordingCard({
                     }}
                   >
                     <Pencil className="h-3.5 w-3.5 text-muted" />
-                    Переименовать встречу
+                    Переименовать вручную
                   </DropdownMenuItem>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem onSelect={() => api.openInFolder(recordingId)}>
                     <FolderOpen className="h-3.5 w-3.5 text-muted" />
-                    Показать папку на диске
+                    Открыть папку встречи
                   </DropdownMenuItem>
                   <DropdownMenuItem onSelect={() => api.openInTerminal(recordingId)}>
                     <Terminal className="h-3.5 w-3.5 text-muted" />
@@ -1094,22 +1227,59 @@ export function RecordingCard({
             </div>
           )}
 
+          {(aiBusy || exportKbMut.isPending) && (
+            <div className="meet-slide-down mt-3 space-y-1.5 rounded-xl border border-border/60 bg-surface/90 px-3.5 py-2 text-xs">
+              <div className="flex items-center gap-2 text-foreground">
+                <Spinner size="sm" />
+                <span className="font-medium">
+                  {summaryMut.isPending
+                    ? "Составляю итоги встречи…"
+                    : analysisMut.isPending
+                      ? "Разбиваю встречу на главы и отмечаю важное…"
+                      : titleMut.isPending
+                        ? "Подбираю название встречи…"
+                        : "Выгружаю заметку в базу знаний…"}
+                </span>
+              </div>
+              <div className="h-1 w-full overflow-hidden rounded-full bg-surface-tertiary">
+                <div className="meet-indeterminate h-full w-1/3 rounded-full bg-accent/80" />
+              </div>
+            </div>
+          )}
+
           {activeJob && (isJobRunning || activeJob.status === "failed") && (
             <div className="mt-3 space-y-1.5 rounded-xl border border-border/60 bg-surface/90 px-3.5 py-2.5 text-xs">
               <div className="flex items-center justify-between gap-2">
-                <span
-                  className={
-                    activeJob.status === "failed"
-                      ? "font-medium text-danger"
-                      : "font-medium text-foreground"
-                  }
-                >
-                  {activeJob.message}
-                </span>
-                {isJobRunning && (
-                  <span className="font-mono tabular-nums text-muted">
-                    {activeJob.percent}%
+                <div className="flex min-w-0 items-center gap-2">
+                  {isJobRunning && <Spinner size="sm" />}
+                  <span
+                    className={
+                      activeJob.status === "failed"
+                        ? "truncate font-medium text-danger"
+                        : "truncate font-medium text-foreground"
+                    }
+                  >
+                    {activeJob.message}
                   </span>
+                </div>
+                {isJobRunning && (
+                  <div className="flex shrink-0 items-center gap-2">
+                    <span className="font-mono tabular-nums text-muted">
+                      {activeJob.percent}%
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        api
+                          .cancelJob(recordingId)
+                          .then(() => showToast("Задача отменена", "info"))
+                          .catch(() => {});
+                      }}
+                      className="rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-secondary hover:text-danger"
+                    >
+                      Отменить
+                    </button>
+                  </div>
                 )}
               </div>
               {isJobRunning && (
@@ -1166,53 +1336,32 @@ export function RecordingCard({
               })}
             </nav>
 
-            {cardTab === "transcript" && (
-              <div className="flex flex-wrap items-center gap-1.5 pb-2">
-                {availablePhraseTypes.map(([pt, count]) => {
-                  const meta = PHRASE_TYPE_LABELS[pt] ?? {
-                    label: pt,
-                    className: "bg-surface-secondary text-muted",
-                  };
-                  const active = phraseTypeFilter === pt;
-                  return (
-                    <button
-                      key={pt}
-                      type="button"
-                      onClick={() => setPhraseTypeFilter(active ? null : pt)}
-                      className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-all ${
-                        active
-                          ? `${meta.className} ring-1 ring-current`
-                          : "bg-surface-secondary/80 text-muted hover:text-foreground"
-                      }`}
-                    >
-                      {meta.label} {count}
-                    </button>
-                  );
-                })}
-                {segments.length > 0 && (
-                  <>
-                    {summary.has_audio && (
-                      <Tooltip>
-                        <TooltipTrigger asChild>
-                          <Button
-                            size="icon-sm"
-                            variant={followPlayback ? "secondary" : "ghost"}
-                            aria-label="Следить за воспроизведением"
-                            onClick={() => setFollowPlayback((v) => !v)}
-                            className={`h-7 w-7 rounded-lg ${
-                              followPlayback ? "text-accent" : "text-muted hover:text-foreground"
-                            }`}
-                          >
-                            <Crosshair className="h-3.5 w-3.5" />
-                          </Button>
-                        </TooltipTrigger>
-                        <TooltipContent side="bottom">
-                          {followPlayback
-                            ? "Автопрокрутка за речью включена"
-                            : "Включить автопрокрутку за речью"}
-                        </TooltipContent>
-                      </Tooltip>
-                    )}
+            {cardTab === "transcript" && segments.length > 0 && (
+              <div className="flex items-center gap-1 pb-2">
+                {summary.has_audio && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        size="icon-sm"
+                        variant={followPlayback ? "secondary" : "ghost"}
+                        aria-label="Следить за воспроизведением"
+                        onClick={() => setFollowPlayback((v) => !v)}
+                        className={`h-7 w-7 rounded-lg ${
+                          followPlayback ? "text-accent" : "text-muted hover:text-foreground"
+                        }`}
+                      >
+                        <Crosshair className="h-3.5 w-3.5" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">
+                      {followPlayback
+                        ? "Автопрокрутка за речью включена"
+                        : "Включить автопрокрутку за речью"}
+                    </TooltipContent>
+                  </Tooltip>
+                )}
+                <Tooltip>
+                  <TooltipTrigger asChild>
                     <Button
                       size="sm"
                       variant={searchOpen ? "secondary" : "ghost"}
@@ -1233,6 +1382,11 @@ export function RecordingCard({
                       <Search className="h-3.5 w-3.5" />
                       Найти
                     </Button>
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Поиск по тексту расшифровки (⌘F)</TooltipContent>
+                </Tooltip>
+                <Tooltip>
+                  <TooltipTrigger asChild>
                     <Button
                       size="sm"
                       variant={textFixOpen ? "secondary" : "ghost"}
@@ -1242,8 +1396,9 @@ export function RecordingCard({
                       <Replace className="h-3.5 w-3.5" />
                       Заменить слово
                     </Button>
-                  </>
-                )}
+                  </TooltipTrigger>
+                  <TooltipContent side="bottom">Массовая замена слова по всей встрече (⌘E)</TooltipContent>
+                </Tooltip>
               </div>
             )}
             {cardTab === "summary" && summary.has_transcript && (
@@ -1255,9 +1410,13 @@ export function RecordingCard({
                   onClick={triggerSummary}
                   className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px]"
                 >
-                  <Sparkles className="h-3.5 w-3.5" />
+                  {summaryMut.isPending ? (
+                    <Spinner size="sm" />
+                  ) : (
+                    <Sparkles className="h-3.5 w-3.5" />
+                  )}
                   {summaryMut.isPending
-                    ? "Составляю…"
+                    ? "Составляю итоги…"
                     : detail.summary_md
                       ? "Пересобрать итоги"
                       : "Сформировать итоги"}
@@ -1284,30 +1443,63 @@ export function RecordingCard({
                       size="sm"
                       variant="outline"
                       disabled={aiBusy}
-                      className="h-7 gap-1 rounded-lg px-2.5 text-[11.5px]"
+                      className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px]"
                     >
-                      Инструменты ИИ
+                      {(analysisMut.isPending || titleMut.isPending) && (
+                        <Spinner size="sm" />
+                      )}
+                      {analysisMut.isPending
+                        ? "Анализирую…"
+                        : titleMut.isPending
+                          ? "Подбираю название…"
+                          : "Инструменты ИИ"}
                       <ChevronDown className="h-3.5 w-3.5 text-muted" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-56">
-                    <DropdownMenuItem onSelect={triggerAnalysis}>
-                      <Layers className="h-3.5 w-3.5 text-muted" />
-                      {analysisMut.isPending
-                        ? "Анализирую…"
-                        : analysis
-                          ? "Переанализировать…"
-                          : "Разбить на главы и важность"}
+                  <DropdownMenuContent align="end" className="w-72">
+                    <DropdownMenuItem
+                      onSelect={triggerAnalysis}
+                      className="items-start py-2"
+                    >
+                      <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          {analysis
+                            ? "Обновить главы и важность…"
+                            : "Главы и важные моменты"}
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          Разбить встречу на темы и отметить главное
+                        </div>
+                      </div>
                     </DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => setImproveOpen(true)}>
-                      <Wand2 className="h-3.5 w-3.5 text-muted" />
-                      Улучшить термины и текст…
+                    <DropdownMenuItem
+                      onSelect={() => setImproveOpen(true)}
+                      className="items-start py-2"
+                    >
+                      <Wand2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          Поправить термины и ошибки…
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          ИИ найдёт искажённые названия и покажет правки
+                        </div>
+                      </div>
                     </DropdownMenuItem>
-                    <DropdownMenuItem onSelect={() => titleMut.mutate()}>
-                      <Pencil className="h-3.5 w-3.5 text-muted" />
-                      {titleMut.isPending
-                        ? "Подбираю…"
-                        : "Подобрать название встречи"}
+                    <DropdownMenuItem
+                      onSelect={() => titleMut.mutate()}
+                      className="items-start py-2"
+                    >
+                      <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
+                      <div className="min-w-0">
+                        <div className="font-medium text-foreground">
+                          Подобрать название
+                        </div>
+                        <div className="text-[11px] leading-snug text-muted">
+                          ИИ предложит короткий заголовок по смыслу
+                        </div>
+                      </div>
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -1341,8 +1533,73 @@ export function RecordingCard({
               </div>
             )}
           </div>
+          {cardTab === "transcript" &&
+            (availablePhraseTypes.length > 0 || importantCount > 0) && (
+              <div className="meet-slide-down flex flex-wrap items-center gap-1.5 border-t border-separator/50 py-2">
+                {importantCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setOnlyImportant(!onlyImportant)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11.5px] font-medium transition-all duration-150 active:scale-95 ${
+                      onlyImportant
+                        ? "border-amber-500/35 bg-amber-500/14 text-amber-700 dark:text-amber-300"
+                        : "border-border/60 bg-surface/70 text-muted hover:border-border hover:bg-surface hover:text-foreground"
+                    }`}
+                  >
+                    <Sparkles className="h-3 w-3 text-amber-500" />
+                    <span>Важное</span>
+                    <span className="font-mono text-[10.5px] tabular-nums opacity-70">
+                      {importantCount}
+                    </span>
+                  </button>
+                )}
+                {availablePhraseTypes.map(([pt, count]) => {
+                  const meta = PHRASE_TYPE_LABELS[pt] ?? {
+                    label: pt,
+                    className: "bg-surface-secondary text-foreground/85",
+                    dotClass: "bg-muted",
+                  };
+                  const active = phraseTypeFilter === pt;
+                  return (
+                    <button
+                      key={pt}
+                      type="button"
+                      onClick={() => setPhraseTypeFilter(active ? null : pt)}
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 text-[11.5px] font-medium transition-all duration-150 active:scale-95 ${
+                        active
+                          ? `border-current/25 ${meta.className}`
+                          : "border-border/60 bg-surface/70 text-muted hover:border-border hover:bg-surface hover:text-foreground"
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-1.5 w-1.5 shrink-0 rounded-full ${meta.dotClass}`}
+                      />
+                      <span>{meta.label}</span>
+                      <span className="font-mono text-[10.5px] tabular-nums opacity-70">
+                        {count}
+                      </span>
+                    </button>
+                  );
+                })}
+                {(phraseTypeFilter || onlyImportant || speakerFilter) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPhraseTypeFilter(null);
+                      setOnlyImportant(false);
+                      setSpeakerFilter(null);
+                    }}
+                    className="ml-auto inline-flex items-center gap-1 rounded-lg px-2 py-0.5 text-[11px] font-medium text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
+                  >
+                    <X className="h-3 w-3" />
+                    Сбросить
+                  </button>
+                )}
+              </div>
+            )}
           {cardTab === "transcript" && searchOpen && segments.length > 0 && (
-            <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-surface/90 px-3 py-2 text-xs shadow-2xs">
+            <div className="meet-slide-down mb-3 flex flex-wrap items-center gap-2 rounded-xl border border-border/70 bg-surface/90 px-3 py-2 text-xs shadow-2xs">
               <div className="relative flex items-center">
                 <Search className="pointer-events-none absolute left-2.5 h-3.5 w-3.5 text-muted" />
                 <input
@@ -1431,8 +1688,8 @@ export function RecordingCard({
                 </p>
                 <p className="text-xs leading-relaxed text-muted">
                   {segments.length === 0
-                    ? "Нажмите «Расшифровать» вверху справа — локальный движок обработает запись прямо на устройстве."
-                    : "Снимите фильтр по спикеру, типу реплики или режиму «Только важное», чтобы увидеть весь диалог."}
+                    ? "Нажмите «Расшифровать» вверху справа — запись обработается прямо на вашем компьютере."
+                    : "Снимите фильтр по спикеру, типу реплики или «Важное», чтобы увидеть весь диалог."}
                 </p>
                 {segments.length > 0 && (
                   <Button
@@ -1450,25 +1707,24 @@ export function RecordingCard({
                 )}
               </div>
             ) : (
-              <div className="mx-auto max-w-3xl pb-6">
-                <div
-                  style={{
-                    height: `${virtualizer.getTotalSize()}px`,
-                    position: "relative",
-                    width: "100%",
-                  }}
-                >
-                  {virtualizer.getVirtualItems().map((vItem) => {
-                    const { idx, seg, chapter, sameAsPrevSpeaker } =
-                      visibleSegments[vItem.index];
+              <div className="mx-auto max-w-[740px] pb-8">
+                <div className="flex w-full flex-col">
+                  {visibleSegments.map(({ idx, seg, chapter, sameAsPrevSpeaker }, rowIdx) => {
                     const isPlayingNow =
                       playTime >= seg.start && playTime <= seg.end + 0.15;
-                    const pt = analysis?.phrase_types[String(idx)];
+                    const rawPt = analysis?.phrase_types[String(idx)];
+                    const pt = isVisiblePhraseType(rawPt)
+                      ? normalizePhraseType(rawPt)
+                      : null;
                     const ptMeta = pt ? PHRASE_TYPE_LABELS[pt] : undefined;
                     const importance = analysis?.importance[String(idx)] ?? 0;
+                    const hasBadges = Boolean(
+                      ptMeta || importance >= 0.7 || seg.overlap || seg.uncertain,
+                    );
                     const segWords = detail.words?.[idx];
                     const isEditingSeg = editingSegIdx === idx;
                     const spkName = seg.speaker || "Собеседник";
+                    const spkRole = roleBySpeaker.get(spkName);
                     const isCurrentSearchRow = currentMatch?.segIdx === idx;
                     const activeOccInSeg = isCurrentSearchRow
                       ? currentMatch.occIdx
@@ -1476,28 +1732,72 @@ export function RecordingCard({
 
                     return (
                       <div
-                        key={idx}
-                        data-index={vItem.index}
-                        ref={virtualizer.measureElement}
-                        style={{
-                          position: "absolute",
-                          top: 0,
-                          left: 0,
-                          width: "100%",
-                          transform: `translateY(${vItem.start}px)`,
-                        }}
-                        className={sameAsPrevSpeaker ? "pb-0.5" : "pb-1.5 pt-1.5"}
+                        key={`${recordingId}-${idx}`}
+                        data-seg-idx={idx}
+                        className={
+                          chapter
+                            ? rowIdx === 0
+                              ? "pb-0.5 pt-0"
+                              : "pb-0.5 pt-6"
+                            : sameAsPrevSpeaker
+                              ? "py-0"
+                              : rowIdx === 0
+                                ? "pb-0.5 pt-0"
+                                : "pb-0.5 pt-4"
+                        }
                       >
                         {chapter && (
-                          <div className="mb-3 mt-4 flex items-center gap-3 first:mt-0">
-                            <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" />
-                            <span className="text-[11.5px] font-semibold uppercase tracking-wider text-accent">
-                              {chapter.title}
+                          <div className="mb-3.5 flex items-center gap-3 rounded-xl border border-border/55 bg-surface-secondary/45 px-3.5 py-2.5">
+                            <span className="flex h-5.5 min-w-6 shrink-0 items-center justify-center rounded-md border border-border/60 bg-surface px-1.5 font-mono text-[10.5px] font-semibold tabular-nums text-muted">
+                              {String(chapter.order).padStart(2, "0")}
                             </span>
-                            <div className="h-px flex-1 bg-separator/75" />
-                            <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted">
+                            <span className="min-w-0 flex-1 truncate text-[13.5px] font-semibold tracking-[-0.01em] text-foreground">
+                              {chapter.chapter.title}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => playClock.seek(seg.start)}
+                              className="shrink-0 rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-muted transition-colors hover:bg-surface hover:text-foreground"
+                            >
                               {formatDuration(seg.start)}
-                            </span>
+                            </button>
+                          </div>
+                        )}
+
+                        {!sameAsPrevSpeaker && (
+                          <div className="mb-1 grid grid-cols-[48px_minmax(0,1fr)] items-center gap-3.5 px-2.5">
+                            <div className="flex justify-end">
+                              <button
+                                type="button"
+                                aria-label={`Спикер ${spkName}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setSpeakersOpen(true);
+                                }}
+                                className={`flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-full text-[10.5px] font-semibold transition-transform hover:scale-105 ${speakerBadgeClass(
+                                  spkName,
+                                )}`}
+                              >
+                                {spkName.slice(0, 1).toUpperCase()}
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSpeakersOpen(true);
+                              }}
+                              className="inline-flex min-w-0 items-baseline gap-2 text-left transition-opacity hover:opacity-80"
+                            >
+                              <span className="truncate text-[13px] font-semibold tracking-[-0.01em] text-foreground">
+                                {spkName}
+                              </span>
+                              {spkRole && (
+                                <span className="hidden truncate text-[11.5px] font-normal text-muted sm:inline">
+                                  {spkRole}
+                                </span>
+                              )}
+                            </button>
                           </div>
                         )}
 
@@ -1505,231 +1805,238 @@ export function RecordingCard({
                           onClick={() => {
                             if (!isEditingSeg) playClock.seek(seg.start);
                           }}
-                          className={`group relative grid cursor-pointer grid-cols-[56px_minmax(0,1fr)] gap-3 rounded-xl px-3 py-2 transition-colors ${
+                          className={`group relative cursor-pointer rounded-xl border px-2.5 transition-colors ${
+                            hasBadges || isPlayingNow || isCurrentSearchRow
+                              ? "py-1.5"
+                              : "py-1"
+                          } ${
                             isPlayingNow
-                              ? "bg-accent/10 ring-1 ring-accent/25"
+                              ? "border-accent/35 bg-accent/10"
                               : isCurrentSearchRow
-                                ? "bg-amber-500/10 ring-1 ring-amber-500/30"
+                                ? "border-amber-500/40 bg-amber-500/10"
                                 : importance >= 0.7
-                                  ? "bg-amber-500/[0.06] ring-1 ring-amber-500/18 hover:bg-amber-500/[0.1]"
-                                  : "hover:bg-surface-secondary/55"
+                                  ? "border-amber-500/22 bg-amber-500/[0.06] hover:bg-amber-500/[0.1]"
+                                  : "border-transparent hover:bg-surface-secondary/55"
                           }`}
                         >
-                          {/* Левая таймлайн-колонка: время + живой эквалайзер при воспроизведении */}
-                          <div className="flex flex-col items-end pt-0.5 select-none">
-                            <span
-                              className={`font-mono text-[11px] tabular-nums transition-colors ${
-                                isPlayingNow
-                                  ? "font-semibold text-accent"
-                                  : "text-muted/75 group-hover:text-foreground/80"
-                              }`}
-                            >
-                              {formatDuration(seg.start)}
-                            </span>
-                            {isPlayingNow && (
-                              <div
-                                aria-hidden="true"
-                                className="mt-1.5 flex h-3 items-end gap-[2px]"
-                              >
+                          {hasBadges && (
+                            <div className="mb-1 flex flex-wrap items-center gap-1.5 pl-[62px] pr-24">
+                              {ptMeta && (
                                 <span
-                                  className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
-                                  style={{ animationDelay: "0ms" }}
-                                />
-                                <span
-                                  className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
-                                  style={{ animationDelay: "220ms" }}
-                                />
-                                <span
-                                  className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
-                                  style={{ animationDelay: "440ms" }}
-                                />
-                              </div>
-                            )}
+                                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${ptMeta.className}`}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    className={`h-1 w-1 rounded-full ${ptMeta.dotClass}`}
+                                  />
+                                  {ptMeta.label}
+                                </span>
+                              )}
+                              {importance >= 0.7 && (
+                                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/14 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                  <Sparkles className="h-2.5 w-2.5" />
+                                  Важное
+                                </span>
+                              )}
+                              {seg.overlap && (
+                                <span className="rounded-md bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted">
+                                  Нахлёст
+                                </span>
+                              )}
+                              {seg.uncertain && (
+                                <span className="rounded-md bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
+                                  Неточно
+                                </span>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Плавающая пилюля действий при наведении */}
+                          <div className="absolute right-2 top-1 flex items-center gap-0.5 rounded-lg border border-border/60 bg-surface/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100">
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  aria-label="Копировать реплику"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    navigator.clipboard?.writeText(seg.text).catch(() => {});
+                                    setCopiedSegIdx(idx);
+                                    setTimeout(
+                                      () =>
+                                        setCopiedSegIdx((cur) =>
+                                          cur === idx ? null : cur,
+                                        ),
+                                      1200,
+                                    );
+                                  }}
+                                  className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+                                >
+                                  {copiedSegIdx === idx ? (
+                                    <Check className="h-3 w-3 text-emerald-500" />
+                                  ) : (
+                                    <Copy className="h-3 w-3" />
+                                  )}
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">Копировать реплику</TooltipContent>
+                            </Tooltip>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  aria-label="Править текст реплики"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setSegDraft(seg.text);
+                                    setEditingSegIdx(idx);
+                                  }}
+                                  className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">Править текст</TooltipContent>
+                            </Tooltip>
+                            <Tooltip>
+                              <TooltipTrigger asChild>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setAssistantQuote(
+                                      `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
+                                    );
+                                    setCardTab("assistant");
+                                  }}
+                                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-secondary hover:text-accent"
+                                >
+                                  <Sparkles className="h-3 w-3" />
+                                  Спросить
+                                </button>
+                              </TooltipTrigger>
+                              <TooltipContent side="top">Спросить ассистента об этой реплике</TooltipContent>
+                            </Tooltip>
                           </div>
 
-                          {/* Правая колонка: спикер (при смене) + текст + караоке */}
-                          <div className="min-w-0">
-                            {(!sameAsPrevSpeaker || ptMeta || importance >= 0.7) && (
-                              <div className="mb-1 flex items-center gap-2">
-                                {!sameAsPrevSpeaker && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setSpeakersOpen(true);
-                                    }}
-                                    title="Открыть панель спикеров"
-                                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-foreground transition-opacity hover:opacity-80"
-                                  >
-                                    <span
-                                      className={`flex h-4.5 w-4.5 items-center justify-center rounded-full text-[9.5px] font-bold ${speakerBadgeClass(
-                                        spkName,
-                                      )}`}
-                                    >
-                                      {spkName.slice(0, 1).toUpperCase()}
-                                    </span>
-                                    <span>{spkName}</span>
-                                  </button>
-                                )}
-                                {ptMeta && (
+                          <div className="grid grid-cols-[48px_minmax(0,1fr)] items-baseline gap-3.5">
+                            {/* Левая колонка времени: всегда на базовой линии первой строки текста */}
+                            <div className="flex flex-col items-end select-none">
+                              <span
+                                className={`font-mono text-[11px] tabular-nums transition-colors ${
+                                  isPlayingNow
+                                    ? "font-semibold text-accent"
+                                    : sameAsPrevSpeaker
+                                      ? "text-muted/45 group-hover:text-muted"
+                                      : "text-muted/75 group-hover:text-foreground"
+                                }`}
+                              >
+                                {formatDuration(seg.start)}
+                              </span>
+                              {isPlayingNow && (
+                                <div
+                                  aria-hidden="true"
+                                  className="mt-1 flex h-2.5 items-end gap-[2px]"
+                                >
                                   <span
-                                    className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${ptMeta.className}`}
-                                  >
-                                    {ptMeta.label}
-                                  </span>
-                                )}
-                                {importance >= 0.7 && (
-                                  <span className="inline-flex items-center gap-1 rounded-full bg-amber-500/12 px-1.5 py-0.5 text-[10px] font-medium text-amber-600 dark:text-amber-400">
-                                    <Sparkles className="h-2.5 w-2.5" />
-                                    Важное
-                                  </span>
-                                )}
-                                {seg.overlap && (
-                                  <span className="rounded-full bg-surface-secondary px-1.5 py-0.5 text-[10px] text-muted">
-                                    Нахлёст
-                                  </span>
-                                )}
-                                {seg.uncertain && (
-                                  <span className="rounded-full bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-700 dark:text-amber-300">
-                                    Неточно
-                                  </span>
-                                )}
-                              </div>
-                            )}
-
-                            {/* Плавающая пилюля действий при наведении */}
-                            <div className="absolute right-2.5 top-1.5 flex items-center gap-0.5 rounded-lg border border-border/60 bg-surface/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100">
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  navigator.clipboard?.writeText(seg.text).catch(() => {});
-                                  setCopiedSegIdx(idx);
-                                  setTimeout(
-                                    () =>
-                                      setCopiedSegIdx((cur) =>
-                                        cur === idx ? null : cur,
-                                      ),
-                                    1200,
-                                  );
-                                }}
-                                title="Копировать реплику"
-                                className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-                              >
-                                {copiedSegIdx === idx ? (
-                                  <Check className="h-3 w-3 text-emerald-500" />
-                                ) : (
-                                  <Copy className="h-3 w-3" />
-                                )}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSegDraft(seg.text);
-                                  setEditingSegIdx(idx);
-                                }}
-                                title="Править текст реплики"
-                                className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-                              >
-                                <Pencil className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setAssistantQuote(
-                                    `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
-                                  );
-                                  setCardTab("assistant");
-                                }}
-                                className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-secondary hover:text-accent"
-                              >
-                                <Sparkles className="h-3 w-3" />
-                                Спросить
-                              </button>
+                                    className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
+                                    style={{ animationDelay: "0ms" }}
+                                  />
+                                  <span
+                                    className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
+                                    style={{ animationDelay: "220ms" }}
+                                  />
+                                  <span
+                                    className="meet-eq-bar h-full w-[2.5px] rounded-full bg-accent"
+                                    style={{ animationDelay: "440ms" }}
+                                  />
+                                </div>
+                              )}
                             </div>
 
-                            {isEditingSeg ? (
-                              <form
-                                onClick={(e) => e.stopPropagation()}
-                                onSubmit={(e) => {
-                                  e.preventDefault();
-                                  editSegMut.mutate({ index: idx, text: segDraft });
-                                }}
-                                className="mt-1 space-y-2"
-                              >
-                                <textarea
-                                  autoFocus
-                                  rows={2}
-                                  value={segDraft}
-                                  onChange={(e) => setSegDraft(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === "Escape") setEditingSegIdx(null);
-                                    if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
-                                      editSegMut.mutate({ index: idx, text: segDraft });
-                                    }
+                            {/* Правая колонка: текст реплики */}
+                            <div className="min-w-0 pr-16">
+                              {isEditingSeg ? (
+                                <form
+                                  onClick={(e) => e.stopPropagation()}
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    editSegMut.mutate({ index: idx, text: segDraft });
                                   }}
-                                  className="w-full resize-none rounded-xl border border-accent/60 bg-surface px-3 py-2 text-[14.5px] leading-relaxed text-foreground outline-none ring-2 ring-accent/20"
-                                />
-                                <div className="flex items-center gap-1.5">
-                                  <Button
-                                    size="sm"
-                                    variant="default"
-                                    type="submit"
-                                    disabled={editSegMut.isPending}
-                                    className="h-7 rounded-lg px-3 text-xs"
-                                  >
-                                    Сохранить
-                                  </Button>
-                                  <Button
-                                    size="sm"
-                                    variant="ghost"
-                                    onClick={() => setEditingSegIdx(null)}
-                                    className="h-7 rounded-lg px-2.5 text-xs"
-                                  >
-                                    Отмена
-                                  </Button>
-                                </div>
-                              </form>
-                            ) : activeSearchQuery ? (
-                              <p className="text-[14.5px] leading-[1.7] text-foreground/92">
-                                {renderHighlightedText(
-                                  seg.text,
-                                  activeSearchQuery,
-                                  activeOccInSeg,
-                                )}
-                              </p>
-                            ) : segWords && segWords.length > 0 ? (
-                              <p className="text-[14.5px] leading-[1.7] text-foreground/92">
-                                {segWords.map((w, wi) => {
-                                  const activeWord =
-                                    isPlayingNow &&
-                                    playTime >= w.start - 0.04 &&
-                                    playTime <= w.end + 0.08;
-                                  return (
-                                    <span
-                                      key={wi}
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        playClock.seek(w.start);
-                                      }}
-                                      className={`rounded-xs transition-colors hover:bg-accent/15 ${
-                                        activeWord
-                                          ? "bg-accent/24 font-medium text-foreground"
-                                          : ""
-                                      }`}
+                                  className="mt-0.5 space-y-2"
+                                >
+                                  <textarea
+                                    autoFocus
+                                    rows={2}
+                                    value={segDraft}
+                                    onChange={(e) => setSegDraft(e.target.value)}
+                                    onKeyDown={(e) => {
+                                      if (e.key === "Escape") setEditingSegIdx(null);
+                                      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+                                        editSegMut.mutate({ index: idx, text: segDraft });
+                                      }
+                                    }}
+                                    className="w-full resize-none rounded-xl border border-accent/60 bg-surface px-3 py-2 text-[14.5px] leading-relaxed text-foreground outline-none ring-2 ring-accent/20"
+                                  />
+                                  <div className="flex items-center gap-1.5">
+                                    <Button
+                                      size="sm"
+                                      variant="default"
+                                      type="submit"
+                                      disabled={editSegMut.isPending}
+                                      className="h-7 rounded-lg px-3 text-xs"
                                     >
-                                      {w.text}
-                                    </span>
-                                  );
-                                })}
-                              </p>
-                            ) : (
-                              <p className="text-[14.5px] leading-[1.7] text-foreground/92">
-                                {seg.text}
-                              </p>
-                            )}
+                                      Сохранить
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="ghost"
+                                      onClick={() => setEditingSegIdx(null)}
+                                      className="h-7 rounded-lg px-2.5 text-xs"
+                                    >
+                                      Отмена
+                                    </Button>
+                                  </div>
+                                </form>
+                              ) : activeSearchQuery ? (
+                                <p className="text-[14.5px] leading-[1.68] text-foreground/92">
+                                  {renderHighlightedText(
+                                    seg.text,
+                                    activeSearchQuery,
+                                    activeOccInSeg,
+                                  )}
+                                </p>
+                              ) : segWords && segWords.length > 0 ? (
+                                <p className="text-[14.5px] leading-[1.68] text-foreground/92">
+                                  {segWords.map((w, wi) => {
+                                    const activeWord =
+                                      isPlayingNow &&
+                                      playTime >= w.start - 0.04 &&
+                                      playTime <= w.end + 0.08;
+                                    return (
+                                      <span
+                                        key={wi}
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          playClock.seek(w.start);
+                                        }}
+                                        className={`rounded-xs transition-colors hover:bg-accent/15 ${
+                                          activeWord
+                                            ? "bg-accent/24 font-medium text-foreground"
+                                            : ""
+                                        }`}
+                                      >
+                                        {w.text}
+                                      </span>
+                                    );
+                                  })}
+                                </p>
+                              ) : (
+                                <p className="text-[14.5px] leading-[1.68] text-foreground/92">
+                                  {seg.text}
+                                </p>
+                              )}
+                            </div>
                           </div>
                         </div>
                       </div>
@@ -1774,11 +2081,12 @@ export function RecordingCard({
                           const firstRef = ins.refs?.[0];
                           const refSeg =
                             typeof firstRef === "number" ? segments[firstRef] : undefined;
-                          const kindMeta = PHRASE_TYPE_LABELS[ins.kind];
+                          const kindMeta =
+                            PHRASE_TYPE_LABELS[normalizePhraseType(ins.kind)];
                           return (
                             <div
                               key={ins.id ?? i}
-                              className="group/ins flex flex-col justify-between gap-2.5 rounded-2xl border border-border/65 bg-surface-secondary/45 p-3.5 text-[13px] leading-relaxed text-foreground/92 shadow-2xs transition-colors hover:border-accent/40 hover:bg-surface-secondary/70"
+                              className="group/ins flex flex-col justify-between gap-2.5 rounded-2xl border border-border/65 bg-surface-secondary/45 p-3.5 text-[13px] leading-relaxed text-foreground/92 shadow-2xs transition-all duration-150 hover:-translate-y-0.5 hover:border-accent/40 hover:bg-surface-secondary/70 hover:shadow-xs"
                             >
                               <div className="space-y-1.5">
                                 {kindMeta && (
@@ -1840,8 +2148,8 @@ export function RecordingCard({
                   </p>
                   <p className="max-w-sm text-xs leading-relaxed text-muted">
                     {summary.has_transcript
-                      ? "Нажмите «Сформировать итоги», чтобы ИИ собрал решения, задачи и открытые вопросы с кликабельными таймкодами."
-                      : "Сначала расшифруйте запись, затем здесь появятся структурированные итоги."}
+                      ? "Нажмите «Сформировать итоги», чтобы собрать решения, задачи и открытые вопросы со ссылками на моменты записи."
+                      : "Сначала расшифруйте запись — после этого здесь можно будет собрать итоги."}
                   </p>
                 </div>
               )}
@@ -1850,12 +2158,14 @@ export function RecordingCard({
         )}
 
         {cardTab === "assistant" && (
-          <AssistantTab
-            recordingId={recordingId}
-            chat={detail.chat}
-            quote={assistantQuote}
-            onClearQuote={() => setAssistantQuote(null)}
-          />
+          <div key={`asst-${recordingId}`} className="meet-panel-enter flex min-h-0 flex-1 flex-col">
+            <AssistantTab
+              recordingId={recordingId}
+              chat={detail.chat}
+              quote={assistantQuote}
+              onClearQuote={() => setAssistantQuote(null)}
+            />
+          </div>
         )}
 
         {/* Стеклянный нижний док-плеер (как в 0.6.8 / Spotify / YouTube — всегда под рукой!) */}
@@ -1943,8 +2253,8 @@ export function RecordingCard({
       <ConfirmDialog
         open={deleteConfirmOpen}
         onOpenChange={setDeleteConfirmOpen}
-        title="Удалить встречу с диска?"
-        description={`Встреча «${summary.title}», её аудиодорожки и расшифровка будут удалены без возможности восстановления.`}
+        title="Удалить встречу?"
+        description={`Встреча «${summary.title}», её аудиозапись и расшифровка будут удалены навсегда.`}
         confirmLabel="Удалить встречу"
         destructive
         pending={deleteRecMut.isPending}

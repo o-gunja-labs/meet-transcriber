@@ -673,7 +673,7 @@ export function AudioPlayer({
             size="icon"
             variant="default"
             aria-label={playing ? "Пауза (Пробел)" : "Воспроизвести (Пробел)"}
-            className="h-8 w-8 shrink-0 rounded-full shadow-xs"
+            className="h-8 w-8 shrink-0 rounded-full shadow-xs active:scale-90"
             onClick={togglePlay}
           >
             {playing ? (
@@ -746,20 +746,26 @@ export function AudioPlayer({
           {/* Текущая глава + выпадающий список всех глав */}
           {chapterSpans.length > 0 && activeChapter && (
             <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  title={`Глава: ${activeChapter.fullTitle}`}
-                  aria-label="Перейти к главе"
-                  className="ml-1 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-foreground/85 transition-colors hover:bg-surface-secondary"
-                >
-                  <ListVideo className="h-3.5 w-3.5 shrink-0 text-muted" />
-                  <span className="hidden max-w-[160px] truncate @[700px]:inline @[860px]:max-w-[240px]">
-                    {activeChapter.title}
-                  </span>
-                  <ChevronRight className="hidden h-3 w-3 shrink-0 text-muted @[700px]:inline" />
-                </button>
-              </DropdownMenuTrigger>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <DropdownMenuTrigger asChild>
+                    <button
+                      type="button"
+                      aria-label="Перейти к главе"
+                      className="ml-1 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-foreground/85 transition-colors hover:bg-surface-secondary"
+                    >
+                      <ListVideo className="h-3.5 w-3.5 shrink-0 text-muted" />
+                      <span className="hidden max-w-[160px] truncate @[700px]:inline @[860px]:max-w-[240px]">
+                        {activeChapter.title}
+                      </span>
+                      <ChevronRight className="hidden h-3 w-3 shrink-0 text-muted @[700px]:inline" />
+                    </button>
+                  </DropdownMenuTrigger>
+                </TooltipTrigger>
+                <TooltipContent side="top">
+                  Главы встречи ({activeChapter.fullTitle})
+                </TooltipContent>
+              </Tooltip>
               <DropdownMenuContent side="top" align="start" className="w-72 max-h-72 overflow-y-auto">
                 {chapterSpans.map((ch) => (
                   <DropdownMenuItem
@@ -827,18 +833,28 @@ export function AudioPlayer({
                 {trackButtons
                   .filter((b) => b.available)
                   .map((b) => (
-                    <button
-                      key={b.id}
-                      type="button"
-                      onClick={() => handleTrackSwitch(b.id)}
-                      className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
-                        trackMode === b.id
-                          ? "bg-surface font-medium text-foreground shadow-2xs"
-                          : "text-muted hover:text-foreground"
-                      }`}
-                    >
-                      {b.label}
-                    </button>
+                    <Tooltip key={b.id}>
+                      <TooltipTrigger asChild>
+                        <button
+                          type="button"
+                          onClick={() => handleTrackSwitch(b.id)}
+                          className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
+                            trackMode === b.id
+                              ? "bg-surface font-medium text-foreground shadow-2xs"
+                              : "text-muted hover:text-foreground"
+                          }`}
+                        >
+                          {b.label}
+                        </button>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">
+                        {b.id === "both"
+                          ? "Слушать всех участников вместе"
+                          : b.id === "sys"
+                            ? "Слушать только собеседников"
+                            : "Слушать только ваш микрофон"}
+                      </TooltipContent>
+                    </Tooltip>
                   ))}
               </div>
               <div className="@[540px]:hidden">

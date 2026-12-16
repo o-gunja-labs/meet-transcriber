@@ -391,7 +391,7 @@ export function TrayPanel() {
         open={discardOpen}
         onOpenChange={setDiscardOpen}
         title="Удалить запись без сохранения?"
-        description="Текущая запись будет остановлена и удалена без сохранения на диск."
+        description="Текущая запись остановится и удалится без сохранения."
         confirmLabel="Удалить"
         destructive
         pending={busy}
@@ -402,7 +402,7 @@ export function TrayPanel() {
         open={stopTempOpen}
         onOpenChange={setStopTempOpen}
         title="Завершить временную встречу?"
-        description="Временная встреча не сохраняется на диск после остановки."
+        description="Временная встреча не сохраняется после остановки."
         confirmLabel="Завершить"
         destructive
         pending={busy}

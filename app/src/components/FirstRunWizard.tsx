@@ -97,9 +97,9 @@ export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
                   Добро пожаловать в Meet 1.0
                 </h2>
                 <p className="mt-1.5 text-xs leading-relaxed text-muted">
-                  Запись звука, расшифровка и узнавание голосов работают полностью
-                  локально на вашем компьютере. Никакие аудиофайлы не покидают устройство.
-                  ИИ-итоги и ассистент включаются только через выбранный вами провайдер.
+                  Запись, расшифровка и узнавание голосов работают прямо на вашем
+                  компьютере — аудио никуда не отправляется. Итоги и ассистент работают
+                  только через выбранный вами сервис ИИ.
                 </p>
               </div>
               <div className="rounded-2xl bg-surface-secondary/60 p-3.5 text-xs leading-relaxed text-foreground/90">
@@ -129,7 +129,7 @@ export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
                 </h2>
                 <p className="mt-1 text-xs text-muted">
                   Meet записывает ваш микрофон и звук собеседников на две отдельные дорожки
-                  в студийном качестве Opus 48 кГц (64 кбит/с).
+                  в высоком качестве — так голоса меньше путаются.
                 </p>
               </div>
 
@@ -160,7 +160,7 @@ export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
                     <div>
                       <div className="text-xs font-medium">Системный звук</div>
                       <div className="text-[11px] text-muted">
-                        Дорожка собеседников (Process Tap)
+                        Дорожка собеседников
                       </div>
                     </div>
                     {perms?.screen_recording ? (
@@ -182,8 +182,8 @@ export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
                 </div>
               ) : (
                 <div className="rounded-2xl bg-surface-secondary/50 p-4 text-xs text-muted">
-                  На Windows захват микрофона и системного звука (WASAPI Loopback) работает
-                  сразу без дополнительных виртуальных кабелей.
+                  На Windows запись микрофона и звука собеседников работает сразу, без
+                  установки дополнительных драйверов.
                 </div>
               )}
             </div>
@@ -196,11 +196,11 @@ export function FirstRunWizard({ open, isMac, onOpenTerms, onFinish }: Props) {
               </div>
               <div>
                 <h2 className="text-lg font-semibold tracking-tight">
-                  Модели речи ONNX
+                  Модели распознавания
                 </h2>
                 <p className="mt-1 text-xs text-muted">
-                  Базовый комплект (GigaAM-v4, Silero VAD, Pyannote Segmentation и WeSpeaker)
-                  весит около 285 МБ и не требует токена Hugging Face.
+                  Базовый комплект (~285 МБ) нужен, чтобы расшифровывать встречи и разделять
+                  голоса прямо на компьютере, без интернета.
                 </p>
               </div>
 

@@ -10,8 +10,10 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { InfoTip } from "../../components/ui/info-tip";
 import { SelectField } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
 import { useRecordingStore } from "../../lib/recordingStore";
 import type { ProcessTapCheck, Settings } from "../../lib/types";
@@ -244,39 +246,49 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
           {isMac ? (
             <div className="flex items-center justify-between gap-4 py-3">
               <div className="min-w-0">
-                <div className="text-xs font-medium">Захват системного звука</div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Захват системного звука</span>
+                  <InfoTip text="Process Tap записывает звук незаметно без значка записи экрана в строке меню. ScreenCaptureKit — запасной вариант." />
+                </div>
                 <div className="text-[11px] text-muted">
-                  Process Tap не показывает фиолетовый значок записи экрана
+                  Способ записи звука других приложений
                 </div>
               </div>
               <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
                 {(
                   [
-                    ["process_tap", "Process Tap"],
-                    ["screencapturekit", "ScreenCaptureKit"],
+                    ["process_tap", "Прямой", "Process Tap — без значка записи экрана"],
+                    ["screencapturekit", "Системный", "ScreenCaptureKit — запасной способ"],
                   ] as const
-                ).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => onPatch({ recording: { mac_capture: id } })}
-                    className={`rounded-lg px-2.5 py-1 transition-colors ${
-                      settings.recording.mac_capture === id
-                        ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
-                        : "text-muted hover:text-foreground"
-                    }`}
-                  >
-                    {label}
-                  </button>
+                ).map(([id, label, tip]) => (
+                  <Tooltip key={id}>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => onPatch({ recording: { mac_capture: id } })}
+                        className={`rounded-lg px-2.5 py-1 transition-colors ${
+                          settings.recording.mac_capture === id
+                            ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                            : "text-muted hover:text-foreground"
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">{tip}</TooltipContent>
+                  </Tooltip>
                 ))}
               </div>
             </div>
           ) : (
             <div className="flex items-center justify-between gap-4 py-3">
               <div className="min-w-0">
-                <div className="text-xs font-medium">Системный звук (WASAPI Loopback)</div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Звук собеседников</span>
+                  <InfoTip text="Устройство вывода, звук с которого записывается на дорожку собеседников." />
+                </div>
                 <div className="text-[11px] text-muted">
-                  Устройство воспроизведения, с которого пишется дорожка собеседников
+                  Наушники или колонки, через которые вы слушаете звонок
                 </div>
               </div>
               <SelectField
@@ -301,11 +313,12 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div className="min-w-0">
-              <div className="text-xs font-medium">
-                Обходить Bluetooth-микрофон по умолчанию
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Не переключать Bluetooth-наушники в режим гарнитуры</span>
+                <InfoTip text="Многие Bluetooth-наушники сильно ухудшают звук при включении их микрофона. Если включить эту опцию, Meet возьмёт микрофон ноутбука или внешний." />
               </div>
               <div className="text-[11px] text-muted">
-                Сохраняет высокое качество звука в наушниках вместо гарнитурного режима HFP
+                Сохраняет чистый звук в наушниках во время звонка
               </div>
             </div>
             <Switch
@@ -316,10 +329,11 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
         </div>
       </section>
 
-      {/* Качество аудиозаписи (48 кГц Fullband Opus) */}
+      {/* Качество аудиозаписи */}
       <section className="overflow-hidden rounded-2xl border border-border/70 bg-surface-secondary/35">
-        <div className="border-b border-separator/60 px-4 py-2.5 text-xs font-semibold text-foreground/90">
-          Качество записи (Opus 48 кГц Fullband)
+        <div className="flex items-center gap-1.5 border-b border-separator/60 px-4 py-2.5 text-xs font-semibold text-foreground/90">
+          <span>Качество записи</span>
+          <InfoTip text="Влияет на чёткость голоса и размер файлов на диске. 64 кбит/с — оптимальный баланс для большинства встреч." />
         </div>
         <div className="p-4">
           <div className="grid grid-cols-3 gap-2">
@@ -386,9 +400,12 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div className="min-w-0">
-              <div className="text-xs font-medium">Ждать возвращения после обрыва, мин</div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Ждать возвращения после обрыва, мин</span>
+                <InfoTip text="Если вы вылетели из созвона и вернулись в течение этого времени, встреча продолжится в ту же запись." />
+              </div>
               <div className="text-[11px] text-muted">
-                Переподключение к созвону не разобьёт запись на два файла
+                Переподключение не разобьёт звонок на две записи
               </div>
             </div>
             <input
@@ -409,9 +426,12 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div className="min-w-0">
-              <div className="text-xs font-medium">Минимальная длительность автозаписи, с</div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Минимальная длительность автозаписи, с</span>
+                <InfoTip text="Короткие случайные срабатывания короче этого времени автоматически удаляются после завершения." />
+              </div>
               <div className="text-[11px] text-muted">
-                Случайные короткие созвоны короче этого порога не сохраняются
+                Случайные короткие созвоны не сохраняются
               </div>
             </div>
             <input
@@ -432,11 +452,12 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div className="min-w-0">
-              <div className="text-xs font-medium">
-                Проверять сайт звонка в заголовке браузера
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Проверять сайт звонка в браузере</span>
+                <InfoTip text="Meet сверяет название открытой вкладки со списком сервисов звонков, чтобы не включаться на голосовом поиске." />
               </div>
               <div className="text-[11px] text-muted">
-                Не начинает запись при голосовом поиске или диктовке на обычных сайтах
+                Не включает запись при диктовке на обычных сайтах
               </div>
             </div>
             <Switch

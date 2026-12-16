@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
+import { ArrowUp, Check, Copy, Quote, Trash2, X } from "lucide-react";
+import { MarkdownView } from "../../components/MarkdownView";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Bot, Send, Sparkles, Trash2, X } from "lucide-react";
-import { MarkdownView } from "../../components/MarkdownView";
 import { api } from "../../lib/ipc";
 import { useUiStore } from "../../lib/store";
 import type { ChatEntry } from "../../lib/types";
@@ -30,21 +31,50 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   const [input, setInput] = useState("");
   const [errorText, setErrorText] = useState<string | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [pendingMsg, setPendingMsg] = useState<{
+    text: string;
+    quote: string | null;
+  } | null>(null);
+  const [streamingText, setStreamingText] = useState("");
   const bottomRef = useRef<HTMLDivElement>(null);
 
   const visibleMessages = chat.filter((m) => m.text && m.text.trim().length > 0);
 
+  // Живой стриминг ответа ассистента из бэкенда (`assistant:chunk`)
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    listen<{ recording_id: string; delta: string }>("assistant:chunk", (ev) => {
+      if (ev.payload?.recording_id !== recordingId) return;
+      if (!ev.payload?.delta) return;
+      setStreamingText((prev) => prev + ev.payload.delta);
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [recordingId]);
+
   const askMut = useMutation({
     mutationFn: (payload: { message: string; quote: string | null }) =>
       api.askAssistant(recordingId, payload.message, payload.quote),
-    onSuccess: () => {
+    onSuccess: async () => {
       setErrorText(null);
-      setInput("");
-      onClearQuote();
-      qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+      await qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
       qc.invalidateQueries({ queryKey: ["recordings"] });
+      setPendingMsg(null);
+      setStreamingText("");
     },
-    onError: (err) => {
+    onError: (err, vars) => {
+      setPendingMsg(null);
+      setStreamingText("");
+      setInput((cur) => (cur.trim() ? cur : vars.message));
       setErrorText(String(err));
     },
   });
@@ -62,36 +92,58 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   });
 
   useEffect(() => {
+    setPendingMsg(null);
+    setStreamingText("");
+    setErrorText(null);
+  }, [recordingId]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [visibleMessages.length, askMut.isPending]);
+  }, [visibleMessages.length, pendingMsg, streamingText, askMut.isPending]);
 
   const send = (textOverride?: string) => {
     const text = (textOverride ?? input).trim();
     if (!text || askMut.isPending) return;
-    askMut.mutate({ message: text, quote });
+    const activeQuote = quote;
+    setErrorText(null);
+    setInput("");
+    onClearQuote();
+    setStreamingText("");
+    setPendingMsg({ text, quote: activeQuote });
+    askMut.mutate({ message: text, quote: activeQuote });
+  };
+
+  const copyReply = (id: string, text: string) => {
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(id);
+    setTimeout(() => {
+      setCopiedId((cur) => (cur === id ? null : cur));
+    }, 1400);
   };
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        <div className="mx-auto flex max-w-3xl flex-col gap-3">
+    <div className="flex min-h-0 flex-1 flex-col bg-background">
+      <div className="flex-1 overflow-y-auto px-6 py-6">
+        <div className="mx-auto flex max-w-[700px] flex-col gap-5 pb-4">
           {visibleMessages.length === 0 && !askMut.isPending && (
-            <div className="py-10 text-center">
-              <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-2xl bg-accent/12 text-accent">
-                <Sparkles className="h-5 w-5" />
+            <div className="py-12">
+              <div className="space-y-1.5 text-center">
+                <h3 className="text-[15px] font-semibold tracking-tight text-foreground">
+                  Вопросы по встрече
+                </h3>
+                <p className="text-xs text-muted">
+                  Ассистент знает всю расшифровку и итоги — спросите что угодно или выберите подсказку
+                </p>
               </div>
-              <h3 className="text-sm font-semibold">Ассистент по встрече</h3>
-              <p className="mt-1 text-xs text-muted">
-                Задайте любой вопрос по расшифровке, итогам или выделенной реплике
-              </p>
 
-              <div className="mt-5 flex flex-wrap justify-center gap-2">
-                {QUICK_PROMPTS.map((prompt) => (
+              <div className="mt-6 grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {QUICK_PROMPTS.map((prompt, idx) => (
                   <button
                     key={prompt}
                     type="button"
+                    style={{ animationDelay: `${idx * 45}ms` }}
                     onClick={() => send(prompt)}
-                    className="rounded-xl border border-border/60 bg-surface-secondary/50 px-3 py-1.5 text-left text-xs text-foreground/90 transition-colors hover:bg-surface-secondary"
+                    className="meet-stagger rounded-xl border border-border/65 bg-surface px-3.5 py-2.5 text-left text-xs leading-snug text-foreground/85 shadow-2xs transition-all duration-150 hover:-translate-y-0.5 hover:border-border hover:bg-surface-secondary/60 hover:text-foreground active:scale-[0.985]"
                   >
                     {prompt}
                   </button>
@@ -111,57 +163,91 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                 ? ((m as unknown as Record<string, unknown>).provider as string)
                 : null;
 
-            return (
-              <div
-                key={m.id}
-                className={`flex gap-2.5 ${isUser ? "justify-end" : "justify-start"}`}
-              >
-                {!isUser && (
-                  <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                    <Bot className="h-4 w-4" />
-                  </div>
-                )}
-                <div
-                  className={`max-w-[82%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                    isUser
-                      ? "bg-accent text-accent-foreground"
-                      : "bg-surface-secondary text-foreground"
-                  }`}
-                >
-                  {msgQuote && (
-                    <blockquote className="mb-2 border-l-2 border-current/40 pl-2.5 text-xs opacity-80">
-                      {msgQuote}
-                    </blockquote>
-                  )}
-                  {isUser ? (
+            if (isUser) {
+              return (
+                <div key={m.id} className="meet-msg-in flex justify-end">
+                  <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+                    {msgQuote && (
+                      <div className="flex items-start gap-1.5 rounded-lg bg-surface/80 px-2.5 py-1.5 text-[11.5px] leading-snug text-muted">
+                        <Quote className="mt-0.5 h-3 w-3 shrink-0 opacity-65" />
+                        <span className="line-clamp-2">{msgQuote}</span>
+                      </div>
+                    )}
                     <p className="whitespace-pre-wrap">{m.text}</p>
-                  ) : (
-                    <MarkdownView content={m.text ?? ""} />
-                  )}
-                  {!isUser && provider && (
-                    <div className="mt-1.5 text-[10px] text-muted">
-                      Ответ через {provider}
-                    </div>
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div key={m.id} className="meet-msg-in group/msg space-y-1.5">
+                <div className="text-[14px] leading-[1.68] text-foreground/95">
+                  <MarkdownView content={m.text ?? ""} />
+                </div>
+                <div className="flex items-center gap-2 pt-0.5 opacity-0 transition-opacity group-hover/msg:opacity-100 focus-within:opacity-100">
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <button
+                        type="button"
+                        onClick={() => copyReply(m.id, m.text ?? "")}
+                        className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-secondary hover:text-foreground"
+                      >
+                        {copiedId === m.id ? (
+                          <>
+                            <Check className="h-3 w-3 text-emerald-500" />
+                            Скопировано
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-3 w-3" />
+                            Копировать
+                          </>
+                        )}
+                      </button>
+                    </TooltipTrigger>
+                    <TooltipContent side="bottom">Скопировать ответ</TooltipContent>
+                  </Tooltip>
+                  {provider && (
+                    <span className="text-[10.5px] text-muted/60">{provider}</span>
                   )}
                 </div>
               </div>
             );
           })}
 
-          {askMut.isPending && (
-            <div className="flex items-center gap-2.5">
-              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
-                <Bot className="h-4 w-4" />
-              </div>
-              <div className="flex items-center gap-2 rounded-2xl bg-surface-secondary px-4 py-2.5 text-xs text-muted">
-                <Spinner size="sm" />
-                Ассистент анализирует встречу…
+          {pendingMsg && (
+            <div className="meet-msg-in flex justify-end">
+              <div className="max-w-[82%] space-y-1.5 rounded-2xl border border-border/60 bg-surface-secondary/80 px-4 py-2.5 text-[13.5px] leading-relaxed text-foreground">
+                {pendingMsg.quote && (
+                  <div className="flex items-start gap-1.5 rounded-lg bg-surface/80 px-2.5 py-1.5 text-[11.5px] leading-snug text-muted">
+                    <Quote className="mt-0.5 h-3 w-3 shrink-0 opacity-65" />
+                    <span className="line-clamp-2">{pendingMsg.quote}</span>
+                  </div>
+                )}
+                <p className="whitespace-pre-wrap">{pendingMsg.text}</p>
               </div>
             </div>
           )}
 
+          {askMut.isPending && streamingText ? (
+            <div className="meet-msg-in space-y-1.5">
+              <div className="text-[14px] leading-[1.68] text-foreground/95">
+                <MarkdownView content={streamingText} />
+              </div>
+              <div className="flex items-center gap-1.5 text-[11px] text-muted">
+                <Spinner size="sm" />
+                <span>Дописываю…</span>
+              </div>
+            </div>
+          ) : askMut.isPending ? (
+            <div className="meet-msg-in flex items-center gap-2 py-1 text-xs text-muted">
+              <Spinner size="sm" />
+              <span>Готовлю ответ…</span>
+            </div>
+          ) : null}
+
           {errorText && (
-            <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-600 dark:text-rose-300">
+            <div className="rounded-xl border border-danger/30 bg-danger/10 px-3.5 py-2.5 text-xs text-danger">
               {errorText}
             </div>
           )}
@@ -170,27 +256,32 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
         </div>
       </div>
 
-      {/* Панель ввода */}
-      <div className="border-t border-separator/70 bg-background px-6 py-3">
-        <div className="mx-auto max-w-3xl space-y-2">
+      {/* Спокойная панель ввода в единой карточке */}
+      <div className="px-6 pb-4 pt-2">
+        <div className="mx-auto max-w-[700px] space-y-2">
           {quote && (
-            <div className="flex items-start justify-between gap-2 rounded-xl bg-accent/10 px-3 py-2 text-xs">
-              <div className="min-w-0 flex-1">
-                <span className="font-medium text-accent">Контекст реплики: </span>
+            <div className="flex items-start justify-between gap-2 rounded-xl border border-border/65 bg-surface-secondary/55 px-3 py-2 text-xs">
+              <div className="flex min-w-0 flex-1 items-start gap-2">
+                <Quote className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
                 <span className="line-clamp-2 text-foreground/85">{quote}</span>
               </div>
-              <button
-                type="button"
-                onClick={onClearQuote}
-                aria-label="Убрать цитату"
-                className="rounded-md p-0.5 text-muted hover:text-foreground"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={onClearQuote}
+                    aria-label="Убрать цитату"
+                    className="rounded-md p-0.5 text-muted hover:bg-surface hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent side="top">Убрать привязанную реплику</TooltipContent>
+              </Tooltip>
             </div>
           )}
 
-          <div className="flex items-end gap-2">
+          <div className="rounded-2xl border border-border/80 bg-surface shadow-2xs transition-colors focus-within:border-accent/55 focus-within:ring-2 focus-within:ring-accent/15">
             <textarea
               rows={2}
               value={input}
@@ -201,42 +292,49 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                   send();
                 }
               }}
-              placeholder="Спросите ассистента о встрече… (Enter — отправить)"
-              className="min-h-[44px] flex-1 resize-none rounded-xl bg-surface-secondary px-3.5 py-2.5 text-sm text-foreground outline-none ring-1 ring-border/50 placeholder:text-muted focus:ring-2 focus:ring-accent/60"
+              placeholder="Спросите о встрече…"
+              className="block max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3 text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted/75"
             />
-            <div className="flex items-center gap-1.5 pb-0.5">
-              {visibleMessages.length > 0 && (
+            <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
+              <div className="flex items-center gap-1">
+                {visibleMessages.length > 0 && (
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        aria-label="Очистить историю чата"
+                        disabled={clearMut.isPending || askMut.isPending}
+                        onClick={() => setClearConfirmOpen(true)}
+                        className="h-7 w-7 rounded-lg text-muted hover:text-danger"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent side="top">Очистить историю чата</TooltipContent>
+                  </Tooltip>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <span className="hidden text-[11px] text-muted/65 sm:inline">
+                  Enter — отправить
+                </span>
                 <Tooltip>
                   <TooltipTrigger asChild>
                     <Button
-                      size="icon"
-                      variant="ghost"
-                      aria-label="Очистить историю чата"
-                      disabled={clearMut.isPending || askMut.isPending}
-                      onClick={() => setClearConfirmOpen(true)}
-                      className="h-9 w-9 rounded-xl text-muted hover:text-rose-500"
+                      size="icon-sm"
+                      variant={input.trim() ? "default" : "secondary"}
+                      aria-label="Отправить"
+                      disabled={!input.trim() || askMut.isPending}
+                      onClick={() => send()}
+                      className="h-7 w-7 rounded-lg"
                     >
-                      <Trash2 className="h-4 w-4" />
+                      <ArrowUp className="h-4 w-4" />
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="top">Очистить историю чата</TooltipContent>
+                  <TooltipContent side="top">Отправить (Enter)</TooltipContent>
                 </Tooltip>
-              )}
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button
-                    size="icon"
-                    variant="default"
-                    aria-label="Отправить"
-                    disabled={!input.trim() || askMut.isPending}
-                    onClick={() => send()}
-                    className="h-9 w-9 rounded-xl"
-                  >
-                    <Send className="h-4 w-4" />
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent side="top">Отправить (Enter)</TooltipContent>
-              </Tooltip>
+              </div>
             </div>
           </div>
         </div>
@@ -246,8 +344,8 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
         open={clearConfirmOpen}
         onOpenChange={setClearConfirmOpen}
         title="Очистить историю чата?"
-        description="Все сообщения ассистента по этой встрече будут удалены без возможности восстановления."
-        confirmLabel="Очистить чат"
+        description="Все сообщения по этой встрече будут удалены навсегда."
+        confirmLabel="Очистить"
         destructive
         pending={clearMut.isPending}
         onConfirm={() => clearMut.mutate()}

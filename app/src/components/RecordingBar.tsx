@@ -157,7 +157,7 @@ export function RecordingBar({ onStopped }: Props) {
         open={discardOpen}
         onOpenChange={setDiscardOpen}
         title="Остановить запись без сохранения?"
-        description="Текущая запись будет остановлена и удалена с диска без возможности восстановления."
+        description="Текущая запись остановится и удалится без сохранения."
         confirmLabel="Удалить запись"
         destructive
         pending={busy}

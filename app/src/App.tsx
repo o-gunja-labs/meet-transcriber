@@ -3,17 +3,20 @@ import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
 import { Spinner } from "./components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
+import { ActivityDock } from "./components/ActivityDock";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FirstRunWizard } from "./components/FirstRunWizard";
 import { RecordingBar } from "./components/RecordingBar";
 import { TermsDialog } from "./components/TermsDialog";
+import { WhatsNewDialog } from "./components/WhatsNewDialog";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { LibraryHome } from "./features/recordings/LibraryHome";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
 import { SettingsView } from "./features/settings/SettingsView";
 import { VoicesView } from "./features/voices/VoicesView";
+import { trackActivity } from "./lib/activityStore";
 import { api } from "./lib/ipc";
 import { useJobsStore } from "./lib/jobsStore";
 import { useRecordingStore } from "./lib/recordingStore";
@@ -49,6 +52,14 @@ export function App() {
   );
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
+  const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [whatsNewSeen, setWhatsNewSeen] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem("meet.whats_new_seen");
+    } catch {
+      return null;
+    }
+  });
 
   useEffect(() => {
     if (!toast) return;
@@ -255,17 +266,20 @@ export function App() {
   });
 
   const syncMut = useMutation({
-    mutationFn: api.syncLibrary,
+    mutationFn: () =>
+      trackActivity({ id: "sync-library", label: "Обновляю список встреч" }, () =>
+        api.syncLibrary(),
+      ),
     onSuccess: (stats) => {
       qc.setQueryData(["bootstrap"], (cur: typeof bootstrap) =>
         cur ? { ...cur, stats } : cur,
       );
       qc.invalidateQueries({ queryKey: ["recordings"] });
       qc.invalidateQueries({ queryKey: ["voices"] });
-      showToast("Индекс библиотеки обновлён", "success");
+      showToast("Список встреч обновлён", "success");
     },
     onError: (err) => {
-      showToast(`Не удалось обновить индекс: ${String(err)}`, "error");
+      showToast(`Не удалось обновить список встреч: ${String(err)}`, "error");
     },
   });
 
@@ -346,6 +360,34 @@ export function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [handleToggleRecord]);
 
+  const showWizard = Boolean(
+    bootstrap &&
+      (wizardManualOpen ||
+        (!bootstrap.settings.ui.wizard_completed &&
+          !bootstrap.settings.ui.terms_accepted &&
+          bootstrap.stats.total_recordings === 0)),
+  );
+
+  // Показываем hero-модалку «Что нового» один раз после обновления до текущей версии
+  useEffect(() => {
+    if (!bootstrap || showWizard) return;
+    if (whatsNewSeen !== bootstrap.version) {
+      setWhatsNewOpen(true);
+    }
+  }, [bootstrap, showWizard, whatsNewSeen]);
+
+  const handleWhatsNewChange = (open: boolean) => {
+    setWhatsNewOpen(open);
+    if (!open && bootstrap) {
+      setWhatsNewSeen(bootstrap.version);
+      try {
+        window.localStorage.setItem("meet.whats_new_seen", bootstrap.version);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  };
+
   if (bootLoading || !bootstrap) {
     return (
       <div className="flex h-full w-full items-center justify-center bg-background">
@@ -360,7 +402,9 @@ export function App() {
         <AppRail
           isMac={isMac}
           syncing={syncMut.isPending}
+          hasUnreadWhatsNew={whatsNewSeen !== bootstrap.version}
           onSync={() => syncMut.mutate()}
+          onOpenWhatsNew={() => setWhatsNewOpen(true)}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
           }}
@@ -425,6 +469,7 @@ export function App() {
                   saving={patchSettingsMut.isPending}
                   isMac={isMac}
                   onOpenWizard={() => setWizardManualOpen(true)}
+                  onOpenWhatsNew={() => setWhatsNewOpen(true)}
                 />
               </ErrorBoundary>
             )}
@@ -436,6 +481,7 @@ export function App() {
           onToggleTheme={handleToggleTheme}
           onSync={() => syncMut.mutate()}
           onOpenTerms={() => setTermsOpen(true)}
+          onOpenWhatsNew={() => setWhatsNewOpen(true)}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
           }}
@@ -447,13 +493,15 @@ export function App() {
           onOpenChange={setTermsOpen}
         />
 
+        <WhatsNewDialog
+          open={whatsNewOpen && !showWizard}
+          version={bootstrap.version}
+          onOpenChange={handleWhatsNewChange}
+          onOpenSettings={() => setSection("settings")}
+        />
+
         <FirstRunWizard
-          open={
-            wizardManualOpen ||
-            (!bootstrap.settings.ui.wizard_completed &&
-              !bootstrap.settings.ui.terms_accepted &&
-              bootstrap.stats.total_recordings === 0)
-          }
+          open={showWizard}
           isMac={isMac}
           onOpenTerms={() => setTermsOpen(true)}
           onFinish={() => {
@@ -467,11 +515,13 @@ export function App() {
           }}
         />
 
+        <ActivityDock />
+
         {toast && (
           <div
             role="status"
             aria-live="polite"
-            className={`meet-popover fixed right-5 z-50 flex max-w-md items-center gap-2.5 rounded-2xl border bg-surface px-3.5 py-2.5 text-xs shadow-xl ${
+            className={`meet-dock-in fixed left-1/2 z-50 flex max-w-md -translate-x-1/2 items-center gap-2.5 rounded-2xl border bg-surface px-3.5 py-2.5 text-xs shadow-xl ${
               section === "recordings" && selectedId ? "bottom-24" : "bottom-5"
             } ${
               toast.kind === "error"

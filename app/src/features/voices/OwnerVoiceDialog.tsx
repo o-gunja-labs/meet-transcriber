@@ -107,7 +107,7 @@ export function OwnerVoiceDialog({
             </div>
 
             <p className="text-xs leading-relaxed text-muted">
-              Meet сохранит только математический отпечаток (WeSpeaker 256d), чтобы надёжно отличать вас от собеседников рядом. Аудиозапись фразы не сохраняется.
+              Meet сохранит только цифровой слепок голоса, чтобы отличать вас от людей рядом. Сама аудиозапись фразы не сохраняется.
             </p>
 
             {isRecordingMeeting && (
