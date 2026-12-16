@@ -169,6 +169,12 @@ jobs:
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
+      - name: Restore sherpa-onnx runtime libs into target/release
+        if: steps.sherpa-cache.outputs.cache-hit == 'true'
+        run: |
+          mkdir -p target/aarch64-apple-darwin/release
+          find target/sherpa-onnx-prebuilt -type f -name '*.dylib' -exec cp -f {} target/aarch64-apple-darwin/release/ \; || true
+
       # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
       - name: Run Rust tests (release)
         run: cargo test --workspace --release --target aarch64-apple-darwin
@@ -302,6 +308,13 @@ jobs:
             cargo clean -p sherpa-onnx-sys --release --target x86_64-pc-windows-msvc || true
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
+
+      - name: Restore sherpa-onnx runtime libs into target/release
+        if: steps.sherpa-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          mkdir -p target/x86_64-pc-windows-msvc/release
+          find target/sherpa-onnx-prebuilt -type f -name '*.dll' -exec cp -f {} target/x86_64-pc-windows-msvc/release/ \; || true
 
       # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
       - name: Run Rust tests (release)

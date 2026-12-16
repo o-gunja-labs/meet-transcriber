@@ -97,6 +97,14 @@ jobs:
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
+      # Swatinem/rust-cache очищает .dylib/.dll в target/debug — восстанавливаем их из prebuilt кэша
+      - name: Restore sherpa-onnx runtime libs into target/debug
+        if: steps.sherpa-cache.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          mkdir -p target/debug
+          find target/sherpa-onnx-prebuilt -type f \( -name '*.dylib' -o -name '*.dll' \) -exec cp -f {} target/debug/ \; || true
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

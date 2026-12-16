@@ -300,10 +300,13 @@ pub fn extract_exe_from_consent_key(subkey: &str) -> Option<&str> {
     }
 }
 
+/// Запись из Windows `ConsentStore\microphone\NonPackaged`: `(subkey, LastUsedTimeStart, LastUsedTimeStop)`.
+pub type ConsentEntry = (String, Option<u64>, Option<u64>);
+
 /// Преобразовать записи Windows `ConsentStore\microphone\NonPackaged` в сигналы детектора звонков.
 /// Если передан `running_procs`, отфильтровывает «зависшие» метки реестра от уже мёртвых процессов.
 pub fn parse_windows_consent_entries(
-    entries: &[(String, Option<u64>, Option<u64>)],
+    entries: &[ConsentEntry],
     running_procs: Option<&HashSet<String>>,
     processes: &[String],
     browsers: &[String],
@@ -558,7 +561,7 @@ const CONSENT_MIC_KEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone\NonPackaged";
 
 #[cfg(target_os = "windows")]
-fn read_windows_mic_consent() -> Option<Vec<(String, Option<u64>, Option<u64>)>> {
+fn read_windows_mic_consent() -> Option<Vec<ConsentEntry>> {
     use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
