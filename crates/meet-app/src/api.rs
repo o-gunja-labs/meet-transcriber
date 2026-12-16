@@ -123,7 +123,7 @@ async fn require_bearer_auth(State(st): State<ApiState>, req: Request, next: Nex
 async fn health(State(st): State<ApiState>) -> Json<serde_json::Value> {
     Json(serde_json::json!({
         "ok": true,
-        "version": env!("CARGO_PKG_VERSION"),
+        "version": crate::system::app_version(),
         "recording": st.recorder.is_recording(),
     }))
 }

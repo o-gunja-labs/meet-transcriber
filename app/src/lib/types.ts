@@ -393,6 +393,7 @@ export interface UpdateInfo {
   current: string;
   latest: string | null;
   has_update: boolean;
+  is_prerelease?: boolean;
   url: string | null;
   notes: string | null;
   error: string | null;

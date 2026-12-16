@@ -34,6 +34,7 @@ jobs:
     timeout-minutes: 10
     outputs:
       version: ${{ steps.meta.outputs.version }}
+      release_version: ${{ steps.meta.outputs.release_version }}
       tag: ${{ steps.meta.outputs.tag }}
       is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
       should_publish: ${{ steps.meta.outputs.should_publish }}
@@ -80,11 +81,17 @@ jobs:
             fi
           fi
 
+          RELEASE_VER="${TAG#v}"
+          if [[ -z "$RELEASE_VER" ]]; then
+            RELEASE_VER="$CARGO_VER"
+          fi
+
           echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          echo "release_version=$RELEASE_VER" >> "$GITHUB_OUTPUT"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
           echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
-          echo "Версия: $CARGO_VER | Тег: ${TAG:-<dry-run>} | Pre-release: $IS_PRERELEASE | Публикация: $SHOULD_PUBLISH"
+          echo "Версия: $CARGO_VER (сборка $RELEASE_VER) | Тег: ${TAG:-<dry-run>} | Pre-release: $IS_PRERELEASE | Публикация: $SHOULD_PUBLISH"
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -152,6 +159,8 @@ jobs:
           crates/meet-app/meet-audiotap --self-test
 
       - name: Build meet-cli and Meet.app
+        env:
+          MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: |
           set -euo pipefail
           TARGET="aarch64-apple-darwin"
@@ -260,6 +269,8 @@ jobs:
           cargo test --workspace
 
       - name: Build meet-cli and NSIS installer
+        env:
+          MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $target = "x86_64-pc-windows-msvc"
@@ -282,7 +293,7 @@ jobs:
           if ($installers.Count -ne 1) {
             throw "Ожидался один NSIS-установщик, найдено: $($installers.Count)"
           }
-          Copy-Item $installers[0].FullName "dist-windows\Meet_${env:VERSION}_x64-setup.exe"
+          Copy-Item $installers[0].FullName "dist-windows\meet_${env:VERSION}_x64-setup.exe"
 
           $stage = Join-Path $env:RUNNER_TEMP "meet-cli-${env:VERSION}-windows-x64"
           Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
@@ -337,7 +348,7 @@ jobs:
           cd dist
           EXPECTED=(
             "Meet_${VERSION}_aarch64.dmg"
-            "Meet_${VERSION}_x64-setup.exe"
+            "meet_${VERSION}_x64-setup.exe"
             "meet-cli_${VERSION}_macos_arm64.tar.gz"
             "meet-cli_${VERSION}_windows_x64.zip"
           )

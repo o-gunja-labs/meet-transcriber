@@ -562,12 +562,14 @@ export function SettingsView({
                       ? updateResult.error
                         ? `Не удалось проверить: ${updateResult.error}`
                         : updateResult.has_update
-                          ? `Доступна новая версия ${updateResult.latest}`
+                          ? updateResult.is_prerelease
+                            ? `Доступна бета-версия ${updateResult.latest}`
+                            : `Доступна новая версия ${updateResult.latest}`
                           : "Установлена актуальная версия"
                       : undefined
                   }
                 >
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center justify-end gap-2">
                     <span className="font-mono text-xs font-medium">
                       {bootstrap.version}
                     </span>

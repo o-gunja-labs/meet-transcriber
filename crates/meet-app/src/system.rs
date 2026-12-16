@@ -51,9 +51,19 @@ pub struct UpdateInfo {
     pub current: String,
     pub latest: Option<String>,
     pub has_update: bool,
+    #[serde(default)]
+    pub is_prerelease: bool,
     pub url: Option<String>,
     pub notes: Option<String>,
     pub error: Option<String>,
+}
+
+/// Фактическая отображаемая версия сборки (учитывает `MEET_RELEASE_VERSION`, например `1.0.0-beta`).
+pub fn app_version() -> &'static str {
+    match option_env!("MEET_RELEASE_VERSION") {
+        Some(v) if !v.is_empty() => v,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
 }
 
 /// Установить или удалить автозапуск Meet при входе в ОС.
@@ -417,7 +427,7 @@ pub fn get_diagnostics(paths: &AppPaths, settings: &Settings) -> DiagnosticsPayl
     let llm_cfg = LlmConfig::from(&settings.llm);
 
     DiagnosticsPayload {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: app_version().to_string(),
         platform: format!("{} ({})", std::env::consts::OS, std::env::consts::ARCH),
         data_dir: paths.data_dir.to_string_lossy().into_owned(),
         recordings_dir: rec_dir.to_string_lossy().into_owned(),
@@ -435,8 +445,9 @@ pub fn get_diagnostics(paths: &AppPaths, settings: &Settings) -> DiagnosticsPayl
 }
 
 pub fn check_for_updates() -> UpdateInfo {
-    let current = env!("CARGO_PKG_VERSION").to_string();
-    let url = "https://api.github.com/repos/rnv812/meet-transcriber/releases/latest";
+    let current = app_version().to_string();
+    // Список последних релизов включает и стабильные, и pre-release (бета-сборки).
+    let url = "https://api.github.com/repos/rnv812/meet-transcriber/releases?per_page=15";
     let res = ureq::get(url)
         .header("User-Agent", "Meet/1.0")
         .header("Accept", "application/vnd.github+json")
@@ -445,30 +456,12 @@ pub fn check_for_updates() -> UpdateInfo {
     match res {
         Ok(mut resp) => match resp.body_mut().read_to_string() {
             Ok(body) => match serde_json::from_str::<serde_json::Value>(&body) {
-                Ok(v) => {
-                    let tag = v
-                        .get("tag_name")
-                        .and_then(|s| s.as_str())
-                        .map(|s| s.trim_start_matches('v').to_string());
-                    let html_url = v
-                        .get("html_url")
-                        .and_then(|s| s.as_str())
-                        .map(String::from);
-                    let notes = v.get("body").and_then(|s| s.as_str()).map(String::from);
-                    let has_update = tag.as_deref().is_some_and(|l| is_newer_version(l, &current));
-                    UpdateInfo {
-                        current,
-                        latest: tag,
-                        has_update,
-                        url: html_url,
-                        notes,
-                        error: None,
-                    }
-                }
+                Ok(v) => pick_best_release(&v, &current),
                 Err(e) => UpdateInfo {
                     current,
                     latest: None,
                     has_update: false,
+                    is_prerelease: false,
                     url: None,
                     notes: None,
                     error: Some(e.to_string()),
@@ -478,6 +471,7 @@ pub fn check_for_updates() -> UpdateInfo {
                 current,
                 latest: None,
                 has_update: false,
+                is_prerelease: false,
                 url: None,
                 notes: None,
                 error: Some(e.to_string()),
@@ -487,6 +481,7 @@ pub fn check_for_updates() -> UpdateInfo {
             current,
             latest: None,
             has_update: false,
+            is_prerelease: false,
             url: None,
             notes: None,
             error: Some(format!("Не удалось проверить обновления: {e}")),
@@ -494,13 +489,166 @@ pub fn check_for_updates() -> UpdateInfo {
     }
 }
 
-fn is_newer_version(candidate: &str, current: &str) -> bool {
-    let parse = |s: &str| -> Vec<u32> {
-        s.split(['.', '-'])
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
+fn pick_best_release(list: &serde_json::Value, current: &str) -> UpdateInfo {
+    let Some(items) = list.as_array() else {
+        return UpdateInfo {
+            current: current.to_string(),
+            latest: None,
+            has_update: false,
+            is_prerelease: false,
+            url: None,
+            notes: None,
+            error: Some("Неожиданный формат ответа GitHub Releases".into()),
+        };
     };
-    parse(candidate) > parse(current)
+
+    struct ReleaseCandidate {
+        parsed: Semver,
+        version: String,
+        is_prerelease: bool,
+        html_url: Option<String>,
+        notes: Option<String>,
+    }
+
+    let mut best: Option<ReleaseCandidate> = None;
+    for item in items {
+        if item.get("draft").and_then(|v| v.as_bool()).unwrap_or(false) {
+            continue;
+        }
+        let Some(tag_raw) = item.get("tag_name").and_then(|s| s.as_str()) else {
+            continue;
+        };
+        let version = tag_raw.trim().trim_start_matches(['v', 'V']).to_string();
+        let Some(parsed) = parse_semver(&version) else {
+            continue;
+        };
+        let is_prerelease = item
+            .get("prerelease")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+            || !parsed.pre.is_empty();
+        let html_url = item
+            .get("html_url")
+            .and_then(|s| s.as_str())
+            .map(String::from);
+        let notes = item.get("body").and_then(|s| s.as_str()).map(String::from);
+
+        let replace = match &best {
+            None => true,
+            Some(prev) => parsed > prev.parsed,
+        };
+        if replace {
+            best = Some(ReleaseCandidate {
+                parsed,
+                version,
+                is_prerelease,
+                html_url,
+                notes,
+            });
+        }
+    }
+
+    match best {
+        Some(c) => {
+            let has_update = is_newer_version(&c.version, current);
+            UpdateInfo {
+                current: current.to_string(),
+                latest: Some(c.version),
+                has_update,
+                is_prerelease: c.is_prerelease,
+                url: c.html_url,
+                notes: c.notes,
+                error: None,
+            }
+        }
+        None => UpdateInfo {
+            current: current.to_string(),
+            latest: None,
+            has_update: false,
+            is_prerelease: false,
+            url: None,
+            notes: None,
+            error: None,
+        },
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Semver {
+    core: [u64; 3],
+    pre: Vec<String>,
+}
+
+fn parse_semver(text: &str) -> Option<Semver> {
+    let text = text.trim().trim_start_matches(['v', 'V']);
+    let text = text.split_once('+').map_or(text, |(c, _)| c);
+    let (core_str, pre_str) = match text.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (text, None),
+    };
+    let mut parts = core_str.split('.');
+    let mut core = [0u64; 3];
+    for slot in &mut core {
+        let p = parts.next()?;
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        *slot = p.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
+    }
+    let pre = match pre_str {
+        None => Vec::new(),
+        Some(p) => {
+            let items: Vec<String> = p.split('.').map(str::to_string).collect();
+            if items.iter().any(|s| s.is_empty()) {
+                return None;
+            }
+            items
+        }
+    };
+    Some(Semver { core, pre })
+}
+
+impl Ord for Semver {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        self.core.cmp(&other.core).then_with(|| {
+            match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(x), Ok(y)) => x.cmp(&y),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            }
+        })
+    }
+}
+
+impl PartialOrd for Semver {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn is_newer_version(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(c), Some(cur)) => c > cur,
+        _ => false,
+    }
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -885,4 +1033,52 @@ pub fn merge_recordings(
         }
     }
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_orders_prereleases_and_final_versions_correctly() {
+        assert!(is_newer_version("1.0.0-beta", "0.6.8"));
+        assert!(is_newer_version("1.0.0-beta.2", "1.0.0-beta"));
+        assert!(is_newer_version("1.0.0-beta.10", "1.0.0-beta.2"));
+        assert!(is_newer_version("1.0.0-rc.1", "1.0.0-beta.9"));
+        assert!(is_newer_version("1.0.0", "1.0.0-beta"));
+        assert!(is_newer_version("1.0.0", "1.0.0-rc.1"));
+        assert!(!is_newer_version("1.0.0-beta", "1.0.0"));
+        assert!(!is_newer_version("0.6.8", "1.0.0-beta"));
+        assert!(!is_newer_version("1.0.0-beta", "1.0.0-beta"));
+    }
+
+    #[test]
+    fn pick_best_release_includes_prereleases_and_ignores_drafts() {
+        let json = serde_json::json!([
+            {
+                "tag_name": "v1.0.0-beta.3",
+                "draft": true,
+                "prerelease": true,
+                "html_url": "https://example.com/draft"
+            },
+            {
+                "tag_name": "v1.0.0-beta.2",
+                "draft": false,
+                "prerelease": true,
+                "html_url": "https://example.com/beta2",
+                "body": "Beta 2"
+            },
+            {
+                "tag_name": "v0.6.8",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://example.com/068"
+            }
+        ]);
+        let info = pick_best_release(&json, "1.0.0-beta");
+        assert!(info.has_update);
+        assert!(info.is_prerelease);
+        assert_eq!(info.latest.as_deref(), Some("1.0.0-beta.2"));
+        assert_eq!(info.url.as_deref(), Some("https://example.com/beta2"));
+    }
 }

@@ -63,7 +63,7 @@ pub fn get_bootstrap(state: State<'_, AppState>) -> Result<BootstrapPayload, Str
     let settings = state.settings.read().unwrap().clone();
     let stats = state.store.sync().map_err(|e| e.to_string())?;
     Ok(BootstrapPayload {
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: system::app_version().to_string(),
         platform: current_platform().to_string(),
         recordings_dir: settings
             .recordings_dir(&state.paths)
