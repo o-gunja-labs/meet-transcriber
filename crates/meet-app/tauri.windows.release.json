@@ -1,8 +1,26 @@
 {
+  "$schema": "https://schema.tauri.app/config/2",
+  "build": {
+    "beforeBuildCommand": ""
+  },
   "bundle": {
+    "targets": [
+      "nsis"
+    ],
     "resources": [
       "sherpa-onnx-c-api.dll",
       "onnxruntime.dll"
-    ]
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "uninstallerIcon": "icons/icon.ico",
+        "languages": [
+          "Russian",
+          "English"
+        ]
+      }
+    }
   }
 }

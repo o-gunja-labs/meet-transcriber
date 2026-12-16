@@ -15,6 +15,7 @@ glossary.txt
 crates/*/gen/
 crates/meet-app/*.dylib
 crates/meet-app/*.dll
+crates/meet-app/meet-audiotap
 .DS_Store
 node_modules/
 app/dist/

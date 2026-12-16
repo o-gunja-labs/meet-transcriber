@@ -1,75 +1,373 @@
-name: Release Meet 1.0
+name: Release
 
 on:
   push:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Пробная сборка без публикации GitHub Release"
+        type: boolean
+        default: true
+      platform:
+        description: "Целевые платформы"
+        type: choice
+        default: all
+        options:
+          - all
+          - macos
+          - windows
 
 permissions:
-  contents: write
+  contents: read
+
+env:
+  # Закреплённый отпечаток сертификата подписи macOS (совпадает с 0.6.x,
+  # чтобы macOS TCC сохранял разрешения после обновления).
+  MACOS_CERT_SHA1: "68E9E1AE56BD808462A1F52FCFF5083F544ABA73"
 
 jobs:
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-14
-            target: aarch64-apple-darwin
-            artifact: meet-macos-arm64
-          - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            artifact: meet-windows-x64
-    runs-on: ${{ matrix.os }}
+  prepare:
+    name: Prepare and build frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve version and validate metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          CARGO_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          TAURI_VER="$(python3 -c 'import json; print(json.load(open("crates/meet-app/tauri.conf.json"))["version"])')"
+          APP_VER="$(python3 -c 'import json; print(json.load(open("app/package.json"))["version"])')"
+
+          if [[ "$CARGO_VER" != "$TAURI_VER" || "$CARGO_VER" != "$APP_VER" ]]; then
+            echo "Рассинхрон версий: Cargo.toml=$CARGO_VER, tauri.conf.json=$TAURI_VER, app/package.json=$APP_VER" >&2
+            exit 1
+          fi
+
+          TAG=""
+          IS_PRERELEASE="false"
+          SHOULD_PUBLISH="false"
+
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TAG="${GITHUB_REF_NAME}"
+            TAG_BASE="${TAG#v}"
+            TAG_BASE="${TAG_BASE%%-*}"
+            if [[ "$TAG_BASE" != "$CARGO_VER" ]]; then
+              echo "Тег $TAG (база $TAG_BASE) не совпадает с версией в проекте ($CARGO_VER)" >&2
+              exit 1
+            fi
+            if [[ "$TAG" == *-* ]]; then
+              IS_PRERELEASE="true"
+            fi
+            NOTES_FILE="docs/release-notes/${TAG}.md"
+            if [[ ! -f "$NOTES_FILE" ]]; then
+              echo "Нет файла с описанием релиза: $NOTES_FILE" >&2
+              exit 1
+            fi
+            if [[ "${{ github.event_name }}" == "push" || "${{ inputs.dry_run }}" != "true" ]]; then
+              SHOULD_PUBLISH="true"
+            fi
+          fi
+
+          echo "version=$CARGO_VER" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$IS_PRERELEASE" >> "$GITHUB_OUTPUT"
+          echo "should_publish=$SHOULD_PUBLISH" >> "$GITHUB_OUTPUT"
+          echo "Версия: $CARGO_VER | Тег: ${TAG:-<dry-run>} | Pre-release: $IS_PRERELEASE | Публикация: $SHOULD_PUBLISH"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Build frontend
+      - name: Check, test and build frontend
         working-directory: app
-        run: npm ci && npm run build
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+          npm test
+          npm run build
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: frontend-dist
+          path: app/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build-macos:
+    name: Build macOS (Apple Silicon)
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: frontend-dist
+          path: app/dist
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install Tauri CLI
+        working-directory: app
+        run: npm ci --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: rust-release-macos
+
+      - name: Run Rust tests
+        run: cargo test --workspace
 
       - name: Build macOS audiotap helper
-        if: runner.os == 'macOS'
         run: |
           swiftc -O -swift-version 5 -target arm64-apple-macos13.0 \
             -o crates/meet-app/meet-audiotap mac/audiotap/main.swift
+          crates/meet-app/meet-audiotap --self-test
 
-      - name: Build Tauri bundle and CLI
-        shell: bash
+      - name: Build meet-cli and Meet.app
         run: |
-          cargo build --release -p meet-cli --target ${{ matrix.target }}
-          EXTRA_CONF=""
-          if [ "${{ runner.os }}" = "macOS" ]; then
-            cp target/${{ matrix.target }}/release/libsherpa-onnx-c-api.dylib crates/meet-app/
-            cp target/${{ matrix.target }}/release/libonnxruntime.dylib crates/meet-app/
-            EXTRA_CONF="--config crates/meet-app/tauri.macos.release.json"
-          elif [ "${{ runner.os }}" = "Windows" ]; then
-            cp target/${{ matrix.target }}/release/sherpa-onnx-c-api.dll crates/meet-app/
-            cp target/${{ matrix.target }}/release/onnxruntime.dll crates/meet-app/
-            EXTRA_CONF="--config crates/meet-app/tauri.windows.release.json"
-          fi
-          npx --prefix app tauri build --config crates/meet-app/tauri.conf.json $EXTRA_CONF --target ${{ matrix.target }}
+          set -euo pipefail
+          TARGET="aarch64-apple-darwin"
+          cargo build --release -p meet-cli --target "$TARGET"
+          cp "target/$TARGET/release/libsherpa-onnx-c-api.dylib" crates/meet-app/
+          cp "target/$TARGET/release/libonnxruntime.dylib" crates/meet-app/
+          npx --prefix app tauri build \
+            --config crates/meet-app/tauri.conf.json \
+            --config crates/meet-app/tauri.macos.release.json \
+            --target "$TARGET" \
+            --bundles app
 
-      - name: Upload artifacts
-        uses: actions/upload-artifact@v4
+      - name: Sign Meet.app and build DMG
+        id: sign
+        env:
+          MEET_REQUIRE_SIGNING: ${{ needs.prepare.outputs.should_publish }}
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash scripts/sign_macos.sh \
+            "target/aarch64-apple-darwin/release/bundle/macos/Meet.app" \
+            "$VERSION"
+
+      - name: Verify signature and DMG
+        env:
+          MEET_REQUIRE_SIGNING: ${{ needs.prepare.outputs.should_publish }}
+          DMG: ${{ steps.sign.outputs.dmg }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          bash scripts/check_macos_signature.sh \
+            "target/aarch64-apple-darwin/release/bundle/macos/Meet.app" \
+            "$DMG" \
+            "$VERSION"
+
+      - name: Cleanup signing keychain
+        if: always()
+        run: bash scripts/macos_keychain.sh cleanup
+
+      - name: Package meet-cli archive
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)/meet-cli-${VERSION}-macos-arm64"
+          mkdir -p "$STAGE"
+          cp target/aarch64-apple-darwin/release/meet "$STAGE/"
+          cp crates/meet-app/meet-audiotap "$STAGE/"
+          cp target/aarch64-apple-darwin/release/libsherpa-onnx-c-api.dylib "$STAGE/"
+          cp target/aarch64-apple-darwin/release/libonnxruntime.dylib "$STAGE/"
+          mkdir -p dist-macos
+          tar -czf "dist-macos/meet-cli_${VERSION}_macos_arm64.tar.gz" -C "$(dirname "$STAGE")" "$(basename "$STAGE")"
+          cp "${{ steps.sign.outputs.dmg }}" dist-macos/
+          ls -lh dist-macos/
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: ${{ matrix.artifact }}
-          path: |
-            target/${{ matrix.target }}/release/bundle/dmg/*.dmg
-            target/${{ matrix.target }}/release/bundle/nsis/*.exe
-            target/${{ matrix.target }}/release/meet
-            target/${{ matrix.target }}/release/meet.exe
-            target/${{ matrix.target }}/release/libsherpa-onnx-c-api.dylib
-            target/${{ matrix.target }}/release/libonnxruntime.dylib
-            target/${{ matrix.target }}/release/sherpa-onnx-c-api.dll
-            target/${{ matrix.target }}/release/onnxruntime.dll
+          name: release-macos
+          path: dist-macos/*
+          if-no-files-found: error
+          retention-days: 14
+
+  build-windows:
+    name: Build Windows (x64)
+    needs: prepare
+    if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: frontend-dist
+          path: app/dist
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install Tauri CLI
+        working-directory: app
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          npm ci --no-audit --no-fund
+
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          shared-key: rust-release-windows
+
+      - name: Run Rust tests
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --workspace
+
+      - name: Build meet-cli and NSIS installer
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $target = "x86_64-pc-windows-msvc"
+          cargo build --release -p meet-cli --target $target
+          Copy-Item "target\$target\release\sherpa-onnx-c-api.dll" "crates\meet-app\" -Force
+          Copy-Item "target\$target\release\onnxruntime.dll" "crates\meet-app\" -Force
+          npx --prefix app tauri build `
+            --config crates/meet-app/tauri.conf.json `
+            --config crates/meet-app/tauri.windows.release.json `
+            --target $target `
+            --bundles nsis
+
+      - name: Package Windows artifacts
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          $installers = @(Get-ChildItem "target\x86_64-pc-windows-msvc\release\bundle\nsis\*_x64-setup.exe")
+          if ($installers.Count -ne 1) {
+            throw "Ожидался один NSIS-установщик, найдено: $($installers.Count)"
+          }
+          Copy-Item $installers[0].FullName "dist-windows\Meet_${env:VERSION}_x64-setup.exe"
+
+          $stage = Join-Path $env:RUNNER_TEMP "meet-cli-${env:VERSION}-windows-x64"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $stage
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item "target\x86_64-pc-windows-msvc\release\meet.exe" $stage
+          Copy-Item "target\x86_64-pc-windows-msvc\release\sherpa-onnx-c-api.dll" $stage
+          Copy-Item "target\x86_64-pc-windows-msvc\release\onnxruntime.dll" $stage
+          Compress-Archive -Path $stage -DestinationPath "dist-windows\meet-cli_${env:VERSION}_windows_x64.zip" -Force
+          Get-ChildItem dist-windows
+
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-windows
+          path: dist-windows/*
+          if-no-files-found: error
+          retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build-macos, build-windows]
+    if: needs.prepare.outputs.should_publish == 'true'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-macos
+          path: dist
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-windows
+          path: dist
+
+      - name: Generate SHA256SUMS.txt and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          IS_PRERELEASE: ${{ needs.prepare.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="$GITHUB_WORKSPACE/docs/release-notes/${TAG}.md"
+          [[ -f "$NOTES_FILE" ]] || { echo "Нет файла $NOTES_FILE" >&2; exit 1; }
+
+          cd dist
+          EXPECTED=(
+            "Meet_${VERSION}_aarch64.dmg"
+            "Meet_${VERSION}_x64-setup.exe"
+            "meet-cli_${VERSION}_macos_arm64.tar.gz"
+            "meet-cli_${VERSION}_windows_x64.zip"
+          )
+          for f in "${EXPECTED[@]}"; do
+            [[ -f "$f" ]] || { echo "Нет ожидаемого артефакта: $f" >&2; exit 1; }
+          done
+
+          LC_ALL=C sha256sum "${EXPECTED[@]}" > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          TITLE="Meet ${TAG#v}"
+          FLAGS=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            FLAGS+=(--prerelease)
+          fi
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              "${FLAGS[@]}"
+            gh release upload "$TAG" "${EXPECTED[@]}" SHA256SUMS.txt \
+              --clobber \
+              --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${EXPECTED[@]}" SHA256SUMS.txt \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "$TITLE" \
+              --notes-file "$NOTES_FILE" \
+              "${FLAGS[@]}"
+          fi
