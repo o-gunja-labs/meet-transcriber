@@ -159,7 +159,10 @@ jobs:
       - name: Ensure sherpa-onnx-sys rebuilds if prebuilt cache missed
         if: steps.sherpa-cache.outputs.cache-hit != 'true'
         run: |
+          rm -rf target/sherpa-onnx-prebuilt
           if [ -d target ]; then
+            cargo clean -p sherpa-onnx-sys || true
+            cargo clean -p sherpa-onnx-sys --release --target aarch64-apple-darwin || true
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
@@ -288,7 +291,10 @@ jobs:
         if: steps.sherpa-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
+          rm -rf target/sherpa-onnx-prebuilt
           if [ -d target ]; then
+            cargo clean -p sherpa-onnx-sys || true
+            cargo clean -p sherpa-onnx-sys --release --target x86_64-pc-windows-msvc || true
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
