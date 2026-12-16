@@ -16,12 +16,19 @@ import {
   Palette,
   RefreshCw,
   Search,
+  Trash2,
   Wrench,
 } from "lucide-react";
 import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
 import { useUiStore, type SettingsSection } from "../../lib/store";
-import type { BootstrapPayload, Settings, UpdateInfo } from "../../lib/types";
+import type {
+  BootstrapPayload,
+  LegacyCleanupReport,
+  Settings,
+  UpdateInfo,
+} from "../../lib/types";
+import { formatStorageBytes } from "../../components/LegacyCleanupDialog";
 import { AiSettings } from "./AiSettings";
 import { AudioSettings } from "./AudioSettings";
 import { CategoriesGroupsCard } from "./CategoriesGroupsCard";
@@ -35,6 +42,8 @@ interface Props {
   isMac: boolean;
   onOpenWizard: () => void;
   onOpenWhatsNew?: () => void;
+  legacyReport?: LegacyCleanupReport | null;
+  onOpenLegacyCleanup?: () => void;
 }
 
 const SECTIONS: {
@@ -77,7 +86,7 @@ const SECTIONS: {
     id: "system",
     title: "Система",
     icon: Wrench,
-    keywords: ["диагностика", "config.json", "api", "разработчик", "версия", "воркер", "обновления", "диск", "порт"],
+    keywords: ["диагностика", "config.json", "api", "разработчик", "версия", "воркер", "обновления", "диск", "порт", "очистка", "движок", "0.6", "мусор"],
   },
 ];
 
@@ -104,6 +113,8 @@ export function SettingsView({
   isMac,
   onOpenWizard,
   onOpenWhatsNew,
+  legacyReport,
+  onOpenLegacyCleanup,
 }: Props) {
   const qc = useQueryClient();
   const active = useUiStore((s) => s.settingsSection);
@@ -655,6 +666,28 @@ export function SettingsView({
                         </span>
                       </div>
                     </SettingRow>
+                    {legacyReport && legacyReport.total_bytes > 0 && onOpenLegacyCleanup && (
+                      <SettingRow
+                        label="Файлы прошлой версии 0.6.x"
+                        hint="Старый Python-движок, прежние модели и служебные файлы"
+                        tip="Записи, база голосов, настройки и модели Meet 1.0 не затрагиваются. Очистка освобождает место на диске; при откате на 0.6.8 старый движок скачается заново."
+                      >
+                        <div className="flex items-center gap-2">
+                          <span className="rounded-lg bg-surface px-2 py-1 font-mono text-[11px] text-muted">
+                            {formatStorageBytes(legacyReport.total_bytes)}
+                          </span>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                            onClick={onOpenLegacyCleanup}
+                          >
+                            <Trash2 className="h-3 w-3" />
+                            Очистить…
+                          </Button>
+                        </div>
+                      </SettingRow>
+                    )}
                     <SettingRow
                       label="Разрешения и захват"
                       hint="Доступ к микрофону и звуку собеседников"

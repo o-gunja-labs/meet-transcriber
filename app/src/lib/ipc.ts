@@ -13,6 +13,8 @@ import type {
   GroupDef,
   ImproveEdit,
   JobInfo,
+  LegacyCleanupReport,
+  LegacyCleanupResult,
   LibraryQuery,
   LibraryStats,
   LiveSegment,
@@ -174,6 +176,8 @@ export const api = {
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  scanLegacyCleanup: () => invoke<LegacyCleanupReport>("scan_legacy_cleanup"),
+  runLegacyCleanup: () => invoke<LegacyCleanupResult>("run_legacy_cleanup"),
   rediarizeRecording: (
     id: string,
     voiceThreshold?: number | null,

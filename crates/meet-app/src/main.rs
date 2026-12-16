@@ -164,6 +164,8 @@ fn main() {
             commands::list_llm_models,
             commands::get_diagnostics,
             commands::check_for_updates,
+            commands::scan_legacy_cleanup,
+            commands::run_legacy_cleanup,
             commands::rediarize_recording,
             commands::split_recording_speaker,
             commands::preview_split_speaker,

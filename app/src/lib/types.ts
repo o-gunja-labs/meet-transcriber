@@ -399,6 +399,25 @@ export interface UpdateInfo {
   error: string | null;
 }
 
+export interface LegacyArtifact {
+  id: string;
+  label: string;
+  path: string;
+  bytes: number;
+  is_dir: boolean;
+}
+
+export interface LegacyCleanupReport {
+  total_bytes: number;
+  items: LegacyArtifact[];
+}
+
+export interface LegacyCleanupResult {
+  freed_bytes: number;
+  removed_count: number;
+  errors: string[];
+}
+
 export interface CategoryDef {
   id: string;
   label: string;

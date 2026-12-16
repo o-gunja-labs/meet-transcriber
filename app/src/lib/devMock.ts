@@ -944,12 +944,24 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       } as DiagnosticsPayload as T;
     case "check_for_updates":
       return {
-        current: "1.0.0",
-        latest: "1.0.0",
+        current: "1.0.0-beta",
+        latest: "1.0.0-beta",
         has_update: false,
+        is_prerelease: true,
         url: null,
         notes: null,
         error: null,
+      } as T;
+    case "scan_legacy_cleanup":
+      return {
+        total_bytes: 0,
+        items: [],
+      } as T;
+    case "run_legacy_cleanup":
+      return {
+        freed_bytes: 0,
+        removed_count: 0,
+        errors: [],
       } as T;
     case "set_autostart":
       settings = { ...settings, ui: { ...settings.ui, autostart: Boolean(args?.enabled) } };

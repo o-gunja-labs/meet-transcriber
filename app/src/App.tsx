@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, CheckCircle2, Info, X } from "lucide-react";
+import { AlertCircle, CheckCircle2, HardDrive, Info, Trash2, X } from "lucide-react";
+import { Button } from "./components/ui/button";
 import { Spinner } from "./components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
@@ -8,6 +9,10 @@ import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { FirstRunWizard } from "./components/FirstRunWizard";
+import {
+  formatStorageBytes,
+  LegacyCleanupDialog,
+} from "./components/LegacyCleanupDialog";
 import { RecordingBar } from "./components/RecordingBar";
 import { TermsDialog } from "./components/TermsDialog";
 import { WhatsNewDialog } from "./components/WhatsNewDialog";
@@ -53,6 +58,14 @@ export function App() {
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
+  const [legacyDialogOpen, setLegacyDialogOpen] = useState(false);
+  const [legacyBannerDismissed, setLegacyBannerDismissed] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("meet.legacy_banner_dismissed") === "1";
+    } catch {
+      return false;
+    }
+  });
   const [whatsNewSeen, setWhatsNewSeen] = useState<string | null>(() => {
     try {
       return window.localStorage.getItem("meet.whats_new_seen");
@@ -80,6 +93,49 @@ export function App() {
     queryFn: api.getBootstrap,
     staleTime: 60_000,
   });
+
+  const legacyQ = useQuery({
+    queryKey: ["legacyCleanup"],
+    queryFn: api.scanLegacyCleanup,
+    enabled: Boolean(bootstrap),
+    staleTime: 5 * 60_000,
+  });
+
+  const cleanLegacyMut = useMutation({
+    mutationFn: () =>
+      trackActivity(
+        { id: "legacy-cleanup", label: "Очистка файлов 0.6.x" },
+        () => api.runLegacyCleanup(),
+      ),
+    onSuccess: (res) => {
+      setLegacyDialogOpen(false);
+      qc.invalidateQueries({ queryKey: ["legacyCleanup"] });
+      qc.invalidateQueries({ queryKey: ["diagnostics"] });
+      if (res.errors.length > 0) {
+        showToast(
+          `Освобождено ${formatStorageBytes(res.freed_bytes)}, часть файлов не удалилась: ${res.errors[0]}`,
+          "error",
+        );
+      } else {
+        showToast(
+          `Очищено ${formatStorageBytes(res.freed_bytes)} файлов прошлой версии 0.6.x`,
+          "success",
+        );
+      }
+    },
+    onError: (err) => {
+      showToast(`Не удалось очистить файлы 0.6.x: ${String(err)}`, "error");
+    },
+  });
+
+  const handleDismissLegacyBanner = () => {
+    setLegacyBannerDismissed(true);
+    try {
+      window.localStorage.setItem("meet.legacy_banner_dismissed", "1");
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const { data: rawRecordings = [], isLoading: listLoading } = useQuery({
     queryKey: ["recordings", searchQuery, categoryFilter, groupFilter, speakerFilter],
@@ -421,6 +477,43 @@ export function App() {
             }}
           />
 
+          {!legacyBannerDismissed &&
+            legacyQ.data &&
+            legacyQ.data.total_bytes >= 100 * 1024 * 1024 && (
+              <div className="flex items-center justify-between gap-3 border-b border-border/70 bg-surface-secondary/70 px-4 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-foreground">
+                  <HardDrive className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  <span className="truncate">
+                    Найдены файлы прошлой версии 0.6.x (
+                    <span className="font-mono font-medium">
+                      {formatStorageBytes(legacyQ.data.total_bytes)}
+                    </span>
+                    ) — Meet 1.0 их больше не использует
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                    onClick={() => setLegacyDialogOpen(true)}
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    Очистить…
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={handleDismissLegacyBanner}
+                    aria-label="Скрыть напоминание об очистке"
+                    title="Позже (очистить можно в Настройках → Система)"
+                    className="rounded-md p-1 text-muted transition-colors hover:bg-surface hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
           <div className="flex min-h-0 flex-1 overflow-hidden">
             {section === "recordings" && (
               <div className="flex h-full min-w-0 flex-1 overflow-hidden">
@@ -470,6 +563,8 @@ export function App() {
                   isMac={isMac}
                   onOpenWizard={() => setWizardManualOpen(true)}
                   onOpenWhatsNew={() => setWhatsNewOpen(true)}
+                  legacyReport={legacyQ.data ?? null}
+                  onOpenLegacyCleanup={() => setLegacyDialogOpen(true)}
                 />
               </ErrorBoundary>
             )}
@@ -498,6 +593,14 @@ export function App() {
           version={bootstrap.version}
           onOpenChange={handleWhatsNewChange}
           onOpenSettings={() => setSection("settings")}
+        />
+
+        <LegacyCleanupDialog
+          open={legacyDialogOpen}
+          report={legacyQ.data ?? null}
+          busy={cleanLegacyMut.isPending}
+          onOpenChange={setLegacyDialogOpen}
+          onConfirm={() => cleanLegacyMut.mutate()}
         />
 
         <FirstRunWizard

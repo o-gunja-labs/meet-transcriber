@@ -58,6 +58,28 @@ pub struct UpdateInfo {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyArtifact {
+    pub id: String,
+    pub label: String,
+    pub path: String,
+    pub bytes: u64,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyCleanupReport {
+    pub total_bytes: u64,
+    pub items: Vec<LegacyArtifact>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyCleanupResult {
+    pub freed_bytes: u64,
+    pub removed_count: usize,
+    pub errors: Vec<String>,
+}
+
 /// Фактическая отображаемая версия сборки (учитывает `MEET_RELEASE_VERSION`, например `1.0.0-beta`).
 pub fn app_version() -> &'static str {
     match option_env!("MEET_RELEASE_VERSION") {
@@ -669,6 +691,193 @@ fn dir_size(path: &Path) -> u64 {
     total
 }
 
+fn path_size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => dir_size(path),
+        Ok(meta) => meta.len(),
+        Err(_) => 0,
+    }
+}
+
+/// Прочитать путь внешней папки движка/моделей из указателя 0.6.x (`storage.json` / `storage-models.json`).
+fn read_legacy_pointer(data_dir: &Path, filename: &str) -> Option<PathBuf> {
+    let raw = fs::read_to_string(data_dir.join(filename)).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let path_str = val
+        .as_str()
+        .or_else(|| val.get("path").and_then(|v| v.as_str()))
+        .or_else(|| val.get("root").and_then(|v| v.as_str()))?;
+    let trimmed = path_str.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let p = PathBuf::from(trimmed);
+    p.is_dir().then_some(p)
+}
+
+/// Найти строго известные устаревшие файлы и папки от Meet 0.6.x.
+/// Пользовательские данные (`recordings`, `voices`, `config.json`, `hotwords.txt`,
+/// `owner_voice.json`, `index-v1.db`) и модели Meet 1.0 (`sherpa-onnx-*`, `silero_*`, `wespeaker_*`)
+/// никогда не попадают в этот список.
+pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCleanupReport {
+    use std::collections::HashSet;
+
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut items: Vec<LegacyArtifact> = Vec::new();
+
+    let mut push_path = |id: &str, label: &str, p: PathBuf| {
+        if !p.exists() {
+            return;
+        }
+        let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+        if !seen.insert(canon) {
+            return;
+        }
+        let is_dir = p.is_dir();
+        let bytes = path_size(&p);
+        items.push(LegacyArtifact {
+            id: id.to_string(),
+            label: label.to_string(),
+            path: p.to_string_lossy().into_owned(),
+            bytes,
+            is_dir,
+        });
+    };
+
+    // 1. Старый Python-движок 0.6.x (`engine/` в data_dir или во внешней папке из storage.json)
+    push_path(
+        "legacy-engine",
+        "Python-движок 0.6.x (venv, PyTorch, pyannote)",
+        paths.data_dir.join("engine"),
+    );
+    if let Some(ext_root) = read_legacy_pointer(&paths.data_dir, "storage.json") {
+        push_path(
+            "legacy-engine-ext",
+            "Python-движок 0.6.x (внешняя папка)",
+            ext_root.join("engine"),
+        );
+    }
+
+    // 2. Старые модели распознавания 0.6.x (`gigaam/`, `hf/`, `xet/`)
+    let mut model_roots = vec![settings.models_dir(paths), paths.default_models_dir()];
+    if let Some(ext_root) = read_legacy_pointer(&paths.data_dir, "storage.json") {
+        model_roots.push(ext_root.join("models"));
+    }
+    if let Some(ext_models) = read_legacy_pointer(&paths.data_dir, "storage-models.json") {
+        model_roots.push(ext_models);
+    }
+
+    let legacy_model_dirs = [
+        ("gigaam", "Старые веса GigaAM 0.6.x (PyTorch)"),
+        ("hf", "Кэш моделей Hugging Face 0.6.x"),
+        ("xet", "Кэш загрузчика моделей 0.6.x (xet)"),
+    ];
+    for root in model_roots {
+        for (sub, label) in legacy_model_dirs {
+            push_path(&format!("legacy-model-{sub}"), label, root.join(sub));
+        }
+    }
+
+    // 3. Служебные файлы резидента 0.6.x и временные папки
+    push_path(
+        "legacy-agy-clean",
+        "Временная папка профиля agy-clean",
+        paths.data_dir.join("agy-clean"),
+    );
+    let legacy_files = [
+        "watch.log",
+        "gpu.lock",
+        "tray.lock",
+        "command",
+        "last_version",
+        "wizard_done",
+        "login-path.txt",
+        "autostart.json",
+        "storage.json",
+        "storage-models.json",
+    ];
+    for fname in legacy_files {
+        push_path(
+            &format!("legacy-file-{fname}"),
+            &format!("Служебный файл 0.6.x ({fname})"),
+            paths.data_dir.join(fname),
+        );
+    }
+
+    // 4. Компоненты старого установщика Windows 0.6.x в data_dir
+    #[cfg(target_os = "windows")]
+    {
+        push_path(
+            "legacy-win-desktop",
+            "Старый исполняемый файл meet-desktop.exe",
+            paths.data_dir.join("meet-desktop.exe"),
+        );
+        let res_dir = paths.data_dir.join("resources");
+        for bin in ["uv.exe", "ffmpeg.exe"] {
+            push_path(
+                &format!("legacy-win-{bin}"),
+                &format!("Старый компонент 0.6.x ({bin})"),
+                res_dir.join(bin),
+            );
+        }
+        if let Ok(entries) = fs::read_dir(&res_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|e| e.to_str()) == Some("whl") {
+                    let name = p
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    push_path(
+                        &format!("legacy-win-whl-{name}"),
+                        &format!("Установочный пакет 0.6.x ({name})"),
+                        p,
+                    );
+                }
+            }
+        }
+    }
+
+    items.sort_by_key(|a| std::cmp::Reverse(a.bytes));
+    let total_bytes = items.iter().map(|i| i.bytes).sum();
+    LegacyCleanupReport { total_bytes, items }
+}
+
+/// Удалить все найденные устаревшие артефакты 0.6.x.
+pub fn clean_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCleanupResult {
+    let report = scan_legacy_artifacts(paths, settings);
+    let mut freed_bytes = 0u64;
+    let mut removed_count = 0usize;
+    let mut errors = Vec::new();
+
+    for item in report.items {
+        let p = PathBuf::from(&item.path);
+        if !p.exists() {
+            continue;
+        }
+        let res = if item.is_dir {
+            fs::remove_dir_all(&p)
+        } else {
+            fs::remove_file(&p)
+        };
+        match res {
+            Ok(()) => {
+                freed_bytes += item.bytes;
+                removed_count += 1;
+            }
+            Err(e) => {
+                errors.push(format!("{}: {e}", item.label));
+            }
+        }
+    }
+
+    LegacyCleanupResult {
+        freed_bytes,
+        removed_count,
+        errors,
+    }
+}
+
 // ── Категории и группы (совместимы с 0.6.x) ──────────────────────────────────
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1080,5 +1289,53 @@ mod tests {
         assert!(info.is_prerelease);
         assert_eq!(info.latest.as_deref(), Some("1.0.0-beta.2"));
         assert_eq!(info.url.as_deref(), Some("https://example.com/beta2"));
+    }
+
+    #[test]
+    fn legacy_cleanup_removes_only_06x_files_and_preserves_user_data() {
+        let data_dir =
+            std::env::temp_dir().join(format!("meet-legacy-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&data_dir).unwrap();
+        let paths = AppPaths {
+            data_dir: data_dir.clone(),
+        };
+        let settings = Settings::default();
+
+        // Пользовательские данные и новые модели 1.0 (должны выжить)
+        fs::create_dir_all(data_dir.join("recordings/2026-01-01")).unwrap();
+        fs::write(data_dir.join("recordings/2026-01-01/meta.json"), b"{}").unwrap();
+        fs::create_dir_all(data_dir.join("voices")).unwrap();
+        fs::write(data_dir.join("voices/alice.json"), b"{}").unwrap();
+        fs::write(data_dir.join("config.json"), b"{\"version\":3}").unwrap();
+        fs::create_dir_all(data_dir.join("models/sherpa-onnx-gigaam")).unwrap();
+        fs::write(data_dir.join("models/silero_vad_v5.onnx"), b"onnx").unwrap();
+
+        // Устаревший мусор 0.6.x (должен удалиться)
+        fs::create_dir_all(data_dir.join("engine/venv")).unwrap();
+        fs::write(data_dir.join("engine/venv/python"), vec![0u8; 1024]).unwrap();
+        fs::create_dir_all(data_dir.join("models/gigaam")).unwrap();
+        fs::write(data_dir.join("models/gigaam/weights.ckpt"), vec![0u8; 2048]).unwrap();
+        fs::write(data_dir.join("watch.log"), b"old log").unwrap();
+
+        let report = scan_legacy_artifacts(&paths, &settings);
+        assert!(report.total_bytes >= 3072);
+        assert!(report.items.iter().any(|i| i.id == "legacy-engine"));
+        assert!(report.items.iter().any(|i| i.id == "legacy-model-gigaam"));
+
+        let res = clean_legacy_artifacts(&paths, &settings);
+        assert!(res.errors.is_empty());
+        assert!(res.freed_bytes >= 3072);
+        assert!(!data_dir.join("engine").exists());
+        assert!(!data_dir.join("models/gigaam").exists());
+        assert!(!data_dir.join("watch.log").exists());
+
+        // Всё важное нетронуто
+        assert!(data_dir.join("recordings/2026-01-01/meta.json").is_file());
+        assert!(data_dir.join("voices/alice.json").is_file());
+        assert!(data_dir.join("config.json").is_file());
+        assert!(data_dir.join("models/sherpa-onnx-gigaam").is_dir());
+        assert!(data_dir.join("models/silero_vad_v5.onnx").is_file());
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }

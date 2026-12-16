@@ -825,6 +825,28 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+pub async fn scan_legacy_cleanup(
+    state: State<'_, AppState>,
+) -> Result<system::LegacyCleanupReport, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    tokio::task::spawn_blocking(move || system::scan_legacy_artifacts(&paths, &settings))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn run_legacy_cleanup(
+    state: State<'_, AppState>,
+) -> Result<system::LegacyCleanupResult, String> {
+    let paths = state.paths.clone();
+    let settings = state.settings.read().unwrap().clone();
+    tokio::task::spawn_blocking(move || system::clean_legacy_artifacts(&paths, &settings))
+        .await
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Debug, Deserialize)]
 pub struct ImproveEditInput {
     pub index: usize,
