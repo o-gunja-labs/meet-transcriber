@@ -1,9 +1,11 @@
 //! Нативный детектор звонков (Zoom, Teams, Dion, Телемост, браузеры) с грейс-периодом.
 //! Чистая стейт-машина (`CallWatcher`) полностью отделена от системных источников сигналов.
 
+#[cfg(target_os = "macos")]
 use crate::audiotap::{self, MacMicUsersSnapshot};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(target_os = "macos")]
 use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

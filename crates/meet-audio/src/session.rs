@@ -5,6 +5,7 @@
 //! - Общие монотонные часы с дозаполнением тишиной при паузах/переподключениях и учётом сна ОС.
 //! - Потоковое кодирование в 48 кГц моно Opus (`opus-pure`, 64 кбит/с по умолчанию) без промежуточных WAV.
 
+#[cfg(target_os = "macos")]
 use crate::audiotap;
 use crate::devices::resolve_input_device;
 use crate::encoder::{downmix_to_mono, OpusTrackWriter, StreamResampler, OPUS_SAMPLE_RATE};
