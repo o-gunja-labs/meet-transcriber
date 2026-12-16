@@ -80,6 +80,7 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     let w_init = saved.width.clamp(320.0, 1200.0);
     let h_init = saved.height.clamp(56.0, 960.0);
 
+    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(
         app,
         HUD_LABEL,

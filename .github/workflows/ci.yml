@@ -85,6 +85,19 @@ jobs:
         with:
           shared-key: rust-ci-${{ matrix.os }}
 
+      - name: Cache sherpa-onnx prebuilt libs
+        id: sherpa-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: target/sherpa-onnx-prebuilt
+          key: sherpa-prebuilt-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Ensure sherpa-onnx-sys rebuilds if prebuilt cache missed
+        if: steps.sherpa-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* target/debug/.fingerprint/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-*
+
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 

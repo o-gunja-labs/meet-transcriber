@@ -190,6 +190,7 @@ fn main() {
 }
 
 fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+    #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Meet")
         .inner_size(1220.0, 780.0)
