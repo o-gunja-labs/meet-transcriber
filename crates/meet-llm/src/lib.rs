@@ -6,10 +6,16 @@ pub mod consent;
 pub mod provider;
 pub mod tasks;
 
-pub use assistant::{append_chat_entry, ask_assistant, ask_live_assistant, clear_chat, load_chat};
+pub use assistant::{
+    append_chat_entry, ask_assistant, ask_assistant_streaming, ask_live_assistant, clear_chat,
+    load_chat,
+};
 pub use consent::{ActionKind, AutonomyMode, ConsentDecision, ConsentGate};
 pub use provider::{
-    complete, detect_providers, list_provider_models, LlmConfig, LlmError, LlmRequest,
-    LlmResponse, ModelOption, ProviderInfo,
+    complete, complete_streaming, detect_providers, list_provider_models, LlmConfig, LlmError,
+    LlmRequest, LlmResponse, ModelOption, ProviderInfo,
 };
-pub use tasks::{generate_analysis, generate_summary, generate_title, improve_transcript};
+pub use tasks::{
+    apply_improve_edits, generate_analysis, generate_summary, generate_title, improve_transcript,
+    preview_improve_transcript, ImproveEdit,
+};

@@ -689,6 +689,7 @@ pub fn merge_recordings(
     store: &meet_store::Store,
     ids: &[String],
     title: Option<String>,
+    keep_originals: bool,
 ) -> Result<meet_core::RecordingSummary, String> {
     if ids.len() < 2 {
         return Err("Выберите минимум 2 записи для объединения".into());
@@ -875,5 +876,13 @@ pub fn merge_recordings(
             .map_err(|e| e.to_string())?;
     }
 
-    store.reindex_id(&new_id).map_err(|e| e.to_string())
+    let summary = store.reindex_id(&new_id).map_err(|e| e.to_string())?;
+    if !keep_originals {
+        for orig_id in ids {
+            if orig_id != &new_id {
+                let _ = store.delete_recording(orig_id);
+            }
+        }
+    }
+    Ok(summary)
 }

@@ -159,6 +159,7 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
             system: SUMMARY_FINAL_SYSTEM.to_string(),
             prompt: format!("Расшифровка встречи:\n\n{}", wrap_transcript_fence(&body)),
             json_only: false,
+            allow_mcp: false,
         };
         let resp = complete(cfg, &req)?;
         strip_think_blocks(&resp.text).trim().to_string()
@@ -185,6 +186,7 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
                     wrap_transcript_fence(&chunk_body)
                 ),
                 json_only: false,
+                allow_mcp: false,
             };
             let resp = complete(cfg, &req)?;
             let clean = strip_think_blocks(&resp.text).trim().to_string();
@@ -200,6 +202,7 @@ pub fn generate_summary(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmErr
                 wrap_transcript_fence(&combined)
             ),
             json_only: false,
+            allow_mcp: false,
         };
         let resp = complete(cfg, &reduce_req)?;
         strip_think_blocks(&resp.text).trim().to_string()
@@ -444,6 +447,7 @@ pub fn generate_analysis(folder: &Path, cfg: &LlmConfig) -> Result<Analysis, Llm
                 wrap_transcript_fence(&body)
             ),
             json_only: true,
+            allow_mcp: false,
         };
         let resp = complete(cfg, &req)?;
         let val = extract_json_block(&resp.text)?;
@@ -471,6 +475,7 @@ pub fn generate_analysis(folder: &Path, cfg: &LlmConfig) -> Result<Analysis, Llm
                     wrap_transcript_fence(&chunk_body)
                 ),
                 json_only: true,
+                allow_mcp: false,
             };
             let resp = complete(cfg, &req)?;
             last_model = resp.model.unwrap_or(resp.provider);
@@ -523,6 +528,7 @@ pub fn generate_title(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmError
             wrap_transcript_fence(&body)
         ),
         json_only: false,
+        allow_mcp: false,
     };
 
     let resp = complete(cfg, &req)?;
@@ -550,17 +556,26 @@ pub fn generate_title(folder: &Path, cfg: &LlmConfig) -> Result<String, LlmError
     Ok(clean)
 }
 
-/// 4. Улучшить термины и опечатки ASR в `transcript.json`, не трогая таймкоды и спикеров.
-///
-/// Перед перезаписью сохраняет резервную копию `transcript.json.bak` через `write_atomic`.
-pub fn improve_transcript(
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct ImproveEdit {
+    pub index: usize,
+    pub start: f64,
+    pub speaker: String,
+    pub old_text: String,
+    pub new_text: String,
+}
+
+/// 4a. Получить список предложенных ИИ правок расшифровки (без записи в `transcript.json`).
+/// `scope`: `"terms"` — только термины и имена, `"all"` — термины и явные ошибки ASR.
+pub fn preview_improve_transcript(
     folder: &Path,
     cfg: &LlmConfig,
     glossary: Option<&str>,
-) -> Result<usize, LlmError> {
-    let mut tr = load_transcript(folder)?;
+    scope: &str,
+) -> Result<Vec<ImproveEdit>, LlmError> {
+    let tr = load_transcript(folder)?;
     if tr.segments.is_empty() {
-        return Ok(0);
+        return Ok(Vec::new());
     }
 
     let body = format_transcript_for_llm(&tr, MAX_PROMPT_CHARS);
@@ -570,10 +585,15 @@ pub fn improve_transcript(
         .map(|g| format!("\nСловарь терминов и имён:\n{g}\n"))
         .unwrap_or_default();
 
+    let scope_instruction = if scope == "all" {
+        "Исправь искажённые термины, названия технологий, аббревиатуры, имена, а также явные ослышки и ошибки распознавания обычных слов."
+    } else {
+        "Исправь только искажённые термины, названия технологий, аббревиатуры и имена собственные."
+    };
+
     let req = LlmRequest {
         system: format!(
-            "Ты — редактор технических расшифровок (ASR). Исправь только явные ошибки распознавания \
-             (искажённые термины, названия технологий, аббревиатуры, имена). Не переписывай живую речь \
+            "Ты — редактор технических расшифровок (ASR). {scope_instruction} Не переписывай живую речь \
              и не сокращай реплики. Верни СТРОГО JSON вида {{\"edits\": {{\"<индекс>\": \"исправленный текст\"}}}} \
              только для тех реплик, где действительно нужна правка. {PROMPT_INJECTION_GUARD}"
         ),
@@ -582,6 +602,7 @@ pub fn improve_transcript(
             wrap_transcript_fence(&body)
         ),
         json_only: true,
+        allow_mcp: false,
     };
 
     let resp = complete(cfg, &req)?;
@@ -591,7 +612,7 @@ pub fn improve_transcript(
         .and_then(|v| v.as_object())
         .or_else(|| val.as_object());
 
-    let mut applied = 0usize;
+    let mut out = Vec::new();
     if let Some(obj) = edits_obj {
         for (k, v) in obj {
             let Ok(idx) = k.trim_start_matches('#').parse::<usize>() else {
@@ -600,11 +621,39 @@ pub fn improve_transcript(
             let Some(new_text) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            if let Some(seg) = tr.segments.get_mut(idx) {
+            if let Some(seg) = tr.segments.get(idx) {
                 if seg.text != new_text {
-                    seg.text = new_text.to_string();
-                    applied += 1;
+                    out.push(ImproveEdit {
+                        index: idx,
+                        start: seg.start,
+                        speaker: seg.speaker.clone(),
+                        old_text: seg.text.clone(),
+                        new_text: new_text.to_string(),
+                    });
                 }
+            }
+        }
+    }
+    out.sort_by_key(|e| e.index);
+    Ok(out)
+}
+
+/// 4b. Применить выбранные пользователем правки к `transcript.json` с бэкапом для Undo.
+pub fn apply_improve_edits(folder: &Path, edits: &[(usize, String)]) -> Result<usize, LlmError> {
+    if edits.is_empty() {
+        return Ok(0);
+    }
+    let mut tr = load_transcript(folder)?;
+    let mut applied = 0usize;
+    for (idx, new_text) in edits {
+        let trimmed = new_text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(seg) = tr.segments.get_mut(*idx) {
+            if seg.text != trimmed {
+                seg.text = trimmed.to_string();
+                applied += 1;
             }
         }
     }
@@ -617,8 +666,20 @@ pub fn improve_transcript(
         let json = serde_json::to_string_pretty(&tr).unwrap_or_else(|_| "{}".into());
         write_atomic(&tr_path, json.as_bytes())?;
     }
-
     Ok(applied)
+}
+
+/// 4. Улучшить термины и опечатки ASR в `transcript.json`, не трогая таймкоды и спикеров.
+///
+/// Перед перезаписью сохраняет резервную копию `transcript.json.bak` через `write_atomic`.
+pub fn improve_transcript(
+    folder: &Path,
+    cfg: &LlmConfig,
+    glossary: Option<&str>,
+) -> Result<usize, LlmError> {
+    let edits = preview_improve_transcript(folder, cfg, glossary, "terms")?;
+    let pairs: Vec<(usize, String)> = edits.into_iter().map(|e| (e.index, e.new_text)).collect();
+    apply_improve_edits(folder, &pairs)
 }
 
 fn update_meta_from_ai(folder: &Path, title: Option<&str>, category: Option<CategoryRef>) {

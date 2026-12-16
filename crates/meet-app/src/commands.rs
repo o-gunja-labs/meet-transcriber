@@ -15,14 +15,18 @@ use meet_core::{
     Settings, VoiceProfile,
 };
 use meet_llm::{
-    ask_assistant as llm_ask_assistant, clear_chat as llm_clear_chat, detect_providers,
-    generate_analysis as llm_generate_analysis, generate_summary as llm_generate_summary,
-    generate_title as llm_generate_title, improve_transcript as llm_improve_transcript,
-    list_provider_models, LlmConfig, ModelOption, ProviderInfo,
+    apply_improve_edits as llm_apply_improve_edits,
+    ask_assistant_streaming as llm_ask_assistant_streaming, clear_chat as llm_clear_chat,
+    detect_providers, generate_analysis as llm_generate_analysis,
+    generate_summary as llm_generate_summary, generate_title as llm_generate_title,
+    improve_transcript as llm_improve_transcript, list_provider_models,
+    preview_improve_transcript as llm_preview_improve_transcript, ImproveEdit, LlmConfig,
+    ModelOption, ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
+use meet_ml::SplitPreview;
 use meet_store::{ExportResult, SpeakerPanelData, Store};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -259,16 +263,19 @@ pub fn transcribe_recording(state: State<'_, AppState>, id: String) -> Result<Jo
 }
 
 #[tauri::command]
-pub fn import_audio_file(
+pub async fn import_audio_file(
     app: AppHandle,
     state: State<'_, AppState>,
     path: String,
     transcribe: Option<bool>,
 ) -> Result<RecordingSummary, String> {
-    let summary = state
-        .store
-        .import_audio_file(&PathBuf::from(path))
-        .map_err(|e| e.to_string())?;
+    let store = state.store.clone();
+    let src = PathBuf::from(path);
+    let summary = tokio::task::spawn_blocking(move || {
+        store.import_audio_file(&src).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app.emit("library:updated", &summary.id);
     if transcribe.unwrap_or(true) {
         let dir = state
@@ -450,8 +457,10 @@ pub async fn ask_assistant(
     };
     let store = state.store.clone();
     let rec_id = id.clone();
+    let app_for_stream = app.clone();
+    let stream_rec_id = id.clone();
     let reply = tokio::task::spawn_blocking(move || {
-        let (_user, assistant) = llm_ask_assistant(
+        let (_user, assistant) = llm_ask_assistant_streaming(
             &folder,
             &cfg,
             &profile,
@@ -459,6 +468,15 @@ pub async fn ask_assistant(
             &kb_exclude,
             &message,
             quote.as_deref(),
+            |delta| {
+                let _ = app_for_stream.emit(
+                    "assistant:chunk",
+                    serde_json::json!({
+                        "recording_id": stream_rec_id,
+                        "delta": delta,
+                    }),
+                );
+            },
         )
         .map_err(|e| e.to_string())?;
         let _ = store.reindex_id(&rec_id);
@@ -603,11 +621,17 @@ pub fn toggle_hud_maximize(app: AppHandle) -> Result<bool, String> {
 }
 
 #[tauri::command]
-pub fn pick_chat_attachment(app: AppHandle) -> Option<String> {
+pub async fn pick_chat_attachment(app: AppHandle) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
     app.dialog()
         .file()
         .set_title("Приложить файл к вопросу")
-        .blocking_pick_file()
+        .pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    rx.await
+        .ok()
+        .flatten()
         .and_then(|p| p.into_path().ok())
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -650,12 +674,18 @@ pub async fn ask_live_assistant(
 }
 
 #[tauri::command]
-pub fn pick_folder(app: AppHandle, title: Option<String>) -> Option<String> {
+pub async fn pick_folder(app: AppHandle, title: Option<String>) -> Option<String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let mut dlg = app.dialog().file();
     if let Some(t) = title {
         dlg = dlg.set_title(t);
     }
-    dlg.blocking_pick_folder()
+    dlg.pick_folder(move |p| {
+        let _ = tx.send(p);
+    });
+    rx.await
+        .ok()
+        .flatten()
         .and_then(|p| p.into_path().ok())
         .map(|p| p.to_string_lossy().into_owned())
 }
@@ -795,16 +825,126 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
         .map_err(|e| e.to_string())
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ImproveEditInput {
+    pub index: usize,
+    pub new_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SplitAssignmentInput {
+    pub index: usize,
+    pub speaker: String,
+}
+
+#[tauri::command]
+pub async fn preview_improve_transcript(
+    state: State<'_, AppState>,
+    id: String,
+    scope: Option<String>,
+) -> Result<Vec<ImproveEdit>, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let hotwords = system::read_hotwords(&state.paths);
+    let scope_val = scope.unwrap_or_else(|| "terms".to_string());
+    tokio::task::spawn_blocking(move || {
+        let gloss = if hotwords.trim().is_empty() {
+            None
+        } else {
+            Some(hotwords.as_str())
+        };
+        llm_preview_improve_transcript(&folder, &cfg, gloss, &scope_val)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_improve_edits(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    edits: Vec<ImproveEditInput>,
+) -> Result<usize, String> {
+    let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let pairs: Vec<(usize, String)> = edits.into_iter().map(|e| (e.index, e.new_text)).collect();
+    let applied = tokio::task::spawn_blocking(move || {
+        let out = llm_apply_improve_edits(&folder, &pairs).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<usize, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(applied)
+}
+
+#[tauri::command]
+pub fn cancel_job(state: State<'_, AppState>, recording_id: String) -> bool {
+    state.jobs.cancel_job(&recording_id)
+}
+
 #[tauri::command]
 pub fn rediarize_recording(
     state: State<'_, AppState>,
     id: String,
+    voice_threshold: Option<f32>,
+    force_audio: Option<bool>,
 ) -> Result<JobInfo, String> {
     let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let settings = state.settings.read().unwrap().clone();
-    state
-        .jobs
-        .enqueue_rediarize(id, dir, &state.paths, &settings)
+    state.jobs.enqueue_rediarize(
+        id,
+        dir,
+        &state.paths,
+        &settings,
+        voice_threshold,
+        force_audio.unwrap_or(false),
+    )
+}
+
+#[tauri::command]
+pub async fn preview_split_speaker(
+    state: State<'_, AppState>,
+    id: String,
+    speaker_name: String,
+) -> Result<SplitPreview, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let models_dir = state.settings.read().unwrap().models_dir(&state.paths);
+    tokio::task::spawn_blocking(move || {
+        meet_ml::preview_split_speaker(&models_dir, &dir, &speaker_name)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn apply_split_speaker(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    assignments: Vec<SplitAssignmentInput>,
+) -> Result<usize, String> {
+    let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let store = state.store.clone();
+    let rec_id = id.clone();
+    let pairs: Vec<(usize, String)> = assignments
+        .into_iter()
+        .map(|a| (a.index, a.speaker))
+        .collect();
+    let changed = tokio::task::spawn_blocking(move || {
+        let out = meet_ml::apply_split_speaker(&dir, &pairs).map_err(|e| e.to_string())?;
+        let _ = store.reindex_id(&rec_id);
+        Ok::<usize, String>(out)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    let _ = app.emit("library:updated", &id);
+    Ok(changed)
 }
 
 #[tauri::command]
@@ -854,10 +994,12 @@ pub async fn merge_recordings(
     state: State<'_, AppState>,
     ids: Vec<String>,
     title: Option<String>,
+    keep_originals: Option<bool>,
 ) -> Result<RecordingSummary, String> {
     let store = state.store.clone();
+    let keep = keep_originals.unwrap_or(true);
     let summary =
-        tokio::task::spawn_blocking(move || system::merge_recordings(&store, &ids, title))
+        tokio::task::spawn_blocking(move || system::merge_recordings(&store, &ids, title, keep))
             .await
             .map_err(|e| e.to_string())??;
     let _ = app.emit("library:updated", &summary.id);
@@ -899,28 +1041,34 @@ pub fn save_groups(
 }
 
 #[tauri::command]
-pub fn pick_and_import_audio(
+pub async fn pick_and_import_audio(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<RecordingSummary>, String> {
-    let picked = app
-        .dialog()
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
         .file()
+        .set_title("Импортировать аудиофайл")
         .add_filter(
             "Аудиофайлы",
-            &["opus", "wav", "mp3", "m4a", "ogg", "flac"],
+            &["opus", "wav", "mp3", "m4a", "ogg", "flac", "webm"],
         )
-        .blocking_pick_file();
+        .pick_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let picked = rx.await.ok().flatten();
     let Some(file_path) = picked else {
         return Ok(None);
     };
     let path = file_path
         .into_path()
         .map_err(|e| format!("Некорректный путь файла: {e}"))?;
-    let summary = state
-        .store
-        .import_audio_file(&path)
-        .map_err(|e| e.to_string())?;
+    let store = state.store.clone();
+    let summary = tokio::task::spawn_blocking(move || {
+        store.import_audio_file(&path).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app.emit("library:updated", &summary.id);
     if let Ok(dir) = state.store.recording_dir(&summary.id) {
         let settings = state.settings.read().unwrap().clone();

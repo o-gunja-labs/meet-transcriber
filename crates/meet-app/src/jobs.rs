@@ -33,7 +33,10 @@ pub struct JobInfo {
 
 enum QueuedTaskKind {
     Transcribe(TranscribeOptions),
-    Rediarize { voice_threshold: f32 },
+    Rediarize {
+        voice_threshold: f32,
+        force_audio: bool,
+    },
 }
 
 struct QueuedTask {
@@ -156,18 +159,38 @@ impl JobManager {
                                 }
                             },
                         ),
-                        QueuedTaskKind::Rediarize { voice_threshold } => engine.rediarize_recording(
-                            &task.recording_dir,
-                            &task.voices_dir,
-                            *voice_threshold,
-                            |p| {
-                                update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
-                                    j.stage = p.stage.clone();
-                                    j.percent = p.percent;
-                                    j.message = p.message.clone();
-                                });
-                            },
-                        ),
+                        QueuedTaskKind::Rediarize {
+                            voice_threshold,
+                            force_audio,
+                        } => {
+                            if *force_audio {
+                                engine.rediarize_recording_force(
+                                    &task.recording_dir,
+                                    &task.voices_dir,
+                                    *voice_threshold,
+                                    |p| {
+                                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                                            j.stage = p.stage.clone();
+                                            j.percent = p.percent;
+                                            j.message = p.message.clone();
+                                        });
+                                    },
+                                )
+                            } else {
+                                engine.rediarize_recording(
+                                    &task.recording_dir,
+                                    &task.voices_dir,
+                                    *voice_threshold,
+                                    |p| {
+                                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                                            j.stage = p.stage.clone();
+                                            j.percent = p.percent;
+                                            j.message = p.message.clone();
+                                        });
+                                    },
+                                )
+                            }
+                        }
                     };
 
                     cancel_flags_bg.lock().unwrap().remove(&task.job_id);
@@ -329,7 +352,6 @@ impl JobManager {
     }
 
     /// Отменить задачу в очереди или пометить выполняющуюся задачу к отмене по `recording_id`.
-    #[allow(dead_code)]
     pub fn cancel_job(&self, recording_id: &str) -> bool {
         let mut target_id: Option<(String, bool)> = None;
         let updated_info = {
@@ -447,6 +469,8 @@ impl JobManager {
         recording_dir: PathBuf,
         paths: &AppPaths,
         settings: &Settings,
+        voice_threshold_override: Option<f32>,
+        force_audio: bool,
     ) -> Result<JobInfo, String> {
         {
             let guard = self.jobs.lock().unwrap();
@@ -487,7 +511,10 @@ impl JobManager {
                 models_dir: settings.models_dir(paths),
                 cancelled,
                 kind: QueuedTaskKind::Rediarize {
-                    voice_threshold: settings.asr.voice_threshold,
+                    voice_threshold: voice_threshold_override
+                        .unwrap_or(settings.asr.voice_threshold)
+                        .clamp(0.35, 0.95),
+                    force_audio,
                 },
             })
             .map_err(|e| format!("Очередь ML недоступна: {e}"))?;

@@ -2,7 +2,9 @@
 //! Поддерживает историю живого чата со встречи и продолжение разговора после встречи.
 
 use crate::consent::{AutonomyMode, ConsentGate};
-use crate::provider::{complete, strip_think_blocks, LlmConfig, LlmError, LlmRequest};
+use crate::provider::{
+    complete, complete_streaming, strip_think_blocks, LlmConfig, LlmError, LlmRequest,
+};
 use crate::tasks::{
     format_transcript_for_llm, load_transcript, wrap_transcript_fence, PROMPT_INJECTION_GUARD,
 };
@@ -235,6 +237,33 @@ pub fn ask_assistant(
     message: &str,
     quote: Option<&str>,
 ) -> Result<(ChatEntry, ChatEntry), LlmError> {
+    ask_assistant_streaming(
+        folder,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+        quote,
+        |_| {},
+    )
+}
+
+/// Задать вопрос ассистенту с потоковой передачей фрагментов ответа в колбэк `on_chunk`.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_assistant_streaming<F>(
+    folder: &Path,
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+    quote: Option<&str>,
+    on_chunk: F,
+) -> Result<(ChatEntry, ChatEntry), LlmError>
+where
+    F: FnMut(&str),
+{
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
@@ -307,13 +336,15 @@ pub fn ask_assistant(
     }
     prompt.push_str(&format!("ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{}", message.trim()));
 
-    let resp = complete(
+    let resp = complete_streaming(
         cfg,
         &LlmRequest {
             system,
             prompt,
             json_only: false,
+            allow_mcp: true,
         },
+        on_chunk,
     )?;
 
     let reply_ts = SystemTime::now()
@@ -423,6 +454,7 @@ pub fn ask_live_assistant(
             system,
             prompt,
             json_only: false,
+            allow_mcp: true,
         },
     )?;
 
