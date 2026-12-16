@@ -120,6 +120,9 @@ jobs:
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
     runs-on: macos-15
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -147,7 +150,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: rust-release-macos
+          shared-key: rust-release-macos-v2
+          cache-on-failure: true
 
       - name: Cache sherpa-onnx prebuilt libs
         id: sherpa-cache
@@ -161,13 +165,13 @@ jobs:
         run: |
           rm -rf target/sherpa-onnx-prebuilt
           if [ -d target ]; then
-            cargo clean -p sherpa-onnx-sys || true
             cargo clean -p sherpa-onnx-sys --release --target aarch64-apple-darwin || true
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
-      - name: Run Rust tests
-        run: cargo test --workspace
+      # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
+      - name: Run Rust tests (release)
+        run: cargo test --workspace --release --target aarch64-apple-darwin
 
       - name: Build macOS audiotap helper
         run: |
@@ -176,8 +180,6 @@ jobs:
           crates/meet-app/meet-audiotap --self-test
 
       - name: Build meet-cli and Meet.app
-        env:
-          MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: |
           set -euo pipefail
           TARGET="aarch64-apple-darwin"
@@ -246,6 +248,9 @@ jobs:
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'windows'
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: "0"
+      MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
     defaults:
       run:
         shell: pwsh
@@ -278,7 +283,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          shared-key: rust-release-windows
+          shared-key: rust-release-windows-v2
+          cache-on-failure: true
 
       - name: Cache sherpa-onnx prebuilt libs
         id: sherpa-cache
@@ -293,19 +299,17 @@ jobs:
         run: |
           rm -rf target/sherpa-onnx-prebuilt
           if [ -d target ]; then
-            cargo clean -p sherpa-onnx-sys || true
             cargo clean -p sherpa-onnx-sys --release --target x86_64-pc-windows-msvc || true
             find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
           fi
 
-      - name: Run Rust tests
+      # Гоняем тесты в том же --release --target, чтобы не компилировать 400+ крейтов дважды (debug + release)
+      - name: Run Rust tests (release)
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          cargo test --workspace
+          cargo test --workspace --release --target x86_64-pc-windows-msvc
 
       - name: Build meet-cli and NSIS installer
-        env:
-          MEET_RELEASE_VERSION: ${{ needs.prepare.outputs.release_version }}
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           $target = "x86_64-pc-windows-msvc"

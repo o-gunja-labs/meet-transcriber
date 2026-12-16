@@ -49,7 +49,7 @@ meet-ml = { path = "crates/meet-ml" }
 meet-store = { path = "crates/meet-store" }
 
 [profile.release]
-codegen-units = 1
+codegen-units = 16
 lto = "thin"
 opt-level = 3
 strip = true
