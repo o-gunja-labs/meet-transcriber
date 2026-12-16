@@ -17,6 +17,8 @@ interface Props {
   version: string;
   onOpenChange: (open: boolean) => void;
   onOpenSettings?: () => void;
+  primaryLabel?: string;
+  onPrimaryAction?: () => void;
 }
 
 const METRICS = [
@@ -89,6 +91,8 @@ export function WhatsNewDialog({
   version,
   onOpenChange,
   onOpenSettings,
+  primaryLabel = "Продолжить",
+  onPrimaryAction,
 }: Props) {
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
@@ -265,10 +269,16 @@ export function WhatsNewDialog({
             <Button
               size="default"
               variant="default"
-              onClick={() => onOpenChange(false)}
+              onClick={() => {
+                if (onPrimaryAction) {
+                  onPrimaryAction();
+                } else {
+                  onOpenChange(false);
+                }
+              }}
               className="h-9 gap-1.5 rounded-xl px-5 text-xs font-medium shadow-xs"
             >
-              Продолжить
+              {primaryLabel}
               <ArrowRight className="h-3.5 w-3.5" />
             </Button>
           </div>

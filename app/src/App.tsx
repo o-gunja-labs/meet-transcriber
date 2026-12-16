@@ -15,6 +15,7 @@ import {
 } from "./components/LegacyCleanupDialog";
 import { RecordingBar } from "./components/RecordingBar";
 import { TermsDialog } from "./components/TermsDialog";
+import { UpgradeWizardDialog } from "./components/UpgradeWizardDialog";
 import { WhatsNewDialog } from "./components/WhatsNewDialog";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { LibraryHome } from "./features/recordings/LibraryHome";
@@ -56,9 +57,17 @@ export function App() {
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
+  const [upgradeWizardOpen, setUpgradeWizardOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
   const [whatsNewOpen, setWhatsNewOpen] = useState(false);
   const [legacyDialogOpen, setLegacyDialogOpen] = useState(false);
+  const [upgradeWizardDone, setUpgradeWizardDone] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem("meet.upgrade_wizard_done") === "1.0";
+    } catch {
+      return false;
+    }
+  });
   const [legacyBannerDismissed, setLegacyBannerDismissed] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("meet.legacy_banner_dismissed") === "1";
@@ -99,6 +108,13 @@ export function App() {
     queryFn: api.scanLegacyCleanup,
     enabled: Boolean(bootstrap),
     staleTime: 5 * 60_000,
+  });
+
+  const modelsQ = useQuery({
+    queryKey: ["models"],
+    queryFn: api.listModels,
+    enabled: Boolean(bootstrap),
+    staleTime: 60_000,
   });
 
   const cleanLegacyMut = useMutation({
@@ -424,6 +440,14 @@ export function App() {
           bootstrap.stats.total_recordings === 0)),
   );
 
+  const hasMissingRequiredModels = useMemo(
+    () => (modelsQ.data ?? []).some((m) => m.required && !m.installed),
+    [modelsQ.data],
+  );
+  const hasLegacyToClean = (legacyQ.data?.total_bytes ?? 0) >= 10 * 1024 * 1024;
+  const shouldOfferUpgradeWizard =
+    !upgradeWizardDone && (hasMissingRequiredModels || hasLegacyToClean);
+
   // Показываем hero-модалку «Что нового» один раз после обновления до текущей версии
   useEffect(() => {
     if (!bootstrap || showWizard) return;
@@ -432,15 +456,34 @@ export function App() {
     }
   }, [bootstrap, showWizard, whatsNewSeen]);
 
+  const markWhatsNewSeen = () => {
+    if (!bootstrap) return;
+    setWhatsNewSeen(bootstrap.version);
+    try {
+      window.localStorage.setItem("meet.whats_new_seen", bootstrap.version);
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const handleWhatsNewChange = (open: boolean) => {
     setWhatsNewOpen(open);
     if (!open && bootstrap) {
-      setWhatsNewSeen(bootstrap.version);
-      try {
-        window.localStorage.setItem("meet.whats_new_seen", bootstrap.version);
-      } catch {
-        // ignore storage errors
+      const wasFirstView = whatsNewSeen !== bootstrap.version;
+      markWhatsNewSeen();
+      if (wasFirstView && shouldOfferUpgradeWizard) {
+        setUpgradeWizardOpen(true);
       }
+    }
+  };
+
+  const handleCompleteUpgradeWizard = () => {
+    setUpgradeWizardOpen(false);
+    setUpgradeWizardDone(true);
+    try {
+      window.localStorage.setItem("meet.upgrade_wizard_done", "1.0");
+    } catch {
+      // ignore storage errors
     }
   };
 
@@ -561,7 +604,13 @@ export function App() {
                   onPatch={(patch) => patchSettingsMut.mutate(patch)}
                   saving={patchSettingsMut.isPending}
                   isMac={isMac}
-                  onOpenWizard={() => setWizardManualOpen(true)}
+                  onOpenWizard={() => {
+                    if (bootstrap.stats.total_recordings > 0 || hasLegacyToClean) {
+                      setUpgradeWizardOpen(true);
+                    } else {
+                      setWizardManualOpen(true);
+                    }
+                  }}
                   onOpenWhatsNew={() => setWhatsNewOpen(true)}
                   legacyReport={legacyQ.data ?? null}
                   onOpenLegacyCleanup={() => setLegacyDialogOpen(true)}
@@ -593,6 +642,33 @@ export function App() {
           version={bootstrap.version}
           onOpenChange={handleWhatsNewChange}
           onOpenSettings={() => setSection("settings")}
+          primaryLabel={
+            shouldOfferUpgradeWizard ? "Настроить Meet 1.0" : "Продолжить"
+          }
+          onPrimaryAction={
+            shouldOfferUpgradeWizard
+              ? () => {
+                  markWhatsNewSeen();
+                  setWhatsNewOpen(false);
+                  setUpgradeWizardOpen(true);
+                }
+              : undefined
+          }
+        />
+
+        <UpgradeWizardDialog
+          open={upgradeWizardOpen && !showWizard && !whatsNewOpen}
+          isMac={isMac}
+          version={bootstrap.version}
+          settings={bootstrap.settings}
+          recordingsCount={bootstrap.stats.total_recordings}
+          voicesCount={bootstrap.stats.voices_count}
+          legacyReport={legacyQ.data ?? null}
+          cleaningLegacy={cleanLegacyMut.isPending}
+          onCleanLegacy={() => cleanLegacyMut.mutate()}
+          onPatchSettings={(patch) => patchSettingsMut.mutate(patch)}
+          onOpenChange={setUpgradeWizardOpen}
+          onComplete={handleCompleteUpgradeWizard}
         />
 
         <LegacyCleanupDialog
