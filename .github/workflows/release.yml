@@ -159,7 +159,9 @@ jobs:
       - name: Ensure sherpa-onnx-sys rebuilds if prebuilt cache missed
         if: steps.sherpa-cache.outputs.cache-hit != 'true'
         run: |
-          rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* target/debug/.fingerprint/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-*
+          if [ -d target ]; then
+            find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
+          fi
 
       - name: Run Rust tests
         run: cargo test --workspace
@@ -286,7 +288,9 @@ jobs:
         if: steps.sherpa-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
-          rm -rf target/debug/build/sherpa-onnx-sys-* target/release/build/sherpa-onnx-sys-* target/*/release/build/sherpa-onnx-sys-* target/debug/.fingerprint/sherpa-onnx-sys-* target/release/.fingerprint/sherpa-onnx-sys-* target/*/release/.fingerprint/sherpa-onnx-sys-*
+          if [ -d target ]; then
+            find target -maxdepth 5 -name 'sherpa-onnx-sys*' -exec rm -rf {} +
+          fi
 
       - name: Run Rust tests
         run: |
