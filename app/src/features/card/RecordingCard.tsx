@@ -42,6 +42,7 @@ import {
   X,
 } from "lucide-react";
 import { MarkdownView } from "../../components/MarkdownView";
+import { PipelineProgress } from "../../components/PipelineProgress";
 import {
   CATEGORY_LABELS,
   PHRASE_TYPE_LABELS,
@@ -1248,49 +1249,19 @@ export function RecordingCard({
           )}
 
           {activeJob && (isJobRunning || activeJob.status === "failed") && (
-            <div className="mt-3 space-y-1.5 rounded-xl border border-border/60 bg-surface/90 px-3.5 py-2.5 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2">
-                  {isJobRunning && <Spinner size="sm" />}
-                  <span
-                    className={
-                      activeJob.status === "failed"
-                        ? "truncate font-medium text-danger"
-                        : "truncate font-medium text-foreground"
+            <PipelineProgress
+              job={activeJob}
+              onCancel={
+                isJobRunning
+                  ? () => {
+                      api
+                        .cancelJob(recordingId)
+                        .then(() => showToast("Задача отменена", "info"))
+                        .catch(() => {});
                     }
-                  >
-                    {activeJob.message}
-                  </span>
-                </div>
-                {isJobRunning && (
-                  <div className="flex shrink-0 items-center gap-2">
-                    <span className="font-mono tabular-nums text-muted">
-                      {activeJob.percent}%
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        api
-                          .cancelJob(recordingId)
-                          .then(() => showToast("Задача отменена", "info"))
-                          .catch(() => {});
-                      }}
-                      className="rounded-md px-1.5 py-0.5 text-[11px] text-muted transition-colors hover:bg-surface-secondary hover:text-danger"
-                    >
-                      Отменить
-                    </button>
-                  </div>
-                )}
-              </div>
-              {isJobRunning && (
-                <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-tertiary">
-                  <div
-                    style={{ width: `${activeJob.percent}%` }}
-                    className="h-full rounded-full bg-accent transition-all duration-300"
-                  />
-                </div>
-              )}
-            </div>
+                  : undefined
+              }
+            />
           )}
 
           {/* Чистые underline-вкладки + фильтры типов фраз в одной линии */}

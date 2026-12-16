@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Play, RefreshCw, Undo2, Users, X } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { InfoTip } from "../../components/ui/info-tip";
+import { PipelineProgress } from "../../components/PipelineProgress";
 import { Slider } from "../../components/ui/slider";
 import { Spinner } from "../../components/ui/spinner";
 import { formatDuration, formatShortDuration, speakerBadgeClass } from "../../lib/format";
@@ -247,22 +248,15 @@ export function RediarizeDialog({
             )}
 
             {phase === "working" && (
-              <div className="space-y-3 py-6">
-                <div className="flex items-center justify-between text-xs">
-                  <span className="flex items-center gap-2 font-medium text-foreground">
+              <div className="space-y-3 py-5">
+                {activeJob ? (
+                  <PipelineProgress job={activeJob} compact />
+                ) : (
+                  <div className="flex items-center gap-2 text-xs font-medium text-foreground">
                     <Spinner size="sm" />
-                    {activeJob?.message || "Переразделение спикеров…"}
-                  </span>
-                  <span className="font-mono text-xs tabular-nums text-muted">
-                    {activeJob?.percent ?? 0}%
-                  </span>
-                </div>
-                <div className="h-2 w-full overflow-hidden rounded-full bg-surface-tertiary">
-                  <div
-                    className="h-full rounded-full bg-accent transition-[width] duration-300"
-                    style={{ width: `${Math.max(4, activeJob?.percent ?? 10)}%` }}
-                  />
-                </div>
+                    <span>Запускаю переразделение спикеров…</span>
+                  </div>
+                )}
                 <p className="text-[11.5px] text-muted">
                   Окно можно скрыть — расчёт продолжится в фоне.
                 </p>

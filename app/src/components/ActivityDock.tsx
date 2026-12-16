@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { ChevronDown, ChevronUp, X } from "lucide-react";
+import { buildPipelineView, formatDockJobLabel } from "./PipelineProgress";
 import { Spinner } from "./ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { useActivityStore } from "../lib/activityStore";
@@ -25,20 +26,6 @@ function formatElapsed(startedAt: number, now: number): string {
   const m = Math.floor(sec / 60);
   const s = sec % 60;
   return `${m} м ${String(s).padStart(2, "0")} с`;
-}
-
-function jobLabel(kind: string, status: string, message: string): string {
-  if (message && message.trim().length > 0 && message.length <= 44) {
-    return message;
-  }
-  if (status === "queued") {
-    return kind === "rediarize"
-      ? "В очереди на разделение спикеров"
-      : "В очереди на расшифровку";
-  }
-  if (kind === "rediarize") return "Разделение спикеров";
-  if (kind === "transcribe") return "Расшифровка записи";
-  return "Обработка встречи";
 }
 
 export function ActivityDock() {
@@ -88,10 +75,16 @@ export function ActivityDock() {
 
     for (const job of Object.values(jobs)) {
       if (job.status !== "queued" && job.status !== "running") continue;
+      const vm = buildPipelineView(job);
+      const recTitle = titleByRecordingId.get(job.recording_id);
+      const detail =
+        recTitle && vm.counterText
+          ? `${recTitle} (${vm.counterText})`
+          : recTitle ?? vm.counterText ?? undefined;
       list.push({
         id: `job-${job.recording_id}`,
-        label: jobLabel(job.kind, job.status, job.message),
-        detail: titleByRecordingId.get(job.recording_id),
+        label: formatDockJobLabel(job),
+        detail,
         recordingId: job.recording_id,
         percent: job.status === "running" ? Math.max(0, Math.min(100, job.percent)) : 0,
         cancellableJobId: job.recording_id,
