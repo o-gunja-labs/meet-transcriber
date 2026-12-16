@@ -88,6 +88,7 @@ pub fn app_version() -> &'static str {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
