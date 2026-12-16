@@ -170,7 +170,8 @@ fn default_call_processes() -> Vec<String> {
 #[serde(default)]
 pub struct AsrSettings {
     pub auto_transcribe: bool,
-    /// "gigaam-v4" | "whisper-turbo" | "whisper-large-v3"
+    /// Пресет ASR: "gigaam-v4" | "gigaam-v4-ctc" | "gigaam-v3" | "gigaam-v3-ctc"
+    /// | "parakeet-tdt-v3" | "whisper-turbo-ru" | "whisper-turbo" | "whisper-large-v3" | "whisper-medium"
     pub preset: String,
     /// "ru" | "auto" | "en" | ...
     pub language: String,
@@ -585,6 +586,51 @@ fn migrate_in_memory(val: &mut Value) {
                 asr_obj
                     .entry("auto_transcribe")
                     .or_insert(Value::Bool(auto_t));
+            }
+        }
+    }
+
+    // 2б. ASR: миграция выбранной модели из 0.6.8 (`gigaam_model` / `cpu_model` / `cuda_model`) -> `preset`
+    if let Some(asr_obj) = obj.get_mut("asr").and_then(Value::as_object_mut) {
+        if asr_obj
+            .get("preset")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true)
+        {
+            let backend = asr_obj
+                .get("cpu_backend")
+                .or_else(|| asr_obj.get("cuda_backend"))
+                .and_then(Value::as_str)
+                .unwrap_or("gigaam");
+            let mapped = if backend == "faster-whisper" || backend == "mlx-whisper" {
+                let wm = asr_obj
+                    .get("cpu_model")
+                    .or_else(|| asr_obj.get("cuda_model"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if wm.contains("russian") {
+                    Some("whisper-turbo-ru")
+                } else if wm.contains("turbo") {
+                    Some("whisper-turbo")
+                } else if wm.contains("medium") {
+                    Some("whisper-medium")
+                } else if wm.contains("large-v3") {
+                    Some("whisper-large-v3")
+                } else {
+                    None
+                }
+            } else {
+                match asr_obj.get("gigaam_model").and_then(Value::as_str) {
+                    Some("v4_ctc") => Some("gigaam-v4-ctc"),
+                    Some("v3_e2e_rnnt") => Some("gigaam-v3"),
+                    Some("v3_e2e_ctc") => Some("gigaam-v3-ctc"),
+                    Some("v4_rnnt") => Some("gigaam-v4"),
+                    _ => None,
+                }
+            };
+            if let Some(p) = mapped {
+                asr_obj.insert("preset".into(), Value::String(p.into()));
             }
         }
     }

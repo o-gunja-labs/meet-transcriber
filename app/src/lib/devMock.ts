@@ -34,6 +34,177 @@ const devThemeParam = devParams?.get("theme");
 const devAuroraParam = devParams?.get("aurora");
 const devMotionParam = devParams?.get("motion");
 
+const mockModels: ModelStatus[] = [
+  {
+    id: "gigaam-v4",
+    title: "GigaAM-v4 RNN-T",
+    group: "asr",
+    family: "gigaam",
+    language: "ru-en",
+    speed: "fast",
+    tags: ["RU + EN", "Пунктуация", "Словарь терминов", "По умолчанию"],
+    description: "Лучшее качество на русском и ИТ-терминах с пунктуацией, пословными таймкодами и поддержкой словаря терминов",
+    size_mb: 248,
+    required: true,
+    installed: true,
+    disk_bytes: 259_000_000,
+  },
+  {
+    id: "gigaam-v4-ctc",
+    title: "GigaAM-v4 CTC",
+    group: "asr",
+    family: "gigaam",
+    language: "ru-en",
+    speed: "ultra",
+    tags: ["RU + EN", "Ускоренная CTC", "Пунктуация"],
+    description: "Ускоренная версия GigaAM-v4 без авторегрессивного декодера: пунктуация, цифры и русский с английским на максимальной скорости",
+    size_mb: 230,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "gigaam-v3",
+    title: "GigaAM-v3 RNN-T",
+    group: "asr",
+    family: "gigaam",
+    language: "ru",
+    speed: "fast",
+    tags: ["Только RU", "Пунктуация", "Словарь терминов"],
+    description: "Классическая модель из 0.6.8 для чисто русских встреч с пунктуацией и поддержкой словаря терминов",
+    size_mb: 162,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "gigaam-v3-ctc",
+    title: "GigaAM-v3 CTC",
+    group: "asr",
+    family: "gigaam",
+    language: "ru",
+    speed: "ultra",
+    tags: ["Только RU", "Самая лёгкая", "Пунктуация"],
+    description: "Самая лёгкая и быстрая русская модель из 0.6.8 с пунктуацией для слабых ноутбуков",
+    size_mb: 156,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "parakeet-tdt-v3",
+    title: "Parakeet TDT 0.6B v3",
+    group: "asr",
+    family: "parakeet",
+    language: "multi",
+    speed: "fast",
+    tags: ["25 языков", "RU + EN", "В 5–8× быстрее Whisper"],
+    description: "Новое поколение мультиязычных моделей NVIDIA (25 языков, включая русский и английский) с пунктуацией и высокой скоростью на CPU",
+    size_mb: 466,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "whisper-turbo-ru",
+    title: "Whisper large-v3 turbo (Русский fine-tune)",
+    group: "asr",
+    family: "whisper",
+    language: "ru-en",
+    speed: "balanced",
+    tags: ["RU + EN", "Fine-tune", "INT8 ONNX"],
+    description: "Русский fine-tune Whisper large-v3 turbo с поддержкой английских терминов (быстрая замена faster-whisper-russian из 0.6.8)",
+    size_mb: 537,
+    required: false,
+    installed: true,
+    disk_bytes: 563_000_000,
+  },
+  {
+    id: "whisper-turbo",
+    title: "Whisper large-v3 turbo",
+    group: "asr",
+    family: "whisper",
+    language: "multi",
+    speed: "balanced",
+    tags: ["99 языков", "Быстрый Whisper", "INT8 ONNX"],
+    description: "Универсальный быстрый Whisper для международных встреч и смешанной речи",
+    size_mb: 538,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "whisper-large-v3",
+    title: "Whisper large-v3",
+    group: "asr",
+    family: "whisper",
+    language: "multi",
+    speed: "accurate",
+    tags: ["99 языков", "Полный декодер", "INT8 ONNX"],
+    description: "Флагманский стоковый Whisper из 0.6.8 с полным декодером для сложных акцентов и редких языков",
+    size_mb: 1693,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "whisper-medium",
+    title: "Whisper medium",
+    group: "asr",
+    family: "whisper",
+    language: "multi",
+    speed: "balanced",
+    tags: ["99 языков", "Компактный", "INT8 ONNX"],
+    description: "Компактный мультиязычный Whisper из 0.6.8 (вдвое легче large-v3)",
+    size_mb: 902,
+    required: false,
+    installed: false,
+    disk_bytes: 0,
+  },
+  {
+    id: "silero-vad-v5",
+    title: "Silero VAD v5",
+    group: "vad",
+    family: "system",
+    language: "any",
+    speed: "ultra",
+    tags: ["Базовая", "Отсечение тишины"],
+    description: "Детектор речи для точной нарезки без тишины и шумовых галлюцинаций",
+    size_mb: 2,
+    required: true,
+    installed: true,
+    disk_bytes: 2_100_000,
+  },
+  {
+    id: "pyannote-seg-3",
+    title: "Сегментация спикеров (Pyannote 3.0)",
+    group: "diarization",
+    family: "system",
+    language: "any",
+    speed: "fast",
+    tags: ["Базовая", "Без токена HF"],
+    description: "Определение границ реплик и нахлёстов без токена Hugging Face",
+    size_mb: 7,
+    required: true,
+    installed: true,
+    disk_bytes: 7_200_000,
+  },
+  {
+    id: "wespeaker-r34",
+    title: "Голоса спикеров (WeSpeaker ResNet34)",
+    group: "diarization",
+    family: "system",
+    language: "any",
+    speed: "fast",
+    tags: ["Базовая", "Совместимо с 0.6.x"],
+    description: "Разделение и узнавание знакомых голосов (100% совместимо с базой 0.6.x)",
+    size_mb: 26,
+    required: true,
+    installed: true,
+    disk_bytes: 27_400_000,
+  },
+];
+
 let settings: Settings = {
   version: 1,
   ui: {
@@ -672,12 +843,32 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return [] as T;
 
     case "list_models":
-      return [
-        { id: "silero-vad", title: "Silero VAD v5", group: "vad", description: "Поиск границ речи", size_mb: 2, required: true, installed: true, disk_bytes: 2_100_000 },
-        { id: "gigaam-v4", title: "GigaAM-v4 ONNX", group: "asr", description: "Русский и английский (SOTA)", size_mb: 248, required: true, installed: true, disk_bytes: 259_000_000 },
-        { id: "pyannote-seg", title: "Pyannote Segmentation 3.0", group: "diarization", description: "Разделение спикеров (fp32)", size_mb: 6, required: true, installed: true, disk_bytes: 6_200_000 },
-        { id: "wespeaker-r34", title: "WeSpeaker ResNet34", group: "diarization", description: "Векторы голосов 256-dim", size_mb: 26, required: true, installed: true, disk_bytes: 27_400_000 },
-      ] as ModelStatus[] as T;
+      return mockModels.map((m) => ({ ...m })) as T;
+
+    case "download_model": {
+      const id = String(args?.id ?? "");
+      const m = mockModels.find((x) => x.id === id);
+      if (m) {
+        m.installed = true;
+        m.disk_bytes = m.size_mb * 1_048_576;
+      }
+      return undefined as T;
+    }
+
+    case "delete_model": {
+      const id = String(args?.id ?? "");
+      const m = mockModels.find((x) => x.id === id);
+      if (m && !m.required) {
+        const freed = m.disk_bytes;
+        m.installed = false;
+        m.disk_bytes = 0;
+        if (settings.asr.preset === id) {
+          settings.asr.preset = "gigaam-v4";
+        }
+        return freed as T;
+      }
+      return 0 as T;
+    }
 
     case "list_audio_devices":
       return {

@@ -119,6 +119,17 @@ export interface LibraryStats {
   indexed_in_ms: number;
 }
 
+export type AsrPreset =
+  | "gigaam-v4"
+  | "gigaam-v4-ctc"
+  | "gigaam-v3"
+  | "gigaam-v3-ctc"
+  | "parakeet-tdt-v3"
+  | "whisper-turbo-ru"
+  | "whisper-turbo"
+  | "whisper-large-v3"
+  | "whisper-medium";
+
 export interface Settings {
   version: number;
   ui: {
@@ -150,7 +161,7 @@ export interface Settings {
   };
   asr: {
     auto_transcribe: boolean;
-    preset: "gigaam-v4" | "whisper-turbo" | "whisper-large-v3";
+    preset: AsrPreset;
     language: string;
     accelerator: "auto" | "gpu" | "cpu";
     voice_threshold: number;
@@ -220,6 +231,10 @@ export interface ModelStatus {
   id: string;
   title: string;
   group: "asr" | "diarization" | "vad" | string;
+  family: "gigaam" | "parakeet" | "whisper" | "system" | string;
+  language: "ru-en" | "ru" | "multi" | "any" | string;
+  speed: "ultra" | "fast" | "balanced" | "accurate" | string;
+  tags: string[];
   description: string;
   size_mb: number;
   required: boolean;

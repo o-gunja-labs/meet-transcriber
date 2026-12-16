@@ -75,6 +75,7 @@ export const api = {
   listModels: () => invoke<ModelStatus[]>("list_models"),
   downloadModel: (id: string) => invoke<void>("download_model", { id }),
   downloadDefaultModels: () => invoke<void>("download_default_models"),
+  deleteModel: (id: string) => invoke<number>("delete_model", { id }),
   transcribeRecording: (id: string) =>
     invoke<JobInfo>("transcribe_recording", { id }),
   importAudioFile: (path: string, transcribe = true) =>

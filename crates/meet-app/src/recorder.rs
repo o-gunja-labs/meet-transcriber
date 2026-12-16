@@ -368,17 +368,28 @@ impl RecorderManager {
         }
         let segments_slot = Arc::clone(&self.live_segments);
         let app_slot = Arc::clone(&self.app);
-        let hotwords_path = self.paths.data_dir.join("hotwords.txt");
 
         thread::spawn(move || {
-            let Ok(mut engine) = AsrEngine::load(&models_dir, &preset, &language) else {
+            // Для живой расшифровки во время звонка выбираем быструю модель (GigaAM / Parakeet):
+            // если в настройках выбран тяжёлый Whisper, пробуем `gigaam-v4-ctc` / `gigaam-v4`,
+            // чтобы не перегружать CPU во время видеозвонка.
+            let live_preset = if preset.starts_with("whisper-") {
+                if meet_ml::models::model_path(&models_dir, meet_ml::models::MODEL_GIGAAM_V4_CTC)
+                    .is_ok()
+                {
+                    meet_ml::models::MODEL_GIGAAM_V4_CTC.to_string()
+                } else {
+                    meet_ml::models::MODEL_GIGAAM_V4.to_string()
+                }
+            } else {
+                preset.clone()
+            };
+            let Ok(mut engine) = AsrEngine::load(&models_dir, &live_preset, &language)
+                .or_else(|_| AsrEngine::load(&models_dir, meet_ml::models::MODEL_GIGAAM_V4, &language))
+            else {
                 info!("Живая расшифровка пропущена: базовые модели ONNX ещё не скачаны");
                 return;
             };
-            let hotwords = std::fs::read_to_string(&hotwords_path)
-                .ok()
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
 
             let mut sys_buf = LiveTrackBuffer::new();
             let mut mic_buf = LiveTrackBuffer::new();
@@ -396,13 +407,9 @@ impl RecorderManager {
                 mic_buf.pull(&pcm_tap.mic);
 
                 let mut fresh = Vec::new();
+                // В живом HUD всегда используем быстрый greedy_search (hotwords = None)
                 while let Some((sys_chunk, sys_offset)) = sys_buf.take_ready_chunk() {
-                    for raw in engine.transcribe_live_chunk(
-                        &sys_chunk,
-                        sys_offset,
-                        "sys",
-                        hotwords.as_deref(),
-                    ) {
+                    for raw in engine.transcribe_live_chunk(&sys_chunk, sys_offset, "sys", None) {
                         fresh.push(LiveSegment {
                             id: Uuid::new_v4().simple().to_string(),
                             start: raw.start,
@@ -414,12 +421,7 @@ impl RecorderManager {
                     }
                 }
                 while let Some((mic_chunk, mic_offset)) = mic_buf.take_ready_chunk() {
-                    for raw in engine.transcribe_live_chunk(
-                        &mic_chunk,
-                        mic_offset,
-                        "mic",
-                        hotwords.as_deref(),
-                    ) {
+                    for raw in engine.transcribe_live_chunk(&mic_chunk, mic_offset, "mic", None) {
                         fresh.push(LiveSegment {
                             id: Uuid::new_v4().simple().to_string(),
                             start: raw.start,

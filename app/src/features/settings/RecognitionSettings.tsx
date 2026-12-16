@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CheckCircle2,
   ChevronDown,
+  Download,
   Mic,
   Plus,
   Trash2,
@@ -14,8 +15,27 @@ import { Slider } from "../../components/ui/slider";
 import { Switch } from "../../components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
-import type { ReplacementRule, Settings } from "../../lib/types";
+import type { AsrPreset, ReplacementRule, Settings } from "../../lib/types";
 import { ModelsCatalog } from "./ModelsCatalog";
+
+const PRESET_OPTIONS: { value: AsrPreset; label: string }[] = [
+  { value: "gigaam-v4", label: "GigaAM-v4 RNN-T (RU + EN)" },
+  { value: "gigaam-v4-ctc", label: "GigaAM-v4 CTC (быстрая RU + EN)" },
+  { value: "gigaam-v3", label: "GigaAM-v3 RNN-T (RU)" },
+  { value: "gigaam-v3-ctc", label: "GigaAM-v3 CTC (лёгкая RU)" },
+  { value: "parakeet-tdt-v3", label: "Parakeet TDT v3 (25 языков)" },
+  { value: "whisper-turbo-ru", label: "Whisper Turbo (русский fine-tune)" },
+  { value: "whisper-turbo", label: "Whisper large-v3 turbo (99 языков)" },
+  { value: "whisper-large-v3", label: "Whisper large-v3 (полный)" },
+  { value: "whisper-medium", label: "Whisper medium (компактный)" },
+];
+
+const MULTILINGUAL_PRESETS = new Set<string>([
+  "whisper-turbo-ru",
+  "whisper-turbo",
+  "whisper-large-v3",
+  "whisper-medium",
+]);
 
 interface Props {
   settings: Settings;
@@ -44,6 +64,15 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
     queryKey: ["replacements"],
     queryFn: api.getReplacements,
   });
+
+  const { data: models = [] } = useQuery({
+    queryKey: ["models"],
+    queryFn: api.listModels,
+    staleTime: 10_000,
+  });
+
+  const selectedModel = models.find((m) => m.id === settings.asr.preset);
+  const showLanguagePicker = MULTILINGUAL_PRESETS.has(settings.asr.preset);
 
   useEffect(() => {
     if (hotwords !== undefined) setHotwordsDraft(hotwords);
@@ -106,27 +135,72 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
             />
           </div>
 
-          <div className="flex items-center justify-between gap-4 py-3">
-            <div>
-              <div className="flex items-center gap-1.5 text-xs font-medium">
-                <span>Язык и модель</span>
-                <InfoTip text="Обе модели работают прямо на вашем компьютере без интернета. Для русского лучше подходит GigaAM, для смешанных встреч — Whisper." />
+          <div className="space-y-2.5 py-3">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Модель распознавания</span>
+                  <InfoTip text="Все модели работают локально на компьютере без интернета. Для русских и ИТ-встреч лучше всего GigaAM-v4, для максимальной скорости — GigaAM-v4 CTC, для других языков — Parakeet TDT v3 или Whisper." />
+                </div>
+                <div className="text-[11px] text-muted">
+                  Используется для расшифровки новых и повторных записей
+                </div>
               </div>
-              <div className="text-[11px] text-muted">
-                Для русских или мультиязычных встреч
-              </div>
+              <SelectField
+                aria-label="Модель по умолчанию"
+                value={settings.asr.preset}
+                onValueChange={(v) => onPatch({ asr: { preset: v } })}
+                options={PRESET_OPTIONS}
+                className="w-72"
+              />
             </div>
-            <SelectField
-              aria-label="Модель по умолчанию"
-              value={settings.asr.preset}
-              onValueChange={(v) => onPatch({ asr: { preset: v } })}
-              options={[
-                { value: "gigaam-v4", label: "Русский (GigaAM-v4)" },
-                { value: "whisper-turbo", label: "Мультиязычный (Whisper Turbo)" },
-              ]}
-              className="w-60"
-            />
+
+            {selectedModel && !selectedModel.installed && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs">
+                <span className="text-amber-800 dark:text-amber-300">
+                  Выбранная модель «{selectedModel.title}» ещё не скачана
+                </span>
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="h-7 shrink-0 gap-1.5 rounded-lg px-2.5 text-xs"
+                  onClick={() => api.downloadModel(selectedModel.id)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Скачать (
+                  {selectedModel.size_mb >= 1024
+                    ? `${(selectedModel.size_mb / 1024).toFixed(1)} ГБ`
+                    : `${selectedModel.size_mb} МБ`}
+                  )
+                </Button>
+              </div>
+            )}
           </div>
+
+          {showLanguagePicker && (
+            <div className="flex items-center justify-between gap-4 py-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Язык распознавания (Whisper)</span>
+                  <InfoTip text="Укажите основной язык встреч или оставьте автоопределение, если на созвоне часто переходят с одного языка на другой." />
+                </div>
+                <div className="text-[11px] text-muted">
+                  Помогает Whisper точнее выбирать алфавит и термины
+                </div>
+              </div>
+              <SelectField
+                aria-label="Язык распознавания"
+                value={settings.asr.language}
+                onValueChange={(v) => onPatch({ asr: { language: v } })}
+                options={[
+                  { value: "ru", label: "Русский" },
+                  { value: "auto", label: "Автоопределение" },
+                  { value: "en", label: "Английский" },
+                ]}
+                className="w-48"
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
@@ -336,7 +410,10 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
       </section>
 
       {/* Каталог ONNX-моделей */}
-      <ModelsCatalog />
+      <ModelsCatalog
+        activePreset={settings.asr.preset}
+        onSelectPreset={(preset) => onPatch({ asr: { preset } })}
+      />
     </div>
   );
 }

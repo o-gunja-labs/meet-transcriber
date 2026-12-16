@@ -4,13 +4,16 @@
 
 use crate::audio::TARGET_SAMPLE_RATE;
 use crate::models::{
-    logical_cores, model_path, perf_cores, ModelError, MODEL_GIGAAM_V4, MODEL_SILERO_VAD,
-    MODEL_WHISPER_TURBO,
+    logical_cores, model_path, perf_cores, preset_model_id, ModelError, MODEL_GIGAAM_V3,
+    MODEL_GIGAAM_V3_CTC, MODEL_GIGAAM_V4, MODEL_GIGAAM_V4_CTC, MODEL_PARAKEET_TDT_V3,
+    MODEL_SILERO_VAD, MODEL_WHISPER_LARGE_V3, MODEL_WHISPER_MEDIUM, MODEL_WHISPER_TURBO,
+    MODEL_WHISPER_TURBO_RU,
 };
 use meet_core::WordTiming;
 use sherpa_onnx::{
-    OfflineModelConfig, OfflineRecognizer, OfflineRecognizerConfig, OfflineTransducerModelConfig,
-    OfflineWhisperModelConfig, SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
+    OfflineModelConfig, OfflineNemoEncDecCtcModelConfig, OfflineRecognizer,
+    OfflineRecognizerConfig, OfflineTransducerModelConfig, OfflineWhisperModelConfig,
+    SileroVadModelConfig, VadModelConfig, VoiceActivityDetector,
 };
 use std::collections::HashMap;
 use std::fs;
@@ -86,6 +89,7 @@ pub struct AsrEngine {
     language: String,
     provider: String,
     is_whisper: bool,
+    supports_hotwords: bool,
     tokens_vocab: HashMap<String, usize>,
     vad: VoiceActivityDetector,
     recognizer_cache: Mutex<CachedRecognizer>,
@@ -106,9 +110,18 @@ impl AsrEngine {
 
         let vad = create_silero_vad(&vad_file)?;
 
-        let is_whisper = matches!(preset, "whisper-turbo" | "whisper-large-v3");
-        let tokens_vocab = if !is_whisper {
-            let enc = model_path(models_dir, MODEL_GIGAAM_V4)?;
+        let model_id = preset_model_id(preset);
+        let is_whisper = matches!(
+            model_id,
+            MODEL_WHISPER_TURBO_RU
+                | MODEL_WHISPER_TURBO
+                | MODEL_WHISPER_LARGE_V3
+                | MODEL_WHISPER_MEDIUM
+        );
+        // Контекстный boosting (modified_beam_search + hotwords) поддерживается для GigaAM RNN-T
+        let supports_hotwords = matches!(model_id, MODEL_GIGAAM_V4 | MODEL_GIGAAM_V3);
+        let tokens_vocab = if supports_hotwords {
+            let enc = model_path(models_dir, model_id)?;
             let dir = enc.parent().unwrap();
             load_tokens_vocab(&dir.join("tokens.txt")).unwrap_or_default()
         } else {
@@ -137,6 +150,7 @@ impl AsrEngine {
             language: language.to_string(),
             provider: active_provider,
             is_whisper,
+            supports_hotwords,
             tokens_vocab,
             vad,
             recognizer_cache: Mutex::new(CachedRecognizer {
@@ -262,8 +276,8 @@ impl AsrEngine {
             return Err(AsrError::Cancelled);
         }
 
-        // Подготавливаем кэшированный recognizer с токенизированными hotwords (только для GigaAM)
-        let tokenized_hw = if !self.is_whisper {
+        // Подготавливаем кэшированный recognizer с токенизированными hotwords (только для GigaAM RNN-T)
+        let tokenized_hw = if self.supports_hotwords {
             hotwords
                 .map(|raw| tokenize_hotwords(raw, &self.tokens_vocab))
                 .filter(|lines| !lines.is_empty())
@@ -398,7 +412,7 @@ impl AsrEngine {
     }
 
     fn ensure_recognizer_for_hotwords(&self, tokenized: Option<&str>) {
-        if self.is_whisper {
+        if !self.supports_hotwords {
             return;
         }
         let desired_hash = match tokenized {
@@ -603,6 +617,29 @@ fn normalize_provider(raw: &str) -> String {
     }
 }
 
+fn find_file_with_suffix(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.ends_with(suffix))
+        {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn resolve_asr_threads(default_threads: i32) -> i32 {
+    std::env::var("MEET_ASR_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|&t| (1..=16).contains(&t))
+        .unwrap_or(default_threads)
+}
+
 fn build_recognizer(
     models_dir: &Path,
     preset: &str,
@@ -610,53 +647,118 @@ fn build_recognizer(
     provider: &str,
     hotwords_file: Option<&Path>,
 ) -> Result<OfflineRecognizer, AsrError> {
-    let threads = perf_cores();
+    let model_id = preset_model_id(preset);
     let prov = Some(provider.to_string());
-    match preset {
-        "whisper-turbo" | "whisper-large-v3" => {
-            let enc = model_path(models_dir, MODEL_WHISPER_TURBO)?;
+
+    match model_id {
+        MODEL_WHISPER_TURBO_RU
+        | MODEL_WHISPER_TURBO
+        | MODEL_WHISPER_LARGE_V3
+        | MODEL_WHISPER_MEDIUM => {
+            let enc = model_path(models_dir, model_id)?;
             let dir = enc.parent().unwrap();
+            let dec = find_file_with_suffix(dir, "-decoder.int8.onnx")
+                .or_else(|| find_file_with_suffix(dir, "-decoder.onnx"))
+                .ok_or_else(|| AsrError::Init(format!("Не найден decoder для {model_id}")))?;
+            let tokens = find_file_with_suffix(dir, "-tokens.txt")
+                .or_else(|| {
+                    let p = dir.join("tokens.txt");
+                    p.is_file().then_some(p)
+                })
+                .ok_or_else(|| AsrError::Init(format!("Не найден tokens.txt для {model_id}")))?;
+
+            let lang = if model_id == MODEL_WHISPER_TURBO_RU && language == "auto" {
+                "ru".to_string()
+            } else if language == "auto" {
+                String::new()
+            } else {
+                language.to_string()
+            };
+            let tail_paddings = if model_id == MODEL_WHISPER_TURBO_RU {
+                1000
+            } else {
+                -1
+            };
+
             let cfg = OfflineRecognizerConfig {
                 model_config: OfflineModelConfig {
                     whisper: OfflineWhisperModelConfig {
                         encoder: Some(enc.to_string_lossy().into_owned()),
-                        decoder: Some(
-                            dir.join("turbo-decoder.int8.onnx")
-                                .to_string_lossy()
-                                .into_owned(),
-                        ),
-                        language: Some(if language == "auto" {
-                            "".to_string()
-                        } else {
-                            language.to_string()
-                        }),
+                        decoder: Some(dec.to_string_lossy().into_owned()),
+                        language: Some(lang),
                         task: Some("transcribe".to_string()),
-                        tail_paddings: -1,
+                        tail_paddings,
                         enable_token_timestamps: true,
                         enable_segment_timestamps: true,
                     },
-                    tokens: Some(dir.join("turbo-tokens.txt").to_string_lossy().into_owned()),
-                    num_threads: threads,
+                    tokens: Some(tokens.to_string_lossy().into_owned()),
+                    num_threads: perf_cores(),
                     provider: prov,
                     debug: false,
                     ..Default::default()
                 },
                 ..Default::default()
             };
-            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init("Whisper turbo".into()))
+            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init(model_id.into()))
+        }
+        MODEL_GIGAAM_V4_CTC | MODEL_GIGAAM_V3_CTC => {
+            let model_file = model_path(models_dir, model_id)?;
+            let dir = model_file.parent().unwrap();
+            let model_threads = resolve_asr_threads(1);
+            let mut cfg = OfflineRecognizerConfig {
+                model_config: OfflineModelConfig {
+                    nemo_ctc: OfflineNemoEncDecCtcModelConfig {
+                        model: Some(model_file.to_string_lossy().into_owned()),
+                    },
+                    tokens: Some(dir.join("tokens.txt").to_string_lossy().into_owned()),
+                    model_type: Some("nemo_ctc".to_string()),
+                    num_threads: model_threads,
+                    provider: prov,
+                    debug: false,
+                    ..Default::default()
+                },
+                decoding_method: Some("greedy_search".to_string()),
+                ..Default::default()
+            };
+            cfg.feat_config.sample_rate = TARGET_SAMPLE_RATE as i32;
+            cfg.feat_config.feature_dim = 64;
+            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init(model_id.into()))
+        }
+        MODEL_PARAKEET_TDT_V3 => {
+            let enc = model_path(models_dir, model_id)?;
+            let dir = enc.parent().unwrap();
+            let model_threads = resolve_asr_threads(1);
+            let dec = dir.join("decoder.int8.onnx");
+            let joiner = dir.join("joiner.int8.onnx");
+            let mut cfg = OfflineRecognizerConfig {
+                model_config: OfflineModelConfig {
+                    transducer: OfflineTransducerModelConfig {
+                        encoder: Some(enc.to_string_lossy().into_owned()),
+                        decoder: Some(dec.to_string_lossy().into_owned()),
+                        joiner: Some(joiner.to_string_lossy().into_owned()),
+                    },
+                    tokens: Some(dir.join("tokens.txt").to_string_lossy().into_owned()),
+                    model_type: Some("nemo_transducer".to_string()),
+                    num_threads: model_threads,
+                    provider: prov,
+                    debug: false,
+                    ..Default::default()
+                },
+                decoding_method: Some("greedy_search".to_string()),
+                ..Default::default()
+            };
+            cfg.feat_config.sample_rate = TARGET_SAMPLE_RATE as i32;
+            cfg.feat_config.feature_dim = 80;
+            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init(model_id.into()))
         }
         _ => {
-            let enc = model_path(models_dir, MODEL_GIGAAM_V4)?;
+            // GigaAM-v4 RNN-T / GigaAM-v3 RNN-T
+            let enc = model_path(models_dir, model_id)?;
             let dir = enc.parent().unwrap();
             let use_hw = hotwords_file.is_some();
             // Параллельные воркеры по 1 intra-op потоку убирают барьеры синхронизации ONNX
             // и исключают переподписку P-ядер при одновременной работе с диаризацией.
-            let default_threads = 1;
-            let model_threads = std::env::var("MEET_ASR_THREADS")
-                .ok()
-                .and_then(|v| v.parse::<i32>().ok())
-                .filter(|&t| (1..=16).contains(&t))
-                .unwrap_or(default_threads);
+            let model_threads = resolve_asr_threads(1);
             let mut cfg = OfflineRecognizerConfig {
                 model_config: OfflineModelConfig {
                     transducer: OfflineTransducerModelConfig {
@@ -687,7 +789,7 @@ fn build_recognizer(
             };
             cfg.feat_config.sample_rate = TARGET_SAMPLE_RATE as i32;
             cfg.feat_config.feature_dim = 64;
-            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init("GigaAM-v4".into()))
+            OfflineRecognizer::create(&cfg).ok_or_else(|| AsrError::Init(model_id.into()))
         }
     }
 }

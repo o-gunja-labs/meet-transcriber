@@ -147,6 +147,7 @@ fn main() {
             commands::list_models,
             commands::download_model,
             commands::download_default_models,
+            commands::delete_model,
             commands::transcribe_recording,
             commands::import_audio_file,
             commands::pick_and_import_audio,

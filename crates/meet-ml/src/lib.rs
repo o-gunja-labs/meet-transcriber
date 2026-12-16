@@ -17,9 +17,8 @@ use crate::diarize::{
     DiarizationResult, DiarizeOptions, Diarizer,
 };
 use crate::models::{
-    download_model, has_cuda_driver, list_models, DownloadProgress, ModelError, ModelStatus,
-    MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
-    MODEL_WHISPER_TURBO,
+    delete_model, download_model, has_cuda_driver, list_models, preset_model_id, DownloadProgress,
+    ModelError, ModelStatus, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
 };
 use crate::post::{
     dedupe_mic_echo_with_pcm, interleave_and_merge, write_transcript_outputs, AttributedSegment,
@@ -246,14 +245,13 @@ impl MlEngine {
         download_model(&self.models_dir, id, on_progress)
     }
 
+    pub fn delete_model(&self, id: &str) -> Result<u64, ModelError> {
+        delete_model(&self.models_dir, id)
+    }
+
     /// Убедиться, что нужные для расшифровки модели скачаны (иначе вернуть первую отсутствующую).
     pub fn ensure_ready(&self, preset: &str, need_diar: bool) -> Result<(), ModelError> {
-        let mut req = vec![MODEL_SILERO_VAD];
-        if preset == "whisper-turbo" || preset == "whisper-large-v3" {
-            req.push(MODEL_WHISPER_TURBO);
-        } else {
-            req.push(MODEL_GIGAAM_V4);
-        }
+        let mut req = vec![MODEL_SILERO_VAD, preset_model_id(preset)];
         if need_diar {
             req.push(MODEL_PYANNOTE_SEG);
             req.push(MODEL_WESPEAKER_R34);

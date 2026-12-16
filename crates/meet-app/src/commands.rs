@@ -254,6 +254,28 @@ pub fn download_default_models(state: State<'_, AppState>) {
 }
 
 #[tauri::command]
+pub fn delete_model(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<u64, String> {
+    let models_dir = state.settings.read().unwrap().models_dir(&state.paths);
+    let freed = meet_ml::models::delete_model(&models_dir, &id).map_err(|e| e.to_string())?;
+    // Если удалили активную модель — безопасно возвращаем пресет по умолчанию `gigaam-v4`
+    let maybe_updated = {
+        let mut s = state.settings.write().unwrap();
+        if s.asr.preset == id {
+            s.asr.preset = "gigaam-v4".to_string();
+            let _ = s.save(&state.paths);
+            Some(s.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(updated) = maybe_updated {
+        let _ = app.emit("settings:updated", &updated);
+    }
+    let _ = app.emit("models:updated", &id);
+    Ok(freed)
+}
+
+#[tauri::command]
 pub fn transcribe_recording(state: State<'_, AppState>, id: String) -> Result<JobInfo, String> {
     let dir = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let settings = state.settings.read().unwrap().clone();
