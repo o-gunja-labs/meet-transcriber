@@ -34,14 +34,19 @@ const SAME_SPEAKER_MERGE_COSINE: f32 = 0.72;
 const VOICE_MARGIN: f32 = 0.05;
 const OWNER_VOICE_EXTRA_THRESHOLD: f32 = 0.04;
 const ONE_WORD_FLIP_MAX_S: f64 = 0.4;
+const RNNT_EMISSION_LAG_S: f64 = 0.08;
+const BOUNDARY_PAUSE_MAX_S: f64 = 0.25;
 const OVERLAP_RATIO_THRESHOLD: f64 = 0.40;
 
-const DEFAULT_WINDOW_SHIFT_RATIO: f32 = 0.35;
-const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.72;
-const COMPACT_MERGE_GAP_S: f64 = 1.5;
+const DEFAULT_WINDOW_SHIFT_RATIO: f32 = 0.20;
+const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.58;
+const COMPACT_MERGE_GAP_S: f64 = 1.0;
 const COMPACT_ISLAND_PAD_S: f64 = 0.25;
-const COMPACT_SEPARATOR_S: f64 = 0.6;
-const COMPACT_MIN_SAVING_RATIO: f64 = 0.85;
+const COMPACT_SEPARATOR_S: f64 = 0.5;
+const COMPACT_MIN_SAVING_RATIO: f64 = 0.92;
+const CENTROID_CLIP_MAX_S: f64 = 6.0;
+const CENTROID_CLIP_TARGET_S: f64 = 4.5;
+const CENTROID_TOTAL_MAX_S: f64 = 24.0;
 
 #[derive(Debug, Error)]
 pub enum DiarError {
@@ -218,23 +223,34 @@ impl Diarizer {
             None => pcm,
         };
 
-        let custom_diar = if let Some(n) = opts.num_speakers.filter(|&n| n > 0) {
-            create_offline_diarizer(
+        // Если задано явное число спикеров (--speakers N), меняем конфиг кластеризации на месте
+        // через `set_config` без повторной загрузки моделей Pyannote и WeSpeaker с диска.
+        let custom_clusters = opts.num_speakers.filter(|&n| n > 0);
+        if let Some(n) = custom_clusters {
+            let cfg = build_diar_config(
                 &self.seg_path,
                 &self.emb_path,
                 &self.seg_provider,
                 &self.emb_provider,
                 n,
-            )
-            .ok()
-        } else {
-            None
-        };
-        let active_diar = custom_diar.as_ref().unwrap_or(&self.diar);
+            );
+            self.diar.set_config(&cfg);
+        }
 
-        let res = active_diar
-            .process_with_callback(work_pcm, on_progress)
-            .ok_or(DiarError::RunFailed)?;
+        let proc_res = self.diar.process_with_callback(work_pcm, on_progress);
+
+        if custom_clusters.is_some() {
+            let default_cfg = build_diar_config(
+                &self.seg_path,
+                &self.emb_path,
+                &self.seg_provider,
+                &self.emb_provider,
+                -1,
+            );
+            self.diar.set_config(&default_cfg);
+        }
+
+        let res = proc_res.ok_or(DiarError::RunFailed)?;
 
         let work_turns: Vec<DiarTurn> = res
             .sort_by_start_time()
@@ -276,59 +292,104 @@ impl Diarizer {
 
         let mut centroids = HashMap::new();
         let mut weights = HashMap::new();
-        for (spk_id, mut list) in by_spk {
-            // Берём самые длинные чистые сегменты до суммарных 30 секунд
-            list.sort_by(|a, b| {
-                (b.end - b.start)
-                    .partial_cmp(&(a.end - a.start))
+        for (spk_id, list) in by_spk {
+            // 1. Вычитаем пересечения с другими спикерами, чтобы не загрязнять центроид нахлёстами
+            let mut solo_spans: Vec<(f64, f64)> = Vec::new();
+            for t in &list {
+                solo_spans.extend(subtract_overlaps(t, turns));
+            }
+            let solo_total: f64 = solo_spans.iter().map(|(s, e)| (e - s).max(0.0)).sum();
+            let spans: Vec<(f64, f64)> = if solo_total >= 0.8 {
+                solo_spans
+            } else {
+                list.iter().map(|t| (t.start, t.end)).collect()
+            };
+
+            // 2. Режем длинные отрезки (> 6 с) на чистые клипы 4–6 с и сортируем по длительности
+            let mut clips: Vec<(f64, f64)> = Vec::new();
+            for (s, e) in spans {
+                let dur = e - s;
+                if dur <= CENTROID_CLIP_MAX_S {
+                    clips.push((s, e));
+                } else {
+                    let mut cur = s;
+                    while cur < e {
+                        let rem = e - cur;
+                        let step = if rem <= CENTROID_CLIP_MAX_S {
+                            rem
+                        } else {
+                            CENTROID_CLIP_TARGET_S
+                        };
+                        clips.push((cur, (cur + step).min(e)));
+                        cur += step;
+                    }
+                }
+            }
+            clips.sort_by(|a, b| {
+                (b.1 - b.0)
+                    .partial_cmp(&(a.1 - a.0))
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
 
-            let mut acc: Vec<f32> = Vec::new();
-            let mut weight_sum = 0.0f64;
-            let mut used_s = 0.0f64;
-
-            // Сначала берём чистые сегменты >= 0.8 с; если у кластера нет ни одного такого —
-            // делаем фолбэк на сегменты >= 0.35 с, чтобы короткие осколки тоже получили центроид.
-            let min_dur = if list.iter().any(|t| (t.end - t.start) >= 0.8) {
+            // Сначала берём чистые клипы >= 0.8 с; если их нет — фолбэк на >= 0.35 с
+            let min_dur = if clips.iter().any(|(s, e)| (e - s) >= 0.8) {
                 0.8
             } else {
                 0.35
             };
             let min_samples = (min_dur * TARGET_SAMPLE_RATE as f64) as usize;
 
-            for t in list {
-                let dur = t.end - t.start;
+            let mut clip_embs: Vec<Vec<f32>> = Vec::new();
+            let mut clip_weights: Vec<f64> = Vec::new();
+            let mut weight_sum = 0.0f64;
+            let mut used_s = 0.0f64;
+
+            for (s, e) in clips {
+                let dur = e - s;
                 if dur < min_dur {
                     continue;
                 }
-                let i0 = ((t.start * TARGET_SAMPLE_RATE as f64).floor() as usize).min(pcm.len());
-                let i1 = ((t.end * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(pcm.len());
+                let i0 = ((s * TARGET_SAMPLE_RATE as f64).floor() as usize).min(pcm.len());
+                let i1 = ((e * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(pcm.len());
                 if i1 <= i0 + min_samples.min(5600) {
                     continue;
                 }
                 if let Some(emb) = self.extract_embedding(&pcm[i0..i1]) {
-                    if acc.is_empty() {
-                        acc = vec![0.0; emb.len()];
-                    }
-                    let w = dur.min(10.0);
-                    let wf = w as f32;
-                    for (a, &v) in acc.iter_mut().zip(&emb) {
-                        *a += v * wf;
-                    }
+                    let w = dur.min(CENTROID_CLIP_MAX_S);
+                    clip_embs.push(emb);
+                    clip_weights.push(w);
                     weight_sum += w;
                     used_s += dur;
-                    if used_s >= 20.0 {
+                    if used_s >= CENTROID_TOTAL_MAX_S {
                         break;
                     }
                 }
             }
 
-            if weight_sum > 0.0 && !acc.is_empty() {
-                l2_normalize(&mut acc);
-                centroids.insert(spk_id, acc);
-                weights.insert(spk_id, weight_sum);
+            if clip_embs.is_empty() || weight_sum <= 0.0 {
+                continue;
             }
+
+            // При ≥ 3 клипах используем робастный центроид с отсечением выбросов (кашель, смех, остатки нахлёста)
+            let centroid = if clip_embs.len() >= 3 {
+                compute_clean_centroid(&clip_embs)
+            } else {
+                None
+            }
+            .unwrap_or_else(|| {
+                let mut acc = vec![0.0f32; clip_embs[0].len()];
+                for (emb, &w) in clip_embs.iter().zip(&clip_weights) {
+                    let wf = w as f32;
+                    for (a, &v) in acc.iter_mut().zip(emb) {
+                        *a += v * wf;
+                    }
+                }
+                l2_normalize(&mut acc);
+                acc
+            });
+
+            centroids.insert(spk_id, centroid);
+            weights.insert(spk_id, weight_sum);
         }
         (centroids, weights)
     }
@@ -356,13 +417,44 @@ fn normalize_diar_provider(raw: &str) -> String {
     }
 }
 
-fn create_offline_diarizer(
+/// Вычесть из интервала `target` все пересекающиеся интервалы других спикеров,
+/// оставив только чистую solo-речь для извлечения WeSpeaker-центроида.
+fn subtract_overlaps(target: &DiarTurn, all_turns: &[DiarTurn]) -> Vec<(f64, f64)> {
+    let mut others: Vec<(f64, f64)> = all_turns
+        .iter()
+        .filter(|t| t.speaker != target.speaker && t.end > target.start && t.start < target.end)
+        .map(|t| (t.start.max(target.start), t.end.min(target.end)))
+        .collect();
+    if others.is_empty() {
+        return vec![(target.start, target.end)];
+    }
+    others.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut solo = Vec::new();
+    let mut cur = target.start;
+    for (os, oe) in others {
+        if os > cur {
+            solo.push((cur, os));
+        }
+        if oe > cur {
+            cur = oe;
+        }
+        if cur >= target.end {
+            break;
+        }
+    }
+    if cur < target.end {
+        solo.push((cur, target.end));
+    }
+    solo
+}
+
+fn build_diar_config(
     seg_path: &Path,
     emb_path: &Path,
     seg_provider: &str,
     emb_provider: &str,
     num_clusters: i32,
-) -> Result<OfflineSpeakerDiarization, DiarError> {
+) -> OfflineSpeakerDiarizationConfig {
     let cores = perf_cores();
     let emb_is_gpu = emb_provider == "coreml" || emb_provider == "cuda";
     let seg_threads = if emb_is_gpu {
@@ -376,7 +468,7 @@ fn create_offline_diarizer(
         .and_then(|v| v.parse::<f32>().ok())
         .filter(|&x| (0.1..=0.5).contains(&x))
         .unwrap_or(DEFAULT_WINDOW_SHIFT_RATIO);
-    let cfg = OfflineSpeakerDiarizationConfig {
+    OfflineSpeakerDiarizationConfig {
         segmentation: OfflineSpeakerSegmentationModelConfig {
             pyannote: OfflineSpeakerSegmentationPyannoteModelConfig {
                 model: Some(seg_path.to_string_lossy().into_owned()),
@@ -399,8 +491,17 @@ fn create_offline_diarizer(
         },
         min_duration_on: 0.3,
         min_duration_off: 0.5,
-    };
+    }
+}
 
+fn create_offline_diarizer(
+    seg_path: &Path,
+    emb_path: &Path,
+    seg_provider: &str,
+    emb_provider: &str,
+    num_clusters: i32,
+) -> Result<OfflineSpeakerDiarization, DiarError> {
+    let cfg = build_diar_config(seg_path, emb_path, seg_provider, emb_provider, num_clusters);
     OfflineSpeakerDiarization::create(&cfg).ok_or_else(|| {
         DiarError::Init(format!(
             "OfflineSpeakerDiarization (seg={seg_provider}, emb={emb_provider}, clusters={num_clusters})"
@@ -916,12 +1017,19 @@ pub fn split_segment_by_speaker(
         }];
     }
 
-    // 1. Назначаем спикера каждому слову по суммарному перекрытию его интервала
+    // 1. Назначаем спикера каждому слову с лёгкой компенсацией emission-lag RNN-T (~80 мс)
     let mut word_spks: Vec<Option<i32>> = seg
         .words
         .iter()
         .map(|w| {
-            assign_speaker_id_for_span(w.start, w.end, &diar.turns).or(fallback_spk_id)
+            let lag = if w.start >= RNNT_EMISSION_LAG_S && (w.end - w.start) >= 0.12 {
+                RNNT_EMISSION_LAG_S
+            } else {
+                0.0
+            };
+            let ws = (w.start - lag).max(0.0);
+            let we = (w.end - lag).max(ws + 0.04);
+            assign_speaker_id_for_span(ws, we, &diar.turns).or(fallback_spk_id)
         })
         .collect();
 
@@ -944,6 +1052,32 @@ pub fn split_segment_by_speaker(
             if !changed {
                 break;
             }
+        }
+    }
+
+    // 2b. Sentence-aware выравнивание краёв: не отрываем одиночное короткое слово (< 0.4 с)
+    // в самом начале/конце реплики, если оно слито паузой < 0.25 с и не отделено знаком `.?!`
+    if word_spks.len() >= 3 {
+        let ends_sentence = |text: &str| {
+            let t = text.trim_end();
+            t.ends_with('.') || t.ends_with('?') || t.ends_with('!') || t.ends_with('…')
+        };
+        if word_spks[0] != word_spks[1]
+            && word_spks[1] == word_spks[2]
+            && (seg.words[0].end - seg.words[0].start).max(0.0) < ONE_WORD_FLIP_MAX_S
+            && (seg.words[1].start - seg.words[0].end).max(0.0) < BOUNDARY_PAUSE_MAX_S
+            && !ends_sentence(&seg.words[0].text)
+        {
+            word_spks[0] = word_spks[1];
+        }
+        let n = word_spks.len();
+        if word_spks[n - 1] != word_spks[n - 2]
+            && word_spks[n - 2] == word_spks[n - 3]
+            && (seg.words[n - 1].end - seg.words[n - 1].start).max(0.0) < ONE_WORD_FLIP_MAX_S
+            && (seg.words[n - 1].start - seg.words[n - 2].end).max(0.0) < BOUNDARY_PAUSE_MAX_S
+            && !ends_sentence(&seg.words[n - 2].text)
+        {
+            word_spks[n - 1] = word_spks[n - 2];
         }
     }
 
@@ -2104,14 +2238,14 @@ mod tests {
             .expect("должна сработать компактизация при >50% тишины");
         assert_eq!(islands.len(), 2);
         // Остров 0: orig [4.75..10.25] (len 5.5s) -> compact [0.0..5.5]
-        // Разделитель 0.6s -> Остров 1: orig [39.75..48.25] (len 8.5s) -> compact [6.1..14.6]
+        // Разделитель 0.5s -> Остров 1: orig [39.75..48.25] (len 8.5s) -> compact [6.0..14.5]
         assert!(compact.len() < pcm.len() / 2);
         assert!((islands[0].orig_start - 4.75).abs() < 0.01);
-        assert!((islands[1].compact_start - 6.1).abs() < 0.01);
+        assert!((islands[1].compact_start - 6.0).abs() < 0.01);
 
         let compact_turns = vec![
             DiarTurn { start: 0.25, end: 5.25, speaker: 0 },
-            DiarTurn { start: 6.35, end: 14.35, speaker: 1 },
+            DiarTurn { start: 6.25, end: 14.25, speaker: 1 },
         ];
         let remapped = remap_turns_from_compact(compact_turns, &islands);
         assert_eq!(remapped.len(), 2);

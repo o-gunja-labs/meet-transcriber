@@ -118,6 +118,11 @@ fn decode_wav(path: &Path) -> Result<(Vec<f32>, u32), AudioDecodeError> {
 /// Декодирование Ogg/Opus чистым Rust-кодеком `opus-pure` (RFC 6716 + RFC 7845 Ogg + Trim).
 fn decode_ogg_opus(path: &Path) -> Result<(Vec<f32>, u32), AudioDecodeError> {
     let file = File::open(path)?;
+    // Предварительно резервируем память (~4 сэмпла 16 кГц на 1 байт Opus) — убирает серию реаллокаций
+    let est_samples = file
+        .metadata()
+        .map(|m| (m.len() as usize).saturating_mul(4).min(128 * 1024 * 1024))
+        .unwrap_or(0);
     let mut reader = OggOpusReader::new(BufReader::new(file))
         .map_err(|e| AudioDecodeError::Decode(format!("OggOpus: {e}")))?;
     let head = reader.head().clone();
@@ -131,7 +136,7 @@ fn decode_ogg_opus(path: &Path) -> Result<(Vec<f32>, u32), AudioDecodeError> {
         .map_err(|e| AudioDecodeError::Decode(format!("Opus trim: {e}")))?;
 
     let mut block = vec![0.0f32; MAX_PACKET_SAMPLES * channels];
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(est_samples);
 
     for packet in reader.packets() {
         let packet = packet.map_err(|e| AudioDecodeError::Decode(format!("Ogg packet: {e}")))?;

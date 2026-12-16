@@ -12,7 +12,7 @@ pub mod models;
 pub mod post;
 pub mod translit;
 
-use crate::asr::{AsrEngine, AsrError, TrackVadInput};
+use crate::asr::{AsrEngine, AsrError, RawSegment, TrackVadInput};
 use crate::audio::{decode_to_mono_16k, AudioDecodeError, TARGET_SAMPLE_RATE};
 use crate::diarize::{
     assign_speaker_for_span, build_diarization_result_from_cached, extract_voice_embeddings_batch,
@@ -26,10 +26,11 @@ use crate::models::{
     MODEL_GIGAAM_V4_CTC, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
 };
 use crate::post::{
-    dedupe_mic_echo_with_pcm, interleave_and_merge, write_transcript_markdown,
-    write_transcript_outputs, write_transcript_outputs_with_meta, AttributedSegment,
+    dedupe_mic_echo_with_pcm, interleave_and_merge, read_words_json, write_transcript_markdown,
+    write_transcript_outputs, write_transcript_outputs_with_meta, write_words_json,
+    AttributedSegment,
 };
-use crate::translit::apply_hotwords_translit;
+use crate::translit::{apply_rules_to_raw_segments, build_translit_rules};
 use meet_core::paths::write_atomic;
 use meet_core::{Segment, Transcript};
 use serde::{Deserialize, Serialize};
@@ -340,20 +341,53 @@ impl MlEngine {
             .as_ref()
             .map(|a| a.preset() != opts.preset || a.language() != opts.language)
             .unwrap_or(true);
-        if reload_asr {
-            self.asr = Some(AsrEngine::load_with_provider(
-                &self.models_dir,
-                &opts.preset,
-                &opts.language,
-                &self.asr_provider,
-            )?);
-        }
-        if need_diar && self.diar.is_none() {
-            self.diar = Some(Diarizer::load_with_providers(
-                &self.models_dir,
-                &self.diar_seg_provider,
-                &self.diar_emb_provider,
-            )?);
+        let load_diar = need_diar && self.diar.is_none();
+        if reload_asr && load_diar {
+            // Холодный старт: загружаем ASR (сразу с initial_hotwords) и Diarizer параллельно
+            let models_dir = &self.models_dir;
+            let preset = &opts.preset;
+            let language = &opts.language;
+            let asr_provider = &self.asr_provider;
+            let initial_hw = opts.hotwords.as_deref();
+            let seg_provider = &self.diar_seg_provider;
+            let emb_provider = &self.diar_emb_provider;
+            let (asr_res, diar_res) = std::thread::scope(|s| {
+                let diar_handle = s.spawn(|| {
+                    Diarizer::load_with_providers(models_dir, seg_provider, emb_provider)
+                });
+                let asr_r = AsrEngine::load_with_options(
+                    models_dir,
+                    preset,
+                    language,
+                    asr_provider,
+                    initial_hw,
+                    None,
+                );
+                let diar_r = diar_handle
+                    .join()
+                    .unwrap_or_else(|_| Err(DiarError::Init("diarizer load thread panicked".into())));
+                (asr_r, diar_r)
+            });
+            self.asr = Some(asr_res?);
+            self.diar = Some(diar_res?);
+        } else {
+            if reload_asr {
+                self.asr = Some(AsrEngine::load_with_options(
+                    &self.models_dir,
+                    &opts.preset,
+                    &opts.language,
+                    &self.asr_provider,
+                    opts.hotwords.as_deref(),
+                    None,
+                )?);
+            }
+            if load_diar {
+                self.diar = Some(Diarizer::load_with_providers(
+                    &self.models_dir,
+                    &self.diar_seg_provider,
+                    &self.diar_emb_provider,
+                )?);
+            }
         }
         let load_s = t_load.elapsed().as_secs_f64();
 
@@ -524,14 +558,16 @@ impl MlEngine {
                 let mut raw_mic_segs = by_track.remove("mic").unwrap_or_default();
 
                 // Обратная транслитерация латинских терминов из `hotwords.txt` после GigaAM
+                // (обновляет и `seg.text`, и `seg.words`, включая многословные фразы до `split_segment_by_speaker`)
                 let is_gigaam = matches!(
                     preset_model_id(&opts.preset),
                     MODEL_GIGAAM_V4 | MODEL_GIGAAM_V4_CTC | MODEL_GIGAAM_V3 | MODEL_GIGAAM_V3_CTC
                 );
                 if is_gigaam {
                     if let Some(hw) = opts.hotwords.as_deref().filter(|s| !s.trim().is_empty()) {
-                        apply_hotwords_translit(&mut sys_segs, hw);
-                        apply_hotwords_translit(&mut raw_mic_segs, hw);
+                        let rules = build_translit_rules(hw);
+                        apply_rules_to_raw_segments(&mut sys_segs, &rules);
+                        apply_rules_to_raw_segments(&mut raw_mic_segs, &rules);
                     }
                 }
 
@@ -947,12 +983,42 @@ impl MlEngine {
             .segments
             .iter()
             .any(|s| s.track.as_deref() != Some("mic"));
-        for seg in &mut tr.segments {
-            if has_sys_segs && seg.track.as_deref() == Some("mic") {
-                continue;
+        let existing_words = read_words_json(recording_dir, tr.segments.len());
+        let has_word_timings = existing_words
+            .as_ref()
+            .map(|ws| ws.iter().any(|w| !w.is_empty()))
+            .unwrap_or(false);
+
+        if let (Some(seg_words), true) = (existing_words, has_word_timings) {
+            // Пословная переатрибуция `sys`-сегментов через `split_segment_by_speaker`
+            // (сохраняет смену говорящего внутри длинных реплик и обновляет `words.json`)
+            let mut rebuilt: Vec<AttributedSegment> = Vec::with_capacity(tr.segments.len());
+            for (seg, words) in tr.segments.into_iter().zip(seg_words) {
+                if has_sys_segs && seg.track.as_deref() == Some("mic") {
+                    rebuilt.push(AttributedSegment { seg, words });
+                    continue;
+                }
+                let raw = RawSegment {
+                    start: seg.start,
+                    end: seg.end,
+                    text: seg.text,
+                    words,
+                    track: seg.track.unwrap_or_else(|| "sys".to_string()),
+                    avg_confidence: if seg.uncertain { 0.4 } else { 0.9 },
+                };
+                rebuilt.extend(split_segment_by_speaker(raw, &diar_res));
             }
-            seg.speaker = assign_speaker_for_span(seg.start, seg.end, &diar_res);
-            seg.overlap = has_speaker_overlap(seg.start, seg.end, &diar_res.turns);
+            let merged = interleave_and_merge(rebuilt);
+            tr.segments = merged.iter().map(|it| it.seg.clone()).collect();
+            let _ = write_words_json(recording_dir, &merged);
+        } else {
+            for seg in &mut tr.segments {
+                if has_sys_segs && seg.track.as_deref() == Some("mic") {
+                    continue;
+                }
+                seg.speaker = assign_speaker_for_span(seg.start, seg.end, &diar_res);
+                seg.overlap = has_speaker_overlap(seg.start, seg.end, &diar_res.turns);
+            }
         }
         let mut speakers_map = HashMap::new();
         for c in &diar_res.clusters {

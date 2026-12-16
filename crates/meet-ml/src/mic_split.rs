@@ -64,6 +64,10 @@ struct MicWindow {
     uncertain: bool,
 }
 
+const FAST_PROBE_MAX_WINDOWS: usize = 24;
+const FAST_PROBE_MIN_SAMPLES: usize = 12;
+const FAST_PROBE_OWNER_COS: f32 = 0.50;
+
 /// Разделить реплики микрофона между владельцем и коллегами в комнате.
 #[allow(clippy::too_many_arguments)]
 pub fn split_mic_segments(
@@ -84,16 +88,69 @@ pub fn split_mic_segments(
     let voice_db = load_voice_db(voices_dir);
 
     let mut windows = build_windows(&mic_segs);
-    for win in &mut windows {
-        let dur = win.end - win.start;
-        if dur < EMBED_MIN_S {
+    let min_samples = TARGET_SAMPLE_RATE as usize / 2;
+    let eligible: Vec<usize> = windows
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, win)| {
+            if (win.end - win.start) < EMBED_MIN_S {
+                return None;
+            }
+            let i0 = ((win.start * TARGET_SAMPLE_RATE as f64).floor() as usize).min(mic_pcm.len());
+            let i1 = ((win.end * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(mic_pcm.len());
+            (i1 > i0 + min_samples).then_some(idx)
+        })
+        .collect();
+
+    // Стратифицированный быстрый зонд: на длинных встречах (> 24 окон) с сохранённым
+    // «Моим голосом» сначала проверяем 24 равномерно распределённых окна по всей встрече.
+    // Если все уверенно совпадают с владельцем (cos >= 0.50), пропускаем ~90% остальных окон.
+    if num_speakers_hint.is_none() && eligible.len() > FAST_PROBE_MAX_WINDOWS {
+        if let Some((ref owner_lbl, ref owner_emb)) = owner_voice {
+            let n = eligible.len();
+            let mut probe_count = 0usize;
+            let mut probe_voiced_s = 0.0f64;
+            let mut all_owner = true;
+            for k in 0..FAST_PROBE_MAX_WINDOWS {
+                let pos = (k * (n - 1)) / (FAST_PROBE_MAX_WINDOWS - 1);
+                let idx = eligible[pos];
+                let win = &mut windows[idx];
+                if win.embedding.is_some() {
+                    continue;
+                }
+                let i0 =
+                    ((win.start * TARGET_SAMPLE_RATE as f64).floor() as usize).min(mic_pcm.len());
+                let i1 =
+                    ((win.end * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(mic_pcm.len());
+                if let Some(emb) = diarizer.extract_embedding(&mic_pcm[i0..i1]) {
+                    let sim = cosine_sim(&emb, owner_emb);
+                    probe_count += 1;
+                    probe_voiced_s += win.end - win.start;
+                    win.embedding = Some(emb);
+                    if sim < FAST_PROBE_OWNER_COS {
+                        all_owner = false;
+                        break;
+                    }
+                }
+            }
+            if all_owner
+                && probe_count >= FAST_PROBE_MIN_SAMPLES
+                && probe_voiced_s >= FAST_MIN_VOICED_S
+            {
+                return passthrough_owner(mic_segs, owner_lbl, true, "fast_owner_probe");
+            }
+        }
+    }
+
+    // Досчитываем эмбеддинги для оставшихся окон (уже посчитанные при зонде переиспользуются)
+    for idx in eligible {
+        let win = &mut windows[idx];
+        if win.embedding.is_some() {
             continue;
         }
         let i0 = ((win.start * TARGET_SAMPLE_RATE as f64).floor() as usize).min(mic_pcm.len());
         let i1 = ((win.end * TARGET_SAMPLE_RATE as f64).ceil() as usize).min(mic_pcm.len());
-        if i1 > i0 + (TARGET_SAMPLE_RATE as usize / 2) {
-            win.embedding = diarizer.extract_embedding(&mic_pcm[i0..i1]);
-        }
+        win.embedding = diarizer.extract_embedding(&mic_pcm[i0..i1]);
     }
 
     let (win_assignments, extra_clusters, report) = cluster_and_label_windows(

@@ -344,6 +344,70 @@ pub fn parse_windows_consent_entries(
     out
 }
 
+/// Объединить сигналы Windows из нативного WASAPI (`eCapture` + `eRender`),
+/// реестра `ConsentStore` (опциональный fallback) и заголовков видимых окон браузеров.
+/// Работает даже на Windows 11 24H2/26H2 (KB5132061+), где реестр `ConsentStore`
+/// перестал обновлять `LastUsedTimeStart`/`Stop`.
+pub fn merge_windows_signals(
+    wasapi_capture: &HashSet<String>,
+    wasapi_render: &HashSet<String>,
+    consent_signals: &[CallSignal],
+    browser_titles: &HashMap<String, Vec<String>>,
+    processes: &[String],
+    browsers: &[String],
+    call_sites: &[String],
+) -> Vec<CallSignal> {
+    let mut by_key: HashMap<String, CallSignal> = HashMap::new();
+
+    let mut upsert = |exe: &str, mic: bool, render: bool| {
+        let is_app = matches_process_list(exe, processes);
+        let is_br = !is_app && matches_process_list(exe, browsers);
+        if !is_app && !is_br {
+            return;
+        }
+        let key = exe.to_lowercase();
+        let entry = by_key.entry(key).or_insert_with(|| CallSignal {
+            app: exe.to_string(),
+            mic_active: false,
+            render_active: false,
+            is_browser: is_br,
+            window_title: None,
+        });
+        entry.mic_active |= mic;
+        entry.render_active |= render;
+    };
+
+    for exe in wasapi_capture {
+        upsert(exe, true, false);
+    }
+    for exe in wasapi_render {
+        upsert(exe, false, true);
+    }
+    for sig in consent_signals {
+        upsert(&sig.app, sig.mic_active, sig.render_active);
+    }
+
+    for (key, sig) in &mut by_key {
+        if sig.is_browser {
+            if let Some(titles) = browser_titles.get(key) {
+                let matched = titles.iter().find(|t| {
+                    let tl = t.to_lowercase();
+                    call_sites
+                        .iter()
+                        .any(|site| tl.contains(&site.to_lowercase()))
+                });
+                sig.window_title = matched
+                    .or_else(|| titles.first())
+                    .map(|t| t.chars().take(80).collect());
+            }
+        }
+    }
+
+    let mut out: Vec<CallSignal> = by_key.into_values().collect();
+    out.sort_by_key(|a| a.app.to_lowercase());
+    out
+}
+
 /// Фоновый наблюдатель, слушающий ОС (на macOS — `meet-audiotap --watch-mic-users`)
 /// и вызывающий колбэк при `Start` / `Stop`.
 pub struct CallWatcherRunner {
@@ -605,6 +669,206 @@ fn list_running_windows_processes() -> Option<HashSet<String>> {
 }
 
 #[cfg(target_os = "windows")]
+struct ComInitGuard {
+    should_uninit: bool,
+}
+
+#[cfg(target_os = "windows")]
+impl ComInitGuard {
+    fn init_mta() -> Self {
+        use windows::Win32::Foundation::{S_FALSE, S_OK};
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+        let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        Self {
+            should_uninit: hr == S_OK || hr == S_FALSE,
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl Drop for ComInitGuard {
+    fn drop(&mut self) {
+        if self.should_uninit {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
+/// Получить имя exe-файла по PID процесса через нативный Win32 `QueryFullProcessImageNameW`
+/// без запуска `tasklist.exe` (< 0.1 мс).
+#[cfg(target_os = "windows")]
+fn query_windows_process_exe(pid: u32) -> Option<String> {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return None;
+    }
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()? };
+    let mut buf = vec![0u16; 512];
+    let mut len = buf.len() as u32;
+    let ok = unsafe {
+        QueryFullProcessImageNameW(handle, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len)
+            .is_ok()
+    };
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    if !ok || len == 0 {
+        return None;
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    full.rsplit(['\\', '/'])
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+/// Опросить ВСЕ активные WASAPI-устройства Windows (`eCapture` — микрофон и `eRender` — звук)
+/// через нативный COM `IAudioSessionManager2`. Не зависит от реестра `ConsentStore`
+/// (который перестал обновляться в Windows 11 26H2 / KB5132061).
+#[cfg(target_os = "windows")]
+fn probe_windows_audio_sessions() -> Option<(HashSet<String>, HashSet<String>)> {
+    use windows::core::Interface;
+    use windows::Win32::Foundation::S_OK;
+    use windows::Win32::Media::Audio::{
+        eCapture, eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
+        IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    };
+    use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+    let enumerator: IMMDeviceEnumerator =
+        unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()? };
+
+    let mut pid_cache: HashMap<u32, Option<String>> = HashMap::new();
+    let mut capture_procs = HashSet::new();
+    let mut render_procs = HashSet::new();
+
+    for flow in [eCapture, eRender] {
+        let Ok(collection) = (unsafe { enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE) })
+        else {
+            continue;
+        };
+        let count = unsafe { collection.GetCount().unwrap_or(0) };
+        for i in 0..count {
+            let Ok(device) = (unsafe { collection.Item(i) }) else {
+                continue;
+            };
+            let Ok(mgr) = (unsafe { device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) })
+            else {
+                continue;
+            };
+            let Ok(sess_enum) = (unsafe { mgr.GetSessionEnumerator() }) else {
+                continue;
+            };
+            let scount = unsafe { sess_enum.GetCount().unwrap_or(0) };
+            for s in 0..scount {
+                let Ok(ctl) = (unsafe { sess_enum.GetSession(s) }) else {
+                    continue;
+                };
+                let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                    continue;
+                };
+                if unsafe { ctl2.IsSystemSoundsSession() } == S_OK {
+                    continue;
+                }
+                let Ok(state) = (unsafe { ctl2.GetState() }) else {
+                    continue;
+                };
+                if state != AudioSessionStateActive {
+                    continue;
+                }
+                let Ok(pid) = (unsafe { ctl2.GetProcessId() }) else {
+                    continue;
+                };
+                if pid == 0 {
+                    continue;
+                }
+                let exe_opt = pid_cache
+                    .entry(pid)
+                    .or_insert_with(|| query_windows_process_exe(pid));
+                if let Some(ref exe) = exe_opt {
+                    if flow == eCapture {
+                        capture_procs.insert(exe.clone());
+                    } else {
+                        render_procs.insert(exe.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Some((capture_procs, render_procs))
+}
+
+/// Собрать заголовки видимых окон для указанных процессов-браузеров (`EnumWindows`).
+/// Вызывается только когда какой-то браузер держит микрофон.
+#[cfg(target_os = "windows")]
+fn list_windows_browser_titles(
+    active_browser_exes: &HashSet<String>,
+) -> HashMap<String, Vec<String>> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
+    };
+
+    struct Ctx<'a> {
+        targets: &'a HashSet<String>,
+        pid_cache: HashMap<u32, Option<String>>,
+        out: HashMap<String, Vec<String>>,
+    }
+
+    unsafe extern "system" fn callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let ctx = &mut *(lparam.0 as *mut Ctx<'_>);
+        if !IsWindowVisible(hwnd).as_bool() {
+            return BOOL(1);
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return BOOL(1);
+        }
+        let exe_lower = ctx
+            .pid_cache
+            .entry(pid)
+            .or_insert_with(|| query_windows_process_exe(pid).map(|s| s.to_lowercase()));
+        let Some(ref key) = exe_lower else {
+            return BOOL(1);
+        };
+        if !ctx.targets.contains(key) {
+            return BOOL(1);
+        }
+        let mut buf = [0u16; 256];
+        let n = GetWindowTextW(hwnd, &mut buf);
+        if n > 0 {
+            let title = String::from_utf16_lossy(&buf[..n as usize]).trim().to_string();
+            if !title.is_empty() {
+                ctx.out.entry(key.clone()).or_default().push(title);
+            }
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        targets: active_browser_exes,
+        pid_cache: HashMap::new(),
+        out: HashMap::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(Some(callback), LPARAM(&mut ctx as *mut Ctx<'_> as isize));
+    }
+    ctx.out
+}
+
+#[cfg(target_os = "windows")]
 fn run_windows_watcher<F>(
     stop: Arc<AtomicBool>,
     watcher: Arc<Mutex<CallWatcher>>,
@@ -614,6 +878,8 @@ fn run_windows_watcher<F>(
 ) where
     F: FnMut(WatcherAction, WatcherSnapshot),
 {
+    let _com = ComInitGuard::init_mta();
+
     while !stop.load(Ordering::Relaxed) {
         let enabled = watcher.lock().map(|w| w.cfg.enabled).unwrap_or(false);
         if !enabled {
@@ -621,7 +887,12 @@ fn run_windows_watcher<F>(
             continue;
         }
 
-        let Some(entries) = read_windows_mic_consent() else {
+        // 1. Нативный WASAPI (eCapture + eRender по всем активным устройствам) — главный источник.
+        let wasapi = probe_windows_audio_sessions();
+        // 2. Реестр ConsentStore — дополнительный fallback (на случай драйверов без WASAPI capture).
+        let consent_entries = read_windows_mic_consent();
+
+        if wasapi.is_none() && consent_entries.is_none() {
             supported.store(false, Ordering::Relaxed);
             for _ in 0..10 {
                 if stop.load(Ordering::Relaxed) {
@@ -630,16 +901,35 @@ fn run_windows_watcher<F>(
                 thread::sleep(Duration::from_millis(500));
             }
             continue;
-        };
+        }
         supported.store(true, Ordering::Relaxed);
 
-        let any_busy = entries
-            .iter()
-            .any(|(_, s, e)| consent_busy_from_times(*s, *e) == Some(true));
-        let running = if any_busy {
-            list_running_windows_processes()
+        let (wasapi_capture, wasapi_render) = wasapi.unwrap_or_default();
+
+        // Поднимаем `tasklist` только если реестр показывает busy-процесс, которого нет в WASAPI
+        let consent_signals = if let Some(ref entries) = consent_entries {
+            let any_unconfirmed_busy = entries.iter().any(|(subkey, s, e)| {
+                if consent_busy_from_times(*s, *e) != Some(true) {
+                    return false;
+                }
+                let Some(exe) = extract_exe_from_consent_key(subkey) else {
+                    return false;
+                };
+                !wasapi_capture.iter().any(|p| p.eq_ignore_ascii_case(exe))
+                    && !wasapi_render.iter().any(|p| p.eq_ignore_ascii_case(exe))
+            });
+            let running = if any_unconfirmed_busy {
+                list_running_windows_processes()
+            } else {
+                None
+            };
+            let (procs, brs) = watcher
+                .lock()
+                .map(|w| (w.cfg.processes.clone(), w.cfg.browsers.clone()))
+                .unwrap_or_default();
+            parse_windows_consent_entries(entries, running.as_ref(), &procs, &brs)
         } else {
-            None
+            Vec::new()
         };
 
         let now_s = started.elapsed().as_secs_f64();
@@ -647,11 +937,31 @@ fn run_windows_watcher<F>(
             let Ok(mut w) = watcher.lock() else {
                 continue;
             };
-            let signals = parse_windows_consent_entries(
-                &entries,
-                running.as_ref(),
+            // Читаем заголовки окон браузеров только если какой-то браузер держит микрофон
+            let active_browsers: HashSet<String> = wasapi_capture
+                .iter()
+                .map(|s| s.as_str())
+                .chain(consent_signals.iter().filter(|s| s.mic_active).map(|s| s.app.as_str()))
+                .filter(|exe| {
+                    !matches_process_list(exe, &w.cfg.processes)
+                        && matches_process_list(exe, &w.cfg.browsers)
+                })
+                .map(|s| s.to_lowercase())
+                .collect();
+            let browser_titles = if !active_browsers.is_empty() && !w.in_call {
+                list_windows_browser_titles(&active_browsers)
+            } else {
+                HashMap::new()
+            };
+
+            let signals = merge_windows_signals(
+                &wasapi_capture,
+                &wasapi_render,
+                &consent_signals,
+                &browser_titles,
                 &w.cfg.processes,
                 &w.cfg.browsers,
+                &w.cfg.call_sites,
             );
             let act = w.step(now_s, &signals);
             let st = w.snapshot(now_s, true);
@@ -762,7 +1072,10 @@ mod tests {
         );
         assert_eq!(extract_exe_from_consent_key(""), None);
 
-        let cfg = WatcherConfig::default();
+        let cfg = WatcherConfig {
+            enabled: true,
+            ..WatcherConfig::default()
+        };
         let entries = vec![
             // Живой активный Zoom (Stop == 0)
             (r"C:#Users#me#AppData#Roaming#Zoom#bin#Zoom.exe".into(), Some(1000), Some(0)),
@@ -782,6 +1095,69 @@ mod tests {
         assert!(signals.iter().any(|s| s.app == "Zoom.exe" && !s.is_browser && s.mic_active));
         assert!(signals.iter().any(|s| s.app == "chrome.exe" && s.is_browser && s.mic_active));
         assert!(!signals.iter().any(|s| s.app.eq_ignore_ascii_case("dion.exe")));
+    }
+
+    #[test]
+    fn windows_wasapi_detects_dion_render_and_browser_titles_without_consent_registry() {
+        // Сценарий Windows 11 26H2 (KB5132061): реестр ConsentStore пуст/не обновляется,
+        // но WASAPI eRender видит активную аудиосессию Dion.exe, а eCapture + EnumWindows — Chrome Meet.
+        let cfg = WatcherConfig {
+            enabled: true,
+            ..WatcherConfig::default()
+        };
+        let mut capture = HashSet::new();
+        capture.insert("chrome.exe".into());
+        let mut render = HashSet::new();
+        render.insert("Dion.exe".into());
+        render.insert("chrome.exe".into());
+
+        let mut titles = HashMap::new();
+        titles.insert(
+            "chrome.exe".into(),
+            vec![
+                "YouTube".into(),
+                "Google Meet — Архитектурный созвон".into(),
+            ],
+        );
+
+        let signals = merge_windows_signals(
+            &capture,
+            &render,
+            &[],
+            &titles,
+            &cfg.processes,
+            &cfg.browsers,
+            &cfg.call_sites,
+        );
+        let dion = signals
+            .iter()
+            .find(|s| s.app.eq_ignore_ascii_case("dion.exe"))
+            .expect("Dion must be detected via WASAPI render");
+        assert!(!dion.mic_active);
+        assert!(dion.render_active);
+        assert!(!dion.is_browser);
+
+        let chrome = signals
+            .iter()
+            .find(|s| s.app.eq_ignore_ascii_case("chrome.exe"))
+            .expect("Chrome must be detected via WASAPI capture+render");
+        assert!(chrome.mic_active);
+        assert!(chrome.render_active);
+        assert!(chrome.is_browser);
+        assert_eq!(
+            chrome.window_title.as_deref(),
+            Some("Google Meet — Архитектурный созвон")
+        );
+
+        // CallWatcher должен мгновенно поднять запись по Dion.exe только по render_active!
+        let mut w = CallWatcher::new(cfg);
+        assert_eq!(
+            w.step(1.0, std::slice::from_ref(dion)),
+            WatcherAction::Start {
+                app: "Dion.exe".into(),
+                title: None
+            }
+        );
     }
 
     #[test]

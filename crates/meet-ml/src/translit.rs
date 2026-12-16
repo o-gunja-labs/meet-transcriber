@@ -157,6 +157,27 @@ fn is_acronym(word: &str) -> bool {
     (2..=5).contains(&n) && word.chars().all(|c| c.is_ascii_uppercase())
 }
 
+const CASE_ENDINGS: &[&str] = &[
+    "ами", "ями", "ом", "ем", "ой", "ей", "ов", "ев", "ам", "ям", "ах", "ях", "а", "я", "у", "ю",
+    "е", "ы", "и",
+];
+
+fn digit_ru_word(d: char) -> Option<&'static str> {
+    Some(match d {
+        '0' => "ноль",
+        '1' => "один",
+        '2' => "два",
+        '3' => "три",
+        '4' => "четыре",
+        '5' => "пять",
+        '6' => "шесть",
+        '7' => "семь",
+        '8' => "восемь",
+        '9' => "девять",
+        _ => return None,
+    })
+}
+
 fn read_latin(word: &str, english: bool) -> String {
     let lower = word.to_ascii_lowercase();
     let bytes = lower.as_bytes();
@@ -164,6 +185,24 @@ fn read_latin(word: &str, english: bool) -> String {
     let mut i = 0;
     while i < bytes.len() {
         let rest = &lower[i..];
+        // Фонетические английские диграфы (только в английском варианте чтения)
+        if english {
+            if rest.starts_with("ou") {
+                out.push_str("ау");
+                i += 2;
+                continue;
+            }
+            if rest.starts_with("ea") {
+                out.push('е');
+                i += 2;
+                continue;
+            }
+            if rest.starts_with("ai") {
+                out.push_str("эй");
+                i += 2;
+                continue;
+            }
+        }
         if let Some(&(lat, cyr)) = DIGRAPHS.iter().find(|&&(lat, _)| rest.starts_with(lat)) {
             out.push_str(cyr);
             i += lat.len();
@@ -171,7 +210,12 @@ fn read_latin(word: &str, english: bool) -> String {
         }
         let ch = bytes[i] as char;
         let nxt = bytes.get(i + 1).map(|&b| b as char);
-        if english && ch == 'j' {
+        // Немая 'e' в конце английского слова длиной >= 4 (ClickHouse -> кликхаус, Space -> спейс)
+        if english && ch == 'e' && nxt.is_none() && bytes.len() >= 4 {
+            i += 1;
+            continue;
+        }
+        if english && (ch == 'j' || (ch == 'g' && matches!(nxt, Some('e' | 'i' | 'y')))) {
             out.push_str("дж");
         } else if english && ch == 'c' && matches!(nxt, Some('e' | 'i' | 'y')) {
             out.push('с');
@@ -188,11 +232,38 @@ fn read_latin(word: &str, english: bool) -> String {
 }
 
 fn word_variants(word: &str) -> Vec<String> {
+    if word.chars().all(|c| c.is_ascii_digit()) {
+        let mut found = vec![word.to_string()];
+        if word.len() == 1 {
+            if let Some(ch) = word.chars().next() {
+                if let Some(ru) = digit_ru_word(ch) {
+                    found.push(ru.to_string());
+                }
+            }
+        }
+        return found;
+    }
     if !has_latin(word) {
         return vec![fold_ru(word)];
     }
     let mut found = vec![read_latin(word, false), read_latin(word, true)];
-    if is_acronym(word) {
+    // Для CamelCase слов вида OpenSearch / ClickHouse / SmartBeat добавляем вариант раздельного чтения
+    let camel_parts = split_camel_case(word);
+    if camel_parts.len() > 1 {
+        let joined_en: String = camel_parts
+            .iter()
+            .map(|p| read_latin(p, true))
+            .collect::<Vec<_>>()
+            .join("");
+        let spaced_en: String = camel_parts
+            .iter()
+            .map(|p| read_latin(p, true))
+            .collect::<Vec<_>>()
+            .join(" ");
+        found.push(joined_en);
+        found.push(spaced_en);
+    }
+    if is_acronym(word) || (word.chars().count() == 1 && word.chars().all(|c| c.is_ascii_uppercase())) {
         let spelled: Vec<&str> = word
             .to_ascii_lowercase()
             .chars()
@@ -212,26 +283,60 @@ fn word_variants(word: &str) -> Vec<String> {
     dedup
 }
 
+fn split_camel_case(word: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = word.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        let is_boundary = idx > 0
+            && ch.is_ascii_uppercase()
+            && (chars[idx - 1].is_ascii_lowercase()
+                || (idx + 1 < chars.len() && chars[idx + 1].is_ascii_lowercase()));
+        if is_boundary && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+    parts
+}
+
 fn split_alpha_runs(term: &str) -> Vec<String> {
+    #[derive(PartialEq, Eq, Clone, Copy)]
+    enum RunKind {
+        Latin,
+        Cyrillic,
+        Digit,
+    }
     let mut words = Vec::new();
     let mut cur = String::new();
-    let mut cur_latin: Option<bool> = None;
+    let mut cur_kind: Option<RunKind> = None;
     for ch in term.chars() {
-        if ch.is_ascii_alphabetic() {
-            if cur_latin == Some(false) && !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
-            }
-            cur.push(ch);
-            cur_latin = Some(true);
+        let kind = if ch.is_ascii_alphabetic() {
+            Some(RunKind::Latin)
+        } else if ch.is_ascii_digit() {
+            Some(RunKind::Digit)
         } else if ch.is_alphabetic() {
-            if cur_latin == Some(true) && !cur.is_empty() {
-                words.push(std::mem::take(&mut cur));
+            Some(RunKind::Cyrillic)
+        } else {
+            None
+        };
+        match kind {
+            Some(k) => {
+                if cur_kind.is_some() && cur_kind != Some(k) && !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+                cur.push(ch);
+                cur_kind = Some(k);
             }
-            cur.push(ch);
-            cur_latin = Some(false);
-        } else if !cur.is_empty() {
-            words.push(std::mem::take(&mut cur));
-            cur_latin = None;
+            None => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                    cur_kind = None;
+                }
+            }
         }
     }
     if !cur.is_empty() {
@@ -275,7 +380,7 @@ pub fn build_translit_rules(hotwords_raw: &str) -> Vec<TranslitRule> {
     let mut seen: HashSet<Vec<String>> = HashSet::new();
 
     for term in terms {
-        if !has_latin(&term) || term.chars().any(|c| c.is_ascii_digit()) {
+        if !has_latin(&term) {
             continue;
         }
         let words = split_alpha_runs(&term);
@@ -327,6 +432,41 @@ pub fn build_translit_rules(hotwords_raw: &str) -> Vec<TranslitRule> {
     rules
 }
 
+/// Сравнение токена с правилом с учётом русских падежных окончаний для основы >= 4 символов
+/// («гитлаб» -> «гитлабе»/«гитлабом», «джира» -> «джире»/«джиру», «кликхаус» -> «кликхаусу»).
+fn token_matches_rule(word: &str, rule_tok: &str, allow_inflection: bool) -> bool {
+    if word == rule_tok {
+        return true;
+    }
+    if !allow_inflection {
+        return false;
+    }
+    let rule_chars = rule_tok.chars().count();
+    if rule_chars < 4 {
+        return false;
+    }
+    // 1. Прямое добавление падежного окончания: «гитлаб» + «е» / «ом»
+    if let Some(suffix) = word.strip_prefix(rule_tok) {
+        if CASE_ENDINGS.contains(&suffix) {
+            return true;
+        }
+    }
+    // 2. Замена конечной гласной основы: «джира» -> «джир» + «е» / «у» / «ой»
+    if let Some(last_ch) = rule_tok.chars().last() {
+        if matches!(last_ch, 'а' | 'я' | 'о' | 'е' | 'ы' | 'и') {
+            let stem = &rule_tok[..rule_tok.len() - last_ch.len_utf8()];
+            if stem.chars().count() >= 3 {
+                if let Some(suffix) = word.strip_prefix(stem) {
+                    if CASE_ENDINGS.contains(&suffix) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Применить правила обратной транслитерации к строке (целыми словами, сохраняя пунктуацию).
 pub fn apply_rules_to_text(text: &str, rules: &[TranslitRule]) -> (String, usize) {
     if rules.is_empty() || text.is_empty() {
@@ -356,11 +496,12 @@ pub fn apply_rules_to_text(text: &str, rules: &[TranslitRule]) -> (String, usize
             // Внутри многословной фразы между словами не должно быть знаков препинания
             let mut ok = true;
             for k in 0..n {
-                if stripped[i + k].1 != rule.from_tokens[k] {
+                let is_last = k + 1 == n;
+                if !token_matches_rule(&stripped[i + k].1, &rule.from_tokens[k], is_last) {
                     ok = false;
                     break;
                 }
-                if k + 1 < n && (!stripped[i + k].2.is_empty() || !stripped[i + k + 1].0.is_empty())
+                if !is_last && (!stripped[i + k].2.is_empty() || !stripped[i + k + 1].0.is_empty())
                 {
                     ok = false;
                     break;
@@ -409,28 +550,90 @@ fn split_word_punct(word: &str) -> (&str, String, &str) {
     (&word[..start], fold_ru(&word[start..end]), &word[end..])
 }
 
-/// Применить обратную транслитерацию к списку `RawSegment` на месте.
-pub fn apply_hotwords_translit(segs: &mut [RawSegment], hotwords_raw: &str) -> usize {
-    let rules = build_translit_rules(hotwords_raw);
+/// Применить правила к пословным таймкодам (схлопывая многословные совпадения в один токен
+/// с объединённым интервалом `[first.start, last.end]`, чтобы последующая пересборка текста не теряла замены).
+fn apply_rules_to_words(words: &mut Vec<meet_core::WordTiming>, rules: &[TranslitRule]) -> usize {
+    if rules.is_empty() || words.is_empty() {
+        return 0;
+    }
+    let stripped: Vec<(String, String, String)> = words
+        .iter()
+        .map(|w| {
+            let (l, core, t) = split_word_punct(w.text.trim());
+            (l.to_string(), core, t.to_string())
+        })
+        .collect();
+
+    let mut out = Vec::with_capacity(words.len());
+    let mut i = 0;
+    let mut replacements = 0usize;
+    while i < words.len() {
+        let mut matched = false;
+        for rule in rules {
+            let n = rule.from_tokens.len();
+            if i + n > words.len() {
+                continue;
+            }
+            let mut ok = true;
+            for k in 0..n {
+                let is_last = k + 1 == n;
+                if !token_matches_rule(&stripped[i + k].1, &rule.from_tokens[k], is_last) {
+                    ok = false;
+                    break;
+                }
+                if !is_last
+                    && (!stripped[i + k].2.is_empty() || !stripped[i + k + 1].0.is_empty())
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let lead = &stripped[i].0;
+                let trail = &stripped[i + n - 1].2;
+                out.push(meet_core::WordTiming {
+                    start: words[i].start,
+                    end: words[i + n - 1].end.max(words[i].start),
+                    text: format!(" {lead}{}{trail}", rule.to),
+                });
+                i += n;
+                replacements += 1;
+                matched = true;
+                break;
+            }
+        }
+        if !matched {
+            out.push(words[i].clone());
+            i += 1;
+        }
+    }
+    if replacements > 0 {
+        *words = out;
+    }
+    replacements
+}
+
+/// Применить заранее построенные правила к списку `RawSegment` (и к `text`, и к многословным `words`).
+pub fn apply_rules_to_raw_segments(segs: &mut [RawSegment], rules: &[TranslitRule]) -> usize {
     if rules.is_empty() {
         return 0;
     }
     let mut total = 0usize;
     for seg in segs {
-        let (new_text, n) = apply_rules_to_text(&seg.text, &rules);
+        let (new_text, n) = apply_rules_to_text(&seg.text, rules);
         if n > 0 {
             seg.text = new_text;
             total += n;
-            // Обновляем одиночные совпадения и в пословных таймкодах
-            for w in &mut seg.words {
-                let (wt, wn) = apply_rules_to_text(w.text.trim(), &rules);
-                if wn > 0 {
-                    w.text = format!(" {wt}");
-                }
-            }
+            apply_rules_to_words(&mut seg.words, rules);
         }
     }
     total
+}
+
+/// Применить обратную транслитерацию к списку `RawSegment` на месте.
+pub fn apply_hotwords_translit(segs: &mut [RawSegment], hotwords_raw: &str) -> usize {
+    let rules = build_translit_rules(hotwords_raw);
+    apply_rules_to_raw_segments(segs, &rules)
 }
 
 #[cfg(test)]
@@ -457,5 +660,39 @@ mod tests {
         let (res, n) = apply_rules_to_text("Сделали эй пи ай для смарт монитор.", &rules);
         assert_eq!(n, 2);
         assert_eq!(res, "Сделали API для Smart Monitor.");
+    }
+
+    #[test]
+    fn restores_inflected_terms_camel_case_digits_and_multiword_words() {
+        let rules = build_translit_rules("Jira\nGitLab\nClickHouse\nOpenSearch\nS3\nSmart Monitor\n");
+        let (res, n) = apply_rules_to_text(
+            "Завели тикет в джире, запушили в гитлабе, залили в кликхаусу и опенсерче из эс три.",
+            &rules,
+        );
+        assert_eq!(n, 5);
+        assert_eq!(
+            res,
+            "Завели тикет в Jira, запушили в GitLab, залили в ClickHouse и OpenSearch из S3."
+        );
+
+        // Проверяем, что многословная замена обновляет и `seg.words` со схлопыванием таймкодов!
+        let mut segs = vec![RawSegment {
+            start: 1.0,
+            end: 3.0,
+            text: "Открыли смарт монитор.".into(),
+            words: vec![
+                meet_core::WordTiming { start: 1.0, end: 1.5, text: " Открыли".into() },
+                meet_core::WordTiming { start: 1.6, end: 2.2, text: " смарт".into() },
+                meet_core::WordTiming { start: 2.2, end: 2.9, text: " монитор.".into() },
+            ],
+            track: "sys".into(),
+            avg_confidence: 0.95,
+        }];
+        let applied = apply_rules_to_raw_segments(&mut segs, &rules);
+        assert_eq!(applied, 1);
+        assert_eq!(segs[0].words.len(), 2);
+        assert_eq!(segs[0].words[1].text.trim(), "Smart Monitor.");
+        assert!((segs[0].words[1].start - 1.6).abs() < 1e-6);
+        assert!((segs[0].words[1].end - 2.9).abs() < 1e-6);
     }
 }

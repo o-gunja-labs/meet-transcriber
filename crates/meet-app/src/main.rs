@@ -17,7 +17,7 @@ use meet_store::Store;
 use recorder::RecorderManager;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
-use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 #[cfg(target_os = "macos")]
 use tauri::menu::Submenu;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -410,41 +410,113 @@ fn create_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()
     Ok(())
 }
 
-fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+/// Собрать контекстное меню трея под текущее состояние записи и автозаписи.
+/// Действия «Начать запись» (`start_record`) и «Остановить запись» (`stop_record`)
+/// разделены по ID, чтобы клик по устаревшему пункту никогда не начал новую запись случайно.
+pub(crate) fn build_tray_menu(
+    app: &tauri::AppHandle,
+    recording: bool,
+    temporary: bool,
+    auto_record: bool,
+) -> tauri::Result<Menu<tauri::Wry>> {
+    let status_text = if recording && temporary {
+        "Идёт временная запись"
+    } else if recording {
+        "Идёт запись"
+    } else {
+        "Запись не идёт"
+    };
+    let status = MenuItem::with_id(app, "status_label", status_text, false, None::<&str>)?;
+    let sep_top = PredefinedMenuItem::separator(app)?;
     let open = MenuItem::with_id(app, "open", "Открыть Meet", true, None::<&str>)?;
     let open_hud = MenuItem::with_id(app, "open_hud", "Живой ассистент (HUD)", true, None::<&str>)?;
-    let toggle_rec = MenuItem::with_id(
-        app,
-        "toggle_record",
-        "Начать / остановить запись",
-        true,
-        None::<&str>,
-    )?;
-    let temp_rec = MenuItem::with_id(
-        app,
-        "temp_record",
-        "Временная встреча (без сохранения)",
-        true,
-        None::<&str>,
-    )?;
-    let toggle_auto = MenuItem::with_id(
+    let toggle_auto = CheckMenuItem::with_id(
         app,
         "toggle_auto_record",
-        "Переключить автозапись звонков",
+        "Автозапись звонков",
         true,
+        auto_record,
         None::<&str>,
     )?;
-    let sep = PredefinedMenuItem::separator(app)?;
+    let sep_bottom = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let menu = Menu::with_items(
-        app,
-        &[&open, &open_hud, &toggle_rec, &temp_rec, &toggle_auto, &sep, &quit],
-    )?;
+
+    if recording {
+        let stop_rec = MenuItem::with_id(app, "stop_record", "Остановить запись", true, None::<&str>)?;
+        if temporary {
+            let keep_temp = MenuItem::with_id(
+                app,
+                "keep_temp",
+                "Сохранить временную встречу",
+                true,
+                None::<&str>,
+            )?;
+            Menu::with_items(
+                app,
+                &[
+                    &status,
+                    &sep_top,
+                    &open,
+                    &open_hud,
+                    &stop_rec,
+                    &keep_temp,
+                    &toggle_auto,
+                    &sep_bottom,
+                    &quit,
+                ],
+            )
+        } else {
+            Menu::with_items(
+                app,
+                &[
+                    &status,
+                    &sep_top,
+                    &open,
+                    &open_hud,
+                    &stop_rec,
+                    &toggle_auto,
+                    &sep_bottom,
+                    &quit,
+                ],
+            )
+        }
+    } else {
+        let start_rec = MenuItem::with_id(app, "start_record", "Начать запись", true, None::<&str>)?;
+        let temp_rec = MenuItem::with_id(
+            app,
+            "temp_record",
+            "Временная встреча (без сохранения)",
+            true,
+            None::<&str>,
+        )?;
+        Menu::with_items(
+            app,
+            &[
+                &status,
+                &sep_top,
+                &open,
+                &open_hud,
+                &start_rec,
+                &temp_rec,
+                &toggle_auto,
+                &sep_bottom,
+                &quit,
+            ],
+        )
+    }
+}
+
+fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
+    let auto_enabled = app
+        .try_state::<AppState>()
+        .map(|st| st.settings.read().unwrap().auto_record.enabled)
+        .unwrap_or(true);
+    let menu = build_tray_menu(app, false, false, auto_enabled)?;
 
     let mut tray = TrayIconBuilder::with_id("main-tray")
         .menu(&menu)
         .show_menu_on_left_click(false)
-        .tooltip("Meet")
+        .tooltip("Meet — запись не идёт")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => windows::show_main_window(app),
             "open_hud" => {
@@ -453,13 +525,19 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     let _ = windows::open_live_hud(&handle);
                 });
             }
-            "toggle_record" => {
+            "start_record" => {
+                let recorder = app.state::<AppState>().recorder.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if !recorder.is_recording() {
+                        let _ = recorder.start_recording(None, false);
+                    }
+                });
+            }
+            "stop_record" => {
                 let recorder = app.state::<AppState>().recorder.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if recorder.is_recording() {
                         let _ = recorder.stop_recording(false);
-                    } else {
-                        let _ = recorder.start_recording(None, false);
                     }
                 });
             }
@@ -470,6 +548,14 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                     if !recorder.is_recording() {
                         let _ = recorder.start_recording(Some("Временная встреча".into()), true);
                         let _ = windows::open_live_hud(&handle);
+                    }
+                });
+            }
+            "keep_temp" => {
+                let recorder = app.state::<AppState>().recorder.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if recorder.is_recording() {
+                        let _ = recorder.keep_temporary_recording();
                     }
                 });
             }
@@ -503,7 +589,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-idle-32.png")) {
+    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-idle-64.png")) {
         tray = tray.icon(icon);
     } else if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);

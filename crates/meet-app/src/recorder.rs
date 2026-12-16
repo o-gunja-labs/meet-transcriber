@@ -181,6 +181,7 @@ impl RecorderManager {
         }
         let ws = self.watcher_snapshot();
         self.emit_event("watcher:state", &ws);
+        self.sync_tray();
     }
 
     pub fn is_recording(&self) -> bool {
@@ -437,7 +438,7 @@ impl RecorderManager {
 
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
-        self.update_tray_tooltip(true);
+        self.sync_tray();
         Ok(snap)
     }
 
@@ -479,8 +480,10 @@ impl RecorderManager {
             } else {
                 preset.clone()
             };
-            let Ok(mut engine) = AsrEngine::load(&models_dir, &live_preset, &language)
-                .or_else(|_| AsrEngine::load(&models_dir, meet_ml::models::MODEL_GIGAAM_V4, &language))
+            let Ok(mut engine) = AsrEngine::load_live(&models_dir, &live_preset, &language)
+                .or_else(|_| {
+                    AsrEngine::load_live(&models_dir, meet_ml::models::MODEL_GIGAAM_V4, &language)
+                })
             else {
                 info!("Живая расшифровка пропущена: базовые модели ONNX ещё не скачаны");
                 return;
@@ -489,34 +492,43 @@ impl RecorderManager {
             let mut voice_tracker =
                 meet_ml::live_voices::LiveVoiceTracker::load(&models_dir, &voices_dir, voice_threshold);
             let mut recent_sys: Vec<(f64, f64, String)> = Vec::new();
-            let has_hotwords = !hotwords_raw.trim().is_empty();
+            let translit_rules = if hotwords_raw.trim().is_empty() {
+                Vec::new()
+            } else {
+                meet_ml::translit::build_translit_rules(&hotwords_raw)
+            };
 
-            let mut sys_buf = LiveTrackBuffer::new();
-            let mut mic_buf = LiveTrackBuffer::new();
+            let mut sys_src = LiveTrackSource::new(&models_dir);
+            let mut mic_src = LiveTrackSource::new(&models_dir);
 
             while !stop.load(Ordering::Relaxed) {
-                // Опрашиваем кольцевой буфер каждые 250 мс и режем окна адаптивно по паузам речи
-                for _ in 0..5 {
+                // Опрашиваем кольцевой буфер каждые 150 мс: потоковый Silero VAD выдаёт
+                // чистую реплику сразу по окончании паузы (~0.42 с, итоговый отклик 1–2.5 с).
+                for _ in 0..3 {
                     if stop.load(Ordering::Relaxed) {
                         return;
                     }
                     thread::sleep(Duration::from_millis(50));
                 }
 
-                sys_buf.pull(&pcm_tap.sys);
-                mic_buf.pull(&pcm_tap.mic);
+                sys_src.pull(&pcm_tap.sys);
+                mic_src.pull(&pcm_tap.mic);
 
                 let mut fresh = Vec::new();
                 let mut relabels: Vec<(String, String)> = Vec::new();
 
                 // В живом HUD всегда используем быстрый greedy_search (hotwords = None)
-                while let Some((sys_chunk, sys_offset)) = sys_buf.take_ready_chunk() {
-                    let mut raws = engine.transcribe_live_chunk(&sys_chunk, sys_offset, "sys", None);
+                while let Some((sys_chunk, sys_offset, from_vad)) = sys_src.take_ready_chunk() {
+                    let mut raws = if from_vad {
+                        engine.transcribe_live_utterance(&sys_chunk, sys_offset, "sys")
+                    } else {
+                        engine.transcribe_live_chunk(&sys_chunk, sys_offset, "sys", None)
+                    };
                     if raws.is_empty() {
                         continue;
                     }
-                    if has_hotwords {
-                        meet_ml::translit::apply_hotwords_translit(&mut raws, &hotwords_raw);
+                    if !translit_rules.is_empty() {
+                        meet_ml::translit::apply_rules_to_raw_segments(&mut raws, &translit_rules);
                     }
                     let speaker = if let Some(ref mut vt) = voice_tracker {
                         let (name, rel) = vt.identify_sys_chunk(&sys_chunk);
@@ -546,17 +558,23 @@ impl RecorderManager {
                         });
                     }
                 }
-                while let Some((mic_chunk, mic_offset)) = mic_buf.take_ready_chunk() {
-                    // Отсекаем тихий фоновый шум комнаты, чтобы при молчании не приписывать шум владельцу
-                    if frame_rms(&mic_chunk) < 0.008 {
+                while let Some((mic_chunk, mic_offset, from_vad)) = mic_src.take_ready_chunk() {
+                    // В режиме Silero VAD отсекаем только ультратихий шум/наводку (< 0.004);
+                    // в fallback-режиме (окно с тишиной) — прежний порог 0.008.
+                    let rms_floor = if from_vad { 0.004 } else { 0.008 };
+                    if frame_rms(&mic_chunk) < rms_floor {
                         continue;
                     }
-                    let mut raws = engine.transcribe_live_chunk(&mic_chunk, mic_offset, "mic", None);
+                    let mut raws = if from_vad {
+                        engine.transcribe_live_utterance(&mic_chunk, mic_offset, "mic")
+                    } else {
+                        engine.transcribe_live_chunk(&mic_chunk, mic_offset, "mic", None)
+                    };
                     if raws.is_empty() {
                         continue;
                     }
-                    if has_hotwords {
-                        meet_ml::translit::apply_hotwords_translit(&mut raws, &hotwords_raw);
+                    if !translit_rules.is_empty() {
+                        meet_ml::translit::apply_rules_to_raw_segments(&mut raws, &translit_rules);
                     }
                     let mic_speaker = if let Some(ref vt) = voice_tracker {
                         vt.identify_mic_chunk(&mic_chunk, &owner_name)
@@ -662,6 +680,7 @@ impl RecorderManager {
         let snap = self.snapshot();
         self.emit_event("recording:state", &snap);
         self.emit_event("live:chat_updated", &true);
+        self.sync_tray();
         Ok(snap)
     }
 
@@ -691,7 +710,7 @@ impl RecorderManager {
 
         let finished = session.stop(discard).map_err(|e| e.to_string())?;
         self.emit_event("recording:state", &RecordingSnapshot::default());
-        self.update_tray_tooltip(false);
+        self.sync_tray();
 
         if !finished.discarded {
             if let Err(e) = self.store.reindex_id(&finished.id) {
@@ -780,29 +799,41 @@ impl RecorderManager {
         }
     }
 
-    fn update_tray_tooltip(&self, recording: bool) {
+    pub fn sync_tray(&self) {
         let app = self.app.lock().ok().and_then(|g| g.clone());
         let Some(app) = app else {
             return;
         };
-        let tip = if recording {
+        let snap = self.snapshot();
+        let recording = snap.active;
+        let temporary = snap.temporary;
+        let auto_record = self
+            .settings
+            .read()
+            .map(|s| s.auto_record.enabled)
+            .unwrap_or(true);
+        let tip = if recording && temporary {
+            "Meet — идёт временная запись"
+        } else if recording {
             "Meet — идёт запись"
         } else {
-            "Meet"
+            "Meet — запись не идёт"
         };
-        // Выполняем на фоновом потоке, чтобы вызов `tray.set_tooltip` / `set_icon` (который в Tauri 2
-        // синхронно ждёт main thread через run_on_main_thread + rx.recv) никогда не мог
-        // привести к deadlock, даже если кто-то позовёт метод с главного потока.
+        // Выполняем на фоновом потоке, чтобы вызовы `tray.set_tooltip` / `set_icon` / `set_menu`
+        // (в Tauri 2 они синхронно ждут main thread) никогда не приводили к deadlock.
         thread::spawn(move || {
             if let Some(tray) = app.tray_by_id("main-tray") {
                 let _ = tray.set_tooltip(Some(tip));
                 let icon_bytes: &[u8] = if recording {
-                    include_bytes!("../icons/tray-recording-32.png")
+                    include_bytes!("../icons/tray-recording-64.png")
                 } else {
-                    include_bytes!("../icons/tray-idle-32.png")
+                    include_bytes!("../icons/tray-idle-64.png")
                 };
                 if let Ok(img) = tauri::image::Image::from_bytes(icon_bytes) {
                     let _ = tray.set_icon(Some(img));
+                }
+                if let Ok(menu) = crate::build_tray_menu(&app, recording, temporary, auto_record) {
+                    let _ = tray.set_menu(Some(menu));
                 }
                 #[cfg(target_os = "macos")]
                 if !recording {
@@ -833,6 +864,54 @@ const LIVE_SEARCH_TAIL_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 3) / 2; // 
 const LIVE_VALLEY_FRAME_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 120) / 1000; // 120 мс
 const LIVE_VALLEY_STEP_SAMPLES: usize = (LIVE_SAMPLE_RATE as usize * 30) / 1000; // 30 мс
 const LIVE_VALLEY_RATIO: f32 = 0.35;
+
+enum LiveTrackSource {
+    Vad {
+        stream: meet_ml::asr::LiveVadStream,
+        ring_cursor: u64,
+    },
+    Fallback(LiveTrackBuffer),
+}
+
+impl LiveTrackSource {
+    fn new(models_dir: &std::path::Path) -> Self {
+        match meet_ml::asr::LiveVadStream::new(models_dir) {
+            Ok(stream) => Self::Vad {
+                stream,
+                ring_cursor: 0,
+            },
+            Err(_) => Self::Fallback(LiveTrackBuffer::new()),
+        }
+    }
+
+    fn pull(&mut self, ring: &meet_audio::PcmRing) {
+        match self {
+            Self::Vad {
+                stream,
+                ring_cursor,
+            } => {
+                let (chunk, next_cursor) = ring.read_since(*ring_cursor);
+                if !chunk.is_empty() {
+                    let chunk_start = next_cursor.saturating_sub(chunk.len() as u64);
+                    stream.push(&chunk, chunk_start);
+                }
+                *ring_cursor = next_cursor;
+            }
+            Self::Fallback(buf) => buf.pull(ring),
+        }
+    }
+
+    fn take_ready_chunk(&mut self) -> Option<(Vec<f32>, f64, bool)> {
+        match self {
+            Self::Vad { stream, .. } => stream
+                .pop_utterance()
+                .map(|(pcm, start_s)| (pcm, start_s, true)),
+            Self::Fallback(buf) => buf
+                .take_ready_chunk()
+                .map(|(pcm, start_s)| (pcm, start_s, false)),
+        }
+    }
+}
 
 struct LiveTrackBuffer {
     ring_cursor: u64,

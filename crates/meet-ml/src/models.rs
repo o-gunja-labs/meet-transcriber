@@ -610,27 +610,44 @@ static PERF_CORES: OnceLock<i32> = OnceLock::new();
 static LOGICAL_CORES: OnceLock<i32> = OnceLock::new();
 static HAS_CUDA: OnceLock<bool> = OnceLock::new();
 
-/// Быстрая проверка наличия драйвера NVIDIA CUDA на Windows/Linux без запуска внешних процессов.
+/// Быстрая проверка реальной доступности CUDA EP на Windows/Linux.
+/// Важно: одного системного `nvcuda.dll` недостаточно — если сборка использует CPU-only
+/// `onnxruntime.dll` (без `onnxruntime_providers_cuda.dll`), sherpa-onnx тихо откатится на CPU,
+/// а ложное `provider = "cuda"` зажмёт CPU-потоки до GPU-лимитов (2–4× замедление).
 pub fn has_cuda_driver() -> bool {
     *HAS_CUDA.get_or_init(|| {
         #[cfg(target_os = "windows")]
         {
             let sys_root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-            Path::new(&sys_root)
+            let has_driver = Path::new(&sys_root)
                 .join("System32")
                 .join("nvcuda.dll")
-                .is_file()
+                .is_file();
+            if !has_driver {
+                return false;
+            }
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("onnxruntime_providers_cuda.dll")))
+                .is_some_and(|p| p.is_file())
         }
         #[cfg(target_os = "linux")]
         {
-            [
+            let has_driver = [
                 "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
                 "/usr/lib/aarch64-linux-gnu/libcuda.so.1",
                 "/usr/lib64/libcuda.so.1",
                 "/usr/lib/libcuda.so.1",
             ]
             .iter()
-            .any(|p| Path::new(p).is_file())
+            .any(|p| Path::new(p).is_file());
+            if !has_driver {
+                return false;
+            }
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("libonnxruntime_providers_cuda.so")))
+                .is_some_and(|p| p.is_file())
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {

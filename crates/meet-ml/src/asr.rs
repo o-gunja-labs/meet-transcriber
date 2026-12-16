@@ -26,12 +26,14 @@ use uuid::Uuid;
 
 const SEGMENT_GAP_S: f64 = 1.5;
 const VAD_PAD_S: f64 = 0.12;
+const RNNT_PREFIX_SILENCE_S: f64 = 0.15;
+const RNNT_PREFIX_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 15) / 100; // 0.15 s
 const RNNT_TAIL_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 4) / 10; // 0.4 s
-const RMS_VALLEY_WIN_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 12) / 100; // 120 ms
+const RMS_VALLEY_WIN_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 20) / 100; // 200 ms
 const RMS_VALLEY_HOP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 2) / 100; // 20 ms
-const OVERLAP_HALF_S: f64 = 0.25; // 0.5 s total overlap fallback
-const HOTWORDS_SCORE_DEFAULT: f32 = 1.5;
-const HOTWORDS_MAX_ACTIVE_PATHS: i32 = 2;
+const OVERLAP_HALF_S: f64 = 0.25; // 0.5 s total overlap
+const HOTWORDS_SCORE_DEFAULT: f32 = 1.2;
+const HOTWORDS_MAX_ACTIVE_PATHS: i32 = 4;
 
 const PHANTOM_PHRASES: &[&str] = &[
     "субтитры создавал",
@@ -91,7 +93,9 @@ pub struct AsrEngine {
     is_whisper: bool,
     supports_hotwords: bool,
     tokens_vocab: HashMap<String, usize>,
+    model_threads_override: Option<i32>,
     vad: VoiceActivityDetector,
+    mic_vad: Mutex<Option<VoiceActivityDetector>>,
     recognizer_cache: Mutex<CachedRecognizer>,
 }
 
@@ -105,6 +109,26 @@ impl AsrEngine {
         preset: &str,
         language: &str,
         provider: &str,
+    ) -> Result<Self, AsrError> {
+        Self::load_with_options(models_dir, preset, language, provider, None, None)
+    }
+
+    /// Быстрый загрузчик для живой расшифровки в HUD: выделяет 2–4 потока ONNX на одиночный чанк
+    /// (вместо 1 потока для параллельного батча), ускоряя живой отклик в ~2×.
+    pub fn load_live(models_dir: &Path, preset: &str, language: &str) -> Result<Self, AsrError> {
+        let threads = perf_cores().clamp(2, 4);
+        Self::load_with_options(models_dir, preset, language, "cpu", None, Some(threads))
+    }
+
+    /// Загрузить ASR-движок сразу с начальными `hotwords` (исключает двойную загрузку 248 МБ ONNX
+    /// при холодном старте) и опциональным переопределением числа потоков модели.
+    pub fn load_with_options(
+        models_dir: &Path,
+        preset: &str,
+        language: &str,
+        provider: &str,
+        initial_hotwords: Option<&str>,
+        model_threads_override: Option<i32>,
     ) -> Result<Self, AsrError> {
         let vad_file = model_path(models_dir, MODEL_SILERO_VAD)?;
 
@@ -128,18 +152,61 @@ impl AsrEngine {
             HashMap::new()
         };
 
+        // Если переданы initial_hotwords — сразу готовим временный файл hotwords,
+        // чтобы не загружать 248 МБ ONNX-модель дважды подряд.
+        let mut init_hw_hash = 0u64;
+        let mut init_hw_file: Option<PathBuf> = None;
+        if supports_hotwords {
+            if let Some(raw_hw) = initial_hotwords {
+                let lines = tokenize_hotwords(raw_hw, &tokens_vocab);
+                if !lines.is_empty() {
+                    let content = lines.join("\n");
+                    let hash = fnv1a_64(content.as_bytes()).max(1);
+                    let tmp_path = std::env::temp_dir().join(format!(
+                        "meet-hotwords-{}-{hash:016x}.txt",
+                        Uuid::new_v4().simple()
+                    ));
+                    if fs::write(&tmp_path, content).is_ok() {
+                        init_hw_hash = hash;
+                        init_hw_file = Some(tmp_path);
+                    }
+                }
+            }
+        }
+
         let requested = normalize_provider(provider);
         let (recognizer, active_provider) = if requested != "cpu" {
-            match build_recognizer(models_dir, preset, language, &requested, None) {
+            match build_recognizer(
+                models_dir,
+                preset,
+                language,
+                &requested,
+                init_hw_file.as_deref(),
+                model_threads_override,
+            ) {
                 Ok(rec) => (rec, requested),
                 Err(_) => (
-                    build_recognizer(models_dir, preset, language, "cpu", None)?,
+                    build_recognizer(
+                        models_dir,
+                        preset,
+                        language,
+                        "cpu",
+                        init_hw_file.as_deref(),
+                        model_threads_override,
+                    )?,
                     "cpu".to_string(),
                 ),
             }
         } else {
             (
-                build_recognizer(models_dir, preset, language, "cpu", None)?,
+                build_recognizer(
+                    models_dir,
+                    preset,
+                    language,
+                    "cpu",
+                    init_hw_file.as_deref(),
+                    model_threads_override,
+                )?,
                 "cpu".to_string(),
             )
         };
@@ -152,11 +219,13 @@ impl AsrEngine {
             is_whisper,
             supports_hotwords,
             tokens_vocab,
+            model_threads_override,
             vad,
+            mic_vad: Mutex::new(None),
             recognizer_cache: Mutex::new(CachedRecognizer {
                 recognizer,
-                hotwords_hash: 0,
-                hotwords_temp_file: None,
+                hotwords_hash: init_hw_hash,
+                hotwords_temp_file: init_hw_file,
             }),
         })
     }
@@ -196,17 +265,23 @@ impl AsrEngine {
         if mic_pcm.is_empty() {
             return (self.detect_speech_spans(sys_pcm), Vec::new());
         }
-        // Silero VAD весит 2 МБ и инициализируется за ~15 мс — второй экземпляр для `mic`
-        // позволяет обработать обе дорожки одновременно.
-        if let Ok(vad_file) = model_path(&self.models_dir, MODEL_SILERO_VAD) {
-            if let Ok(mic_vad) = create_silero_vad(&vad_file) {
-                return std::thread::scope(|s| {
-                    let mic_handle = s.spawn(|| run_vad_with(&mic_vad, mic_pcm));
-                    let sys_spans = run_vad_with(&self.vad, sys_pcm);
-                    let mic_spans = mic_handle.join().unwrap_or_default();
-                    (sys_spans, mic_spans)
-                });
+        // Кэшируем второй экземпляр Silero VAD для `mic` (весит 2 МБ),
+        // чтобы не загружать его с диска заново на каждой 2-дорожечной встрече.
+        let mut mic_vad_guard = self.mic_vad.lock().unwrap();
+        if mic_vad_guard.is_none() {
+            if let Ok(vad_file) = model_path(&self.models_dir, MODEL_SILERO_VAD) {
+                if let Ok(v) = create_silero_vad(&vad_file) {
+                    *mic_vad_guard = Some(v);
+                }
             }
+        }
+        if let Some(ref mic_vad) = *mic_vad_guard {
+            return std::thread::scope(|s| {
+                let mic_handle = s.spawn(|| run_vad_with(mic_vad, mic_pcm));
+                let sys_spans = run_vad_with(&self.vad, sys_pcm);
+                let mic_spans = mic_handle.join().unwrap_or_default();
+                (sys_spans, mic_spans)
+            });
         }
         (
             self.detect_speech_spans(sys_pcm),
@@ -287,7 +362,7 @@ impl AsrEngine {
         };
         self.ensure_recognizer_for_hotwords(tokenized_hw.as_deref());
 
-        let mut items: Vec<(String, usize, VadChunk)> = Vec::new();
+        let mut items: Vec<(String, usize, VadChunk<'_>)> = Vec::new();
         for (track_name, pcm, spans) in tracks {
             if pcm.is_empty() || spans.is_empty() {
                 continue;
@@ -306,7 +381,11 @@ impl AsrEngine {
         let recognizer = &cache.recognizer;
 
         let default_workers = if self.is_whisper {
-            1
+            if self.provider == "cpu" && perf_cores() >= 6 {
+                2
+            } else {
+                1
+            }
         } else if self.provider == "cuda" {
             // На NVIDIA GPU держим 2 параллельных потока декодирования без всплесков VRAM
             2
@@ -315,15 +394,15 @@ impl AsrEngine {
             let cap = ((logical_cores() as usize) * 3 / 4).clamp(2, 8);
             cap.min((perf_cores() as usize).max(4))
         } else {
-            // В greedy оптимально число P-ядер (2..=6): не душим параллельную диаризацию и UI
-            (perf_cores() as usize).clamp(2, 6)
+            // В greedy оптимально число P-ядер (2..=10): ускоряет 8–12-ядерные Mac Pro/Max и Ryzen/Core i9
+            (perf_cores() as usize).clamp(2, 10)
         };
         let env_workers = std::env::var("MEET_ASR_WORKERS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&w| (1..=16).contains(&w));
         let workers = env_workers.unwrap_or(default_workers).min(total);
-        let use_parallel_decode = !self.is_whisper && workers > 1 && total >= 3;
+        let use_parallel_decode = workers > 1 && total >= 3;
 
         let mut results_per_item: Vec<Vec<RawSegment>> = vec![Vec::new(); total];
 
@@ -432,6 +511,7 @@ impl AsrEngine {
                 &self.language,
                 &self.provider,
                 None,
+                self.model_threads_override,
             ) {
                 if let Some(old) = cache.hotwords_temp_file.take() {
                     let _ = fs::remove_file(old);
@@ -457,6 +537,7 @@ impl AsrEngine {
             &self.language,
             &self.provider,
             Some(&tmp_path),
+            self.model_threads_override,
         ) {
             Ok(rec) => {
                 if let Some(old) = cache.hotwords_temp_file.replace(tmp_path) {
@@ -497,15 +578,136 @@ impl AsrEngine {
         }
         raw
     }
+    /// Быстрое распознавание уже выделенного потоковым Silero VAD речевого сегмента
+    /// в Live HUD (без повторного прогона VAD и без лишних аллокаций).
+    pub fn transcribe_live_utterance(
+        &self,
+        pcm_16k: &[f32],
+        start_s: f64,
+        track: &str,
+    ) -> Vec<RawSegment> {
+        if pcm_16k.len() < 2400 {
+            return Vec::new();
+        }
+        let end_s = start_s + pcm_16k.len() as f64 / TARGET_SAMPLE_RATE as f64;
+        let chunk = VadChunk {
+            start: start_s,
+            end: end_s,
+            samples: pcm_16k,
+            keep_from: None,
+            keep_until: None,
+        };
+        let cache = self.recognizer_cache.lock().unwrap();
+        let mut padded_buf = Vec::new();
+        decode_single_chunk(
+            &cache.recognizer,
+            &chunk,
+            self.is_whisper,
+            track,
+            &mut padded_buf,
+        )
+    }
+}
+
+/// Создать потоковый Silero VAD v5 для живой расшифровки в HUD (отклик 1.0–2.5 с, лимит 8 с).
+pub fn create_live_vad(models_dir: &Path) -> Result<VoiceActivityDetector, AsrError> {
+    let vad_file = model_path(models_dir, MODEL_SILERO_VAD)?;
+    let vad_cfg = VadModelConfig {
+        silero_vad: SileroVadModelConfig {
+            model: Some(vad_file.to_string_lossy().into_owned()),
+            threshold: 0.42,
+            min_silence_duration: 0.42,
+            min_speech_duration: 0.18,
+            window_size: 512,
+            max_speech_duration: 8.0,
+        },
+        sample_rate: TARGET_SAMPLE_RATE as i32,
+        num_threads: 1,
+        provider: Some("cpu".to_string()),
+        ..Default::default()
+    };
+    VoiceActivityDetector::create(&vad_cfg, 30.0)
+        .ok_or_else(|| AsrError::Init("Silero Live VAD".into()))
+}
+
+/// Потоковый детектор реплик на базе Silero VAD v5 для Live HUD.
+/// Накапливает произвольные порции 16 кГц PCM, подаёт их в Silero VAD окнами по 512 сэмплов (32 мс)
+/// и выдаёт чистые речевые реплики `(samples, start_s)` сразу по окончании паузы (~0.42 с).
+pub struct LiveVadStream {
+    vad: VoiceActivityDetector,
+    pending: Vec<f32>,
+    base_sample: u64,
+    fed_samples: u64,
+    initialized: bool,
+}
+
+impl LiveVadStream {
+    pub fn new(models_dir: &Path) -> Result<Self, AsrError> {
+        let vad = create_live_vad(models_dir)?;
+        Ok(Self {
+            vad,
+            pending: Vec::with_capacity(4096),
+            base_sample: 0,
+            fed_samples: 0,
+            initialized: false,
+        })
+    }
+
+    pub fn push(&mut self, chunk: &[f32], chunk_start_sample: u64) {
+        if chunk.is_empty() {
+            return;
+        }
+        if !self.initialized {
+            self.base_sample = chunk_start_sample;
+            self.fed_samples = 0;
+            self.initialized = true;
+        } else {
+            let expected = self.base_sample + self.fed_samples + self.pending.len() as u64;
+            if chunk_start_sample > expected {
+                // Кольцевой буфер успел перезаписать старые сэмплы — сбрасываем VAD на новую позицию
+                self.vad.reset();
+                self.pending.clear();
+                self.base_sample = chunk_start_sample;
+                self.fed_samples = 0;
+            }
+        }
+        self.pending.extend_from_slice(chunk);
+        const WIN: usize = 512;
+        let full = (self.pending.len() / WIN) * WIN;
+        if full > 0 {
+            for frame in self.pending[..full].as_chunks::<WIN>().0 {
+                self.vad.accept_waveform(frame);
+            }
+            self.pending.drain(..full);
+            self.fed_samples += full as u64;
+        }
+    }
+
+    pub fn pop_utterance(&mut self) -> Option<(Vec<f32>, f64)> {
+        while !self.vad.is_empty() {
+            let item = self.vad.front().map(|seg| {
+                let start_sample = self.base_sample + seg.start().max(0) as u64;
+                let start_s = start_sample as f64 / TARGET_SAMPLE_RATE as f64;
+                (seg.samples().to_vec(), start_s)
+            });
+            self.vad.pop();
+            if let Some(pair) = item {
+                if !pair.0.is_empty() {
+                    return Some(pair);
+                }
+            }
+        }
+        None
+    }
 }
 
 fn create_silero_vad(vad_file: &Path) -> Result<VoiceActivityDetector, AsrError> {
     let vad_cfg = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(vad_file.to_string_lossy().into_owned()),
-            threshold: 0.45,
-            min_silence_duration: 0.4,
-            min_speech_duration: 0.25,
+            threshold: 0.38,
+            min_silence_duration: 0.28,
+            min_speech_duration: 0.15,
             window_size: 512,
             // Позволяем длинной речи доходить до нашего RMS-valley сплиттера
             // вместо слепого разреза на 20 с посреди слова.
@@ -559,39 +761,63 @@ fn run_vad_with(vad: &VoiceActivityDetector, samples: &[f32]) -> Vec<(f64, f64)>
 
 fn decode_single_chunk(
     recognizer: &OfflineRecognizer,
-    chunk: &VadChunk,
+    chunk: &VadChunk<'_>,
     is_whisper: bool,
     track: &str,
     padded_buf: &mut Vec<f32>,
 ) -> Vec<RawSegment> {
     let stream = recognizer.create_stream();
-    if !is_whisper {
-        // Дописываем 0.4 с тишины в хвост для RNN-T, чтобы не обрезались финальные слоги и знаки препинания.
+    let prefix_shift_s = if !is_whisper {
+        // Добавляем 0.15 с префиксной тишины (чтобы Conformer/RNN-T не съедал первую согласную)
+        // и 0.4 с тишины в хвост (чтобы не обрезались финальные слоги и пунктуация).
         padded_buf.clear();
-        padded_buf.reserve(chunk.samples.len() + RNNT_TAIL_SILENCE_SAMPLES);
-        padded_buf.extend_from_slice(&chunk.samples);
-        padded_buf.resize(chunk.samples.len() + RNNT_TAIL_SILENCE_SAMPLES, 0.0);
+        let total_len =
+            RNNT_PREFIX_SILENCE_SAMPLES + chunk.samples.len() + RNNT_TAIL_SILENCE_SAMPLES;
+        padded_buf.reserve(total_len);
+        padded_buf.resize(RNNT_PREFIX_SILENCE_SAMPLES, 0.0);
+        padded_buf.extend_from_slice(chunk.samples);
+        padded_buf.resize(total_len, 0.0);
         stream.accept_waveform(TARGET_SAMPLE_RATE as i32, padded_buf);
+        RNNT_PREFIX_SILENCE_S
     } else {
-        stream.accept_waveform(TARGET_SAMPLE_RATE as i32, &chunk.samples);
-    }
+        stream.accept_waveform(TARGET_SAMPLE_RATE as i32, chunk.samples);
+        0.0
+    };
     recognizer.decode(&stream);
 
     let Some(res) = stream.get_result() else {
         return Vec::new();
     };
     let text = res.text.trim().to_string();
-    let avg_conf = if res.ys_log_probs.is_empty() {
+    let has_log_probs = !res.ys_log_probs.is_empty();
+    let avg_conf = if !has_log_probs {
         1.0
     } else {
         let mean: f32 = res.ys_log_probs.iter().sum::<f32>() / res.ys_log_probs.len() as f32;
         mean.exp()
     };
-    if text.is_empty() || is_hallucination(&text, avg_conf, chunk.end - chunk.start) {
+    let dur = chunk.end - chunk.start;
+    // В modified_beam_search sherpa-onnx не заполняет ys_log_probs (avg_conf == 1.0):
+    // защищаемся от коротких шумовых фантомов по RMS самого фрагмента.
+    if !has_log_probs && dur < 0.5 && text.split_whitespace().count() <= 1 && !chunk.samples.is_empty()
+    {
+        let energy: f64 = chunk
+            .samples
+            .iter()
+            .map(|&s| (s as f64) * (s as f64))
+            .sum();
+        let rms = (energy / chunk.samples.len() as f64).sqrt();
+        if rms < 0.012 {
+            return Vec::new();
+        }
+    }
+    if text.is_empty() || is_hallucination(&text, avg_conf, dur) {
         return Vec::new();
     }
     let ts = res.timestamps.as_deref().unwrap_or(&[]);
-    let mut words = tokens_to_words(&res.tokens, ts, chunk.start, chunk.end);
+    let durs = res.durations.as_deref().unwrap_or(&[]);
+    let mut words =
+        tokens_to_words_with_durations(&res.tokens, ts, durs, chunk.start, chunk.end, prefix_shift_s);
     let had_words = !words.is_empty();
     if chunk.keep_from.is_some() || chunk.keep_until.is_some() {
         let lo = chunk.keep_from.unwrap_or(f64::NEG_INFINITY);
@@ -646,9 +872,11 @@ fn build_recognizer(
     language: &str,
     provider: &str,
     hotwords_file: Option<&Path>,
+    threads_override: Option<i32>,
 ) -> Result<OfflineRecognizer, AsrError> {
     let model_id = preset_model_id(preset);
     let prov = Some(provider.to_string());
+    let default_single_threads = threads_override.unwrap_or(1);
 
     match model_id {
         MODEL_WHISPER_TURBO_RU
@@ -679,6 +907,13 @@ fn build_recognizer(
             } else {
                 -1
             };
+            let whisper_threads = threads_override.unwrap_or_else(|| {
+                if provider == "cpu" && perf_cores() >= 6 {
+                    (perf_cores() / 2).max(2)
+                } else {
+                    perf_cores()
+                }
+            });
 
             let cfg = OfflineRecognizerConfig {
                 model_config: OfflineModelConfig {
@@ -692,7 +927,7 @@ fn build_recognizer(
                         enable_segment_timestamps: true,
                     },
                     tokens: Some(tokens.to_string_lossy().into_owned()),
-                    num_threads: perf_cores(),
+                    num_threads: whisper_threads,
                     provider: prov,
                     debug: false,
                     ..Default::default()
@@ -704,7 +939,7 @@ fn build_recognizer(
         MODEL_GIGAAM_V4_CTC | MODEL_GIGAAM_V3_CTC => {
             let model_file = model_path(models_dir, model_id)?;
             let dir = model_file.parent().unwrap();
-            let model_threads = resolve_asr_threads(1);
+            let model_threads = resolve_asr_threads(default_single_threads);
             let mut cfg = OfflineRecognizerConfig {
                 model_config: OfflineModelConfig {
                     nemo_ctc: OfflineNemoEncDecCtcModelConfig {
@@ -727,7 +962,7 @@ fn build_recognizer(
         MODEL_PARAKEET_TDT_V3 => {
             let enc = model_path(models_dir, model_id)?;
             let dir = enc.parent().unwrap();
-            let model_threads = resolve_asr_threads(1);
+            let model_threads = resolve_asr_threads(default_single_threads);
             let dec = dir.join("decoder.int8.onnx");
             let joiner = dir.join("joiner.int8.onnx");
             let mut cfg = OfflineRecognizerConfig {
@@ -758,7 +993,7 @@ fn build_recognizer(
             let use_hw = hotwords_file.is_some();
             // Параллельные воркеры по 1 intra-op потоку убирают барьеры синхронизации ONNX
             // и исключают переподписку P-ядер при одновременной работе с диаризацией.
-            let model_threads = resolve_asr_threads(1);
+            let model_threads = resolve_asr_threads(default_single_threads);
             let mut cfg = OfflineRecognizerConfig {
                 model_config: OfflineModelConfig {
                     transducer: OfflineTransducerModelConfig {
@@ -895,8 +1130,11 @@ fn dp_segment_exact(s: &str, vocab: &HashMap<String, usize>) -> Option<Vec<Strin
 }
 
 /// Подготовить список hotwords для `sherpa-onnx` (`hotwords_file`):
-/// убирает `#`-комментарии и пустые строки, токенизирует фразы в SentencePiece-токены из `tokens.txt`.
-/// Строки с неподдерживаемыми символами (например, эмодзи) пропускаются поштучно, не ломая весь список.
+/// - убирает `#`-комментарии и пустые строки, поддерживает перечисление через запятую (`,` и `\n`);
+/// - короткие чисто-латинские слова длиной <= 3 символов (`AI`, `UI`, `POP` и т.п.) не отправляет
+///   в `modified_beam_search`, чтобы не провоцировать соскок двуязычной GigaAM-v4 в латиницу
+///   (их детерминированно восстанавливает `translit.rs`);
+/// - токенизирует фразы в SentencePiece-токены из `tokens.txt`.
 pub fn tokenize_hotwords(raw: &str, vocab: &HashMap<String, usize>) -> Vec<String> {
     if vocab.is_empty() {
         return Vec::new();
@@ -907,50 +1145,65 @@ pub fn tokenize_hotwords(raw: &str, vocab: &HashMap<String, usize>) -> Vec<Strin
         if no_comment.is_empty() {
             continue;
         }
-        let mut parts: Vec<&str> = no_comment.split_whitespace().collect();
-        if parts.is_empty() {
-            continue;
-        }
-        // Опциональный вес sherpa-onnx в конце строки вида `:2.0`
-        let score_suffix = if parts.len() > 1
-            && parts
-                .last()
-                .is_some_and(|t| t.starts_with(':') && t[1..].parse::<f32>().is_ok())
-        {
-            parts.pop()
-        } else {
-            None
-        };
+        for segment in no_comment.split(',') {
+            let trimmed = segment.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if parts.is_empty() {
+                continue;
+            }
+            // Опциональный вес sherpa-onnx в конце строки вида `:2.0`
+            let score_suffix = if parts.len() > 1
+                && parts
+                    .last()
+                    .is_some_and(|t| t.starts_with(':') && t[1..].parse::<f32>().is_ok())
+            {
+                parts.pop()
+            } else {
+                None
+            };
+            // Пропускаем одиночные короткие чисто-латинские слова <= 3 символов (без явного `:score`),
+            // чтобы не тянуть beam search в английский на похожих слогах
+            if score_suffix.is_none()
+                && parts.len() == 1
+                && parts[0].chars().count() <= 3
+                && parts[0].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                continue;
+            }
 
-        let mut line_tokens = Vec::new();
-        let mut valid = true;
-        for word in parts {
-            match tokenize_word_dp(word, vocab) {
-                Some(toks) => line_tokens.extend(toks),
-                None => {
-                    valid = false;
-                    break;
+            let mut line_tokens = Vec::new();
+            let mut valid = true;
+            for word in parts {
+                match tokenize_word_dp(word, vocab) {
+                    Some(toks) => line_tokens.extend(toks),
+                    None => {
+                        valid = false;
+                        break;
+                    }
                 }
             }
-        }
 
-        if valid && !line_tokens.is_empty() {
-            let mut formatted = line_tokens.join(" ");
-            if let Some(suffix) = score_suffix {
-                formatted.push(' ');
-                formatted.push_str(suffix);
+            if valid && !line_tokens.is_empty() {
+                let mut formatted = line_tokens.join(" ");
+                if let Some(suffix) = score_suffix {
+                    formatted.push(' ');
+                    formatted.push_str(suffix);
+                }
+                out.push(formatted);
             }
-            out.push(formatted);
         }
     }
     out
 }
 
 #[derive(Debug, Clone)]
-struct VadChunk {
+struct VadChunk<'a> {
     start: f64,
     end: f64,
-    samples: Vec<f32>,
+    samples: &'a [f32],
     keep_from: Option<f64>,
     keep_until: Option<f64>,
 }
@@ -1006,12 +1259,12 @@ fn find_quietest_rms_valley(
     }
 }
 
-fn build_vad_chunks(
+fn build_vad_chunks<'a>(
     mut raw: Vec<(f64, f64)>,
-    full_audio: &[f32],
+    full_audio: &'a [f32],
     max_chunk_s: f64,
     max_gap_s: f64,
-) -> Vec<VadChunk> {
+) -> Vec<VadChunk<'a>> {
     if raw.is_empty() || full_audio.is_empty() {
         return Vec::new();
     }
@@ -1084,9 +1337,12 @@ fn build_vad_chunks(
             };
 
             if let Some(split_t) = valley {
-                spans.push((cur_s, split_t, pending_keep_from, None));
-                cur_s = split_t;
-                pending_keep_from = None;
+                // Даже на тихой впадине оставляем перекрытие ±0.25 с и дедуплицируем слова
+                // по средней точке `split_t`, чтобы глухие согласные не разрезались пополам.
+                let chunk_end = (split_t + OVERLAP_HALF_S).min(seg_e);
+                spans.push((cur_s, chunk_end, pending_keep_from, Some(split_t)));
+                cur_s = (split_t - OVERLAP_HALF_S).max(cur_s + 0.5);
+                pending_keep_from = Some(split_t);
             } else {
                 let mid = (cur_s + 19.5).min(seg_e - 1.0);
                 let chunk_end = (mid + OVERLAP_HALF_S).min(seg_e);
@@ -1109,7 +1365,7 @@ fn build_vad_chunks(
             Some(VadChunk {
                 start: s,
                 end: e,
-                samples: full_audio[i0..i1].to_vec(),
+                samples: &full_audio[i0..i1],
                 keep_from,
                 keep_until,
             })
@@ -1122,17 +1378,36 @@ fn estimate_word_duration(text: &str) -> f64 {
     (chars * 0.065).clamp(0.12, 0.65)
 }
 
+#[cfg(test)]
 fn tokens_to_words(
     tokens: &[String],
     timestamps: &[f32],
     chunk_start: f64,
     chunk_end: f64,
 ) -> Vec<WordTiming> {
+    tokens_to_words_with_durations(tokens, timestamps, &[], chunk_start, chunk_end, 0.0)
+}
+
+fn tokens_to_words_with_durations(
+    tokens: &[String],
+    timestamps: &[f32],
+    durations: &[f32],
+    chunk_start: f64,
+    chunk_end: f64,
+    prefix_shift_s: f64,
+) -> Vec<WordTiming> {
     let mut words: Vec<WordTiming> = Vec::new();
     let mut pending_word_break = false;
     for (idx, tok) in tokens.iter().enumerate() {
-        let raw_ts = timestamps.get(idx).copied().unwrap_or(0.0) as f64 + chunk_start;
+        let raw_ts =
+            timestamps.get(idx).copied().unwrap_or(0.0) as f64 - prefix_shift_s + chunk_start;
         let ts = raw_ts.clamp(chunk_start, chunk_end);
+        let tok_dur = durations
+            .get(idx)
+            .copied()
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d as f64);
+        let tok_end = tok_dur.map(|d| (ts + d).min(chunk_end));
         let has_leading_sep = tok.starts_with(' ') || tok.starts_with('\u{2581}');
         let has_trailing_sep = tok.ends_with(' ') || tok.ends_with('\u{2581}');
         let piece = tok.trim_matches([' ', '\u{2581}']);
@@ -1159,12 +1434,12 @@ fn tokens_to_words(
             }
             words.push(WordTiming {
                 start: ts,
-                end: ts,
+                end: tok_end.unwrap_or(ts),
                 text: format!(" {piece}"),
             });
         } else if let Some(cur) = words.last_mut() {
             cur.text.push_str(piece);
-            cur.end = ts.max(cur.start);
+            cur.end = tok_end.unwrap_or(ts).max(cur.start);
         }
     }
     if let Some(last) = words.last_mut() {
@@ -1386,16 +1661,15 @@ or 11
         let raw = "\
 # Комментарий в начале
    
-Smart Monitor # встроенный комментарий
-Смарт Монитор
+Smart Monitor, Смарт Монитор # встроенный комментарий
+AI
 Невалидная строка с эмодзи 🚀
 прод :2.0
 ";
         let res = tokenize_hotwords(raw, &vocab);
         assert_eq!(res.len(), 3);
-        // Minimum tokens for "Smart" -> ▁Sm + art (2 tokens vs 4 tokens ▁S m ar t)
+        // Comma-separated entries are split; short <=3 ASCII "AI" is skipped from beam search
         assert_eq!(res[0], "▁Sm art ▁M on it or");
-        // Minimum tokens for "Смарт" -> ▁С ма рт (3 tokens vs ▁См а р т 4 tokens)
         assert_eq!(res[1], "▁С ма рт ▁Мо ни то р");
         // Preserves optional boost suffix
         assert_eq!(res[2], "▁прод :2.0");
@@ -1448,11 +1722,11 @@ c 6
         assert_eq!(chunks.len(), 2);
         // Padded start by 0.12s -> 0.38s
         assert!((chunks[0].start - 0.38).abs() < 0.02);
-        // Split cleanly near 14.0s valley with no overlap needed
-        assert!((chunks[0].end - 14.0).abs() < 0.25);
-        assert!((chunks[1].start - chunks[0].end).abs() < 1e-6);
-        assert!(chunks[0].keep_until.is_none());
-        assert!(chunks[1].keep_from.is_none());
+        // Split near 14.0s valley with safe ±0.25s overlap and keep_until == keep_from
+        let split_t = chunks[0].keep_until.expect("keep_until must be set");
+        assert!((split_t - 14.0).abs() < 0.25);
+        assert_eq!(chunks[1].keep_from, Some(split_t));
+        assert!((chunks[0].end - chunks[1].start - 0.5).abs() < 0.05);
     }
 
     #[test]

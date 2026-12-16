@@ -507,21 +507,7 @@ pub fn write_transcript_outputs_with_meta(
     write_atomic(&recording_dir.join("transcript.json"), &tr_bytes)?;
 
     // `words.json` в компактном формате 0.6.x: { version: 1, items: [[start, end, [[w_s, w_e, w_txt], ...]]] }
-    let word_items: Vec<serde_json::Value> = items
-        .iter()
-        .map(|it| {
-            let ws: Vec<serde_json::Value> = it
-                .words
-                .iter()
-                .map(|w| json!([round2(w.start), round2(w.end), w.text]))
-                .collect();
-            json!([round2(it.seg.start), round2(it.seg.end), ws])
-        })
-        .collect();
-    let words_json = json!({ "version": 1, "items": word_items });
-    let w_bytes = serde_json::to_vec(&words_json)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    write_atomic(&recording_dir.join("words.json"), &w_bytes)?;
+    write_words_json(recording_dir, items)?;
 
     if phase.is_none() {
         let _ = write_transcript_markdown(recording_dir, &segments);
@@ -548,6 +534,60 @@ pub fn write_transcript_outputs_with_meta(
     }
 
     Ok(())
+}
+
+/// Атомарно записать `words.json` в компактном формате 0.6.x.
+pub fn write_words_json(recording_dir: &Path, items: &[AttributedSegment]) -> io::Result<()> {
+    let word_items: Vec<serde_json::Value> = items
+        .iter()
+        .map(|it| {
+            let ws: Vec<serde_json::Value> = it
+                .words
+                .iter()
+                .map(|w| json!([round2(w.start), round2(w.end), w.text]))
+                .collect();
+            json!([round2(it.seg.start), round2(it.seg.end), ws])
+        })
+        .collect();
+    let words_json = json!({ "version": 1, "items": word_items });
+    let w_bytes = serde_json::to_vec(&words_json)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    write_atomic(&recording_dir.join("words.json"), &w_bytes)
+}
+
+/// Прочитать пословные таймкоды из `words.json`, если файл существует и соответствует `expected_len`.
+pub fn read_words_json(recording_dir: &Path, expected_len: usize) -> Option<Vec<Vec<WordTiming>>> {
+    let raw = std::fs::read_to_string(recording_dir.join("words.json")).ok()?;
+    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let items = val.get("items")?.as_array()?;
+    if items.len() != expected_len {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let arr = item.as_array()?;
+        let words_arr = arr.get(2).and_then(|v| v.as_array());
+        let mut seg_words = Vec::new();
+        if let Some(ws) = words_arr {
+            for w in ws {
+                if let Some(wa) = w.as_array() {
+                    if let (Some(s), Some(e), Some(t)) = (
+                        wa.first().and_then(|v| v.as_f64()),
+                        wa.get(1).and_then(|v| v.as_f64()),
+                        wa.get(2).and_then(|v| v.as_str()),
+                    ) {
+                        seg_words.push(WordTiming {
+                            start: s,
+                            end: e,
+                            text: t.to_string(),
+                        });
+                    }
+                }
+            }
+        }
+        out.push(seg_words);
+    }
+    Some(out)
 }
 
 fn round2(v: f64) -> f64 {
