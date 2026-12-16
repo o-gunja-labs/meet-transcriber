@@ -7,8 +7,8 @@ pub mod provider;
 pub mod tasks;
 
 pub use assistant::{
-    append_chat_entry, ask_assistant, ask_assistant_streaming, ask_live_assistant, clear_chat,
-    load_chat,
+    append_chat_entry, ask_assistant, ask_assistant_streaming, ask_live_assistant,
+    ask_live_assistant_with_history, clear_chat, load_chat,
 };
 pub use consent::{ActionKind, AutonomyMode, ConsentDecision, ConsentGate};
 pub use provider::{

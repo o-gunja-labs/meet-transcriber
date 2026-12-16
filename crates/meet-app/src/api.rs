@@ -7,12 +7,14 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use meet_core::paths::write_atomic;
 use meet_core::{AppPaths, LibraryQuery, Settings};
 use meet_store::Store;
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use tracing::{info, warn};
+use uuid::Uuid;
 
 #[derive(Clone)]
 struct ApiState {
@@ -28,21 +30,43 @@ struct SearchParams {
     limit: Option<usize>,
 }
 
-/// Запустить локальный HTTP API на `127.0.0.1:<port>`, если включено в настройках разработчика.
-pub async fn spawn_http_api(
-    port: u16,
+/// Убедиться, что файл `api.token` существует; при отсутствии — сгенерировать токен
+/// с правами `0600` (на Unix), чтобы локальный HTTP API никогда не оставался открытым без авторизации.
+pub(crate) fn ensure_api_token(paths: &AppPaths) -> Option<String> {
+    if let Some(existing) = read_api_token(paths) {
+        return Some(existing);
+    }
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let token_path = paths.data_dir.join("api.token");
+    if let Some(parent) = token_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if write_atomic(&token_path, token.as_bytes()).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
+        }
+        return Some(token);
+    }
+    None
+}
+
+pub(crate) fn build_api_router(
+    paths: AppPaths,
     store: Arc<Store>,
     settings: Arc<RwLock<Settings>>,
     recorder: Arc<RecorderManager>,
-) {
+) -> Router {
+    let _ = ensure_api_token(&paths);
     let state = ApiState {
-        paths: AppPaths::discover(),
+        paths,
         store,
         settings,
         recorder,
     };
 
-    let app = Router::new()
+    Router::new()
         .route("/api/health", get(health))
         .route("/api/recordings", get(list_recordings))
         .route("/api/recordings/{id}", get(get_recording))
@@ -54,7 +78,17 @@ pub async fn spawn_http_api(
             state.clone(),
             require_bearer_auth,
         ))
-        .with_state(state);
+        .with_state(state)
+}
+
+/// Запустить локальный HTTP API на `127.0.0.1:<port>`, если включено в настройках разработчика.
+pub async fn spawn_http_api(
+    port: u16,
+    store: Arc<Store>,
+    settings: Arc<RwLock<Settings>>,
+    recorder: Arc<RecorderManager>,
+) {
+    let app = build_api_router(AppPaths::discover(), store, settings, recorder);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     match tokio::net::TcpListener::bind(addr).await {
@@ -95,27 +129,29 @@ async fn require_bearer_auth(State(st): State<ApiState>, req: Request, next: Nex
     if req.uri().path() == "/api/health" {
         return next.run(req).await;
     }
-    if let Some(expected) = read_api_token(&st.paths) {
-        let provided = req
-            .headers()
-            .get(header::AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| {
-                let mut parts = s.splitn(2, char::is_whitespace);
-                let scheme = parts.next()?;
-                let token = parts.next()?.trim();
-                if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
-                    Some(token)
-                } else {
-                    None
-                }
-            });
-        let authorized = provided
-            .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
-            .unwrap_or(false);
-        if !authorized {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
+    // Fail-closed: если токен отсутствует или не читается — доступ запрещён (401).
+    let Some(expected) = read_api_token(&st.paths).or_else(|| ensure_api_token(&st.paths)) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let provided = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| {
+            let mut parts = s.splitn(2, char::is_whitespace);
+            let scheme = parts.next()?;
+            let token = parts.next()?.trim();
+            if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+                Some(token)
+            } else {
+                None
+            }
+        });
+    let authorized = provided
+        .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+    if !authorized {
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     next.run(req).await
 }
@@ -190,4 +226,84 @@ async fn rec_stop(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!(fin)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::JobManager;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn http_api_auto_generates_token_and_enforces_bearer_auth() {
+        let dir = std::env::temp_dir().join(format!("meet-api-test-{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = AppPaths::from_data_dir(&dir);
+        let settings = Arc::new(RwLock::new(Settings::default()));
+        let store = Arc::new(Store::open(&paths, &settings.read().unwrap()).unwrap());
+        let jobs = JobManager::start(store.clone(), settings.clone());
+        let recorder = RecorderManager::new(paths.clone(), settings.clone(), store.clone(), jobs);
+
+        let app = build_api_router(paths.clone(), store, settings, recorder);
+
+        // 1. Токен должен сгенерироваться автоматически
+        let token = read_api_token(&paths).expect("api.token should be auto-generated");
+        assert!(token.len() >= 32);
+
+        // 2. /api/health доступен без токена
+        let res_health = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_health.status(), StatusCode::OK);
+
+        // 3. /api/recordings без Authorization -> 401 UNAUTHORIZED (fail-closed)
+        let res_no_auth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/recordings")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_no_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. /api/recordings с неверным токеном -> 401 UNAUTHORIZED
+        let res_bad_auth = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/recordings")
+                    .header(header::AUTHORIZATION, "Bearer wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bad_auth.status(), StatusCode::UNAUTHORIZED);
+
+        // 5. /api/recordings с правильным токеном -> 200 OK
+        let res_ok = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/api/recordings")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

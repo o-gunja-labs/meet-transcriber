@@ -352,10 +352,7 @@ impl Drop for ChildGuard {
 /// Подготовить чистую изолированную папку для `agy acp` с отдельным профилем настроек:
 /// `meet-chat` (MCP разрешены) или `meet-tasks` (все инструменты и MCP отключены).
 fn ensure_clean_agy_dir(allow_mcp: bool) -> Result<(PathBuf, &'static str), LlmError> {
-    let base = dirs::data_local_dir()
-        .unwrap_or_else(std::env::temp_dir)
-        .join("meet")
-        .join("agy-clean");
+    let base = meet_core::AppPaths::discover().data_dir.join("agy-clean");
     let cli_name = if allow_mcp { "meet-chat" } else { "meet-tasks" };
     let config_dir = base.join("config");
     let cli_dir = base.join("antigravity-cli").join(cli_name);
@@ -715,7 +712,7 @@ where
     })?;
 
     // Дренируем stderr, чтобы процесс не заблокировался при большом логе
-    let stderr_handle = child.0.stderr.take().map(|mut err| {
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let _ = err.read_to_end(&mut buf);
@@ -735,10 +732,10 @@ where
 
     let deadline = Instant::now() + CLI_TIMEOUT;
 
-    let recv_until_id = |target_id: u64,
-                         stdin_ref: &mut std::process::ChildStdin,
-                         full_text: &mut String,
-                         chunk_cb: &mut F|
+    let mut recv_until_id = |target_id: u64,
+                             stdin_ref: &mut std::process::ChildStdin,
+                             full_text: &mut String,
+                             chunk_cb: &mut F|
      -> Result<serde_json::Value, LlmError> {
         loop {
             let now = Instant::now();
@@ -863,8 +860,8 @@ where
                 Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let stderr = stderr_handle
-                        .as_ref()
-                        .map(|_| String::new())
+                        .take()
+                        .and_then(|h| h.join().ok())
                         .unwrap_or_default();
                     return Err(LlmError::Exec {
                         provider: "agy".into(),
@@ -1169,6 +1166,13 @@ fn run_cli_with_timeout(
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<String, LlmError> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
     let stdin_cfg = if input.is_some() {
         Stdio::piped()
     } else {

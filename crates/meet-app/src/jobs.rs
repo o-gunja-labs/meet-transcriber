@@ -35,6 +35,7 @@ enum QueuedTaskKind {
     Transcribe(TranscribeOptions),
     Rediarize {
         voice_threshold: f32,
+        owner_name: String,
         force_audio: bool,
     },
 }
@@ -161,36 +162,23 @@ impl JobManager {
                         ),
                         QueuedTaskKind::Rediarize {
                             voice_threshold,
+                            owner_name,
                             force_audio,
-                        } => {
-                            if *force_audio {
-                                engine.rediarize_recording_force(
-                                    &task.recording_dir,
-                                    &task.voices_dir,
-                                    *voice_threshold,
-                                    |p| {
-                                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
-                                            j.stage = p.stage.clone();
-                                            j.percent = p.percent;
-                                            j.message = p.message.clone();
-                                        });
-                                    },
-                                )
-                            } else {
-                                engine.rediarize_recording(
-                                    &task.recording_dir,
-                                    &task.voices_dir,
-                                    *voice_threshold,
-                                    |p| {
-                                        update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
-                                            j.stage = p.stage.clone();
-                                            j.percent = p.percent;
-                                            j.message = p.message.clone();
-                                        });
-                                    },
-                                )
-                            }
-                        }
+                        } => engine.rediarize_recording_cancellable(
+                            &task.recording_dir,
+                            &task.voices_dir,
+                            *voice_threshold,
+                            (!owner_name.trim().is_empty()).then_some(owner_name.as_str()),
+                            *force_audio,
+                            Some(task.cancelled.clone()),
+                            |p| {
+                                update_job(&jobs_bg, &app_bg, &task.job_id, |j| {
+                                    j.stage = p.stage.clone();
+                                    j.percent = p.percent;
+                                    j.message = p.message.clone();
+                                });
+                            },
+                        ),
                     };
 
                     cancel_flags_bg.lock().unwrap().remove(&task.job_id);
@@ -247,7 +235,8 @@ impl JobManager {
                                 (s.llm.clone(), s.export.clone())
                             };
                             let run_auto_llm = !is_rediarize
-                                && (llm_settings.auto_summary
+                                && (llm_settings.auto_improve
+                                    || llm_settings.auto_summary
                                     || llm_settings.auto_analysis
                                     || llm_settings.auto_title);
 
@@ -255,10 +244,22 @@ impl JobManager {
                                 // Пост-обработка через ИИ в фоновом потоке (+ автоэкспорт после готовности итогов)
                                 let folder = task.recording_dir.clone();
                                 let rec_id = task.recording_id.clone();
+                                let data_dir_ai = task.data_dir.clone();
                                 let store_ai = store.clone();
                                 let app_ai = app_bg.clone();
                                 thread::spawn(move || {
                                     let cfg = meet_llm::LlmConfig::from(&llm_settings);
+                                    if llm_settings.auto_improve {
+                                        let hw = crate::system::read_hotwords(&AppPaths::from_data_dir(&data_dir_ai));
+                                        let hw_opt = (!hw.trim().is_empty()).then_some(hw.as_str());
+                                        if let Err(e) = meet_llm::improve_transcript(&folder, &cfg, hw_opt) {
+                                            tracing::warn!(
+                                                recording_id = %rec_id,
+                                                error = %e,
+                                                "Фоновое авто-улучшение расшифровки завершилось ошибкой"
+                                            );
+                                        }
+                                    }
                                     if llm_settings.auto_analysis {
                                         if let Err(e) = meet_llm::generate_analysis(&folder, &cfg) {
                                             tracing::warn!(
@@ -514,6 +515,7 @@ impl JobManager {
                     voice_threshold: voice_threshold_override
                         .unwrap_or(settings.asr.voice_threshold)
                         .clamp(0.35, 0.95),
+                    owner_name: settings.asr.owner_name.clone(),
                     force_audio,
                 },
             })

@@ -674,7 +674,15 @@ impl MlEngine {
     where
         F: FnMut(ProgressUpdate),
     {
-        self.rediarize_recording_inner(recording_dir, voices_dir, voice_threshold, false, on_progress)
+        self.rediarize_recording_cancellable(
+            recording_dir,
+            voices_dir,
+            voice_threshold,
+            None,
+            false,
+            None,
+            on_progress,
+        )
     }
 
     /// Принудительно перезапустить полную диаризацию по аудио (игнорируя кэш `seg_embeddings.json`).
@@ -688,7 +696,43 @@ impl MlEngine {
     where
         F: FnMut(ProgressUpdate),
     {
-        self.rediarize_recording_inner(recording_dir, voices_dir, voice_threshold, true, on_progress)
+        self.rediarize_recording_cancellable(
+            recording_dir,
+            voices_dir,
+            voice_threshold,
+            None,
+            true,
+            None,
+            on_progress,
+        )
+    }
+
+    /// Переразделить спикеров с поддержкой отмены и фильтрации голоса владельца (`owner_name`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn rediarize_recording_cancellable<F>(
+        &mut self,
+        recording_dir: &Path,
+        voices_dir: &Path,
+        voice_threshold: f32,
+        owner_name: Option<&str>,
+        force_audio: bool,
+        cancel: Option<Arc<AtomicBool>>,
+        on_progress: F,
+    ) -> Result<TranscribeStats, MlError>
+    where
+        F: FnMut(ProgressUpdate),
+    {
+        self.cancel = cancel;
+        let res = self.rediarize_recording_inner(
+            recording_dir,
+            voices_dir,
+            voice_threshold,
+            owner_name,
+            force_audio,
+            on_progress,
+        );
+        self.cancel = None;
+        res
     }
 
     fn rediarize_recording_inner<F>(
@@ -696,6 +740,7 @@ impl MlEngine {
         recording_dir: &Path,
         voices_dir: &Path,
         voice_threshold: f32,
+        owner_name: Option<&str>,
         force_audio: bool,
         mut on_progress: F,
     ) -> Result<TranscribeStats, MlError>
@@ -728,7 +773,7 @@ impl MlEngine {
                     cached.centroids,
                     voices_dir,
                     voice_threshold,
-                    None,
+                    owner_name,
                 );
                 let dur = tr
                     .segments
@@ -737,10 +782,24 @@ impl MlEngine {
                     .fold(0.0f64, f64::max);
                 (res, dur, 0.0, 0.0, t_diar.elapsed().as_secs_f64())
             } else {
-                self.run_full_rediarize(recording_dir, voices_dir, voice_threshold, &tr.segments, &mut on_progress)?
+                self.run_full_rediarize(
+                    recording_dir,
+                    voices_dir,
+                    voice_threshold,
+                    owner_name,
+                    &tr.segments,
+                    &mut on_progress,
+                )?
             }
         } else {
-            self.run_full_rediarize(recording_dir, voices_dir, voice_threshold, &tr.segments, &mut on_progress)?
+            self.run_full_rediarize(
+                recording_dir,
+                voices_dir,
+                voice_threshold,
+                owner_name,
+                &tr.segments,
+                &mut on_progress,
+            )?
         };
 
         // Сохраняем бэкап для Undo
@@ -816,6 +875,7 @@ impl MlEngine {
         recording_dir: &Path,
         voices_dir: &Path,
         voice_threshold: f32,
+        owner_name: Option<&str>,
         existing_segments: &[Segment],
         on_progress: &mut F,
     ) -> Result<(DiarizationResult, f64, f64, f64, f64), MlError>
@@ -876,7 +936,7 @@ impl MlEngine {
             voices_dir,
             &DiarizeOptions {
                 voice_threshold,
-                owner_name: None,
+                owner_name: owner_name.map(String::from),
             },
             |done, total| {
                 let pct = 25 + ((done as f64 / total.max(1) as f64) * 70.0) as u8;

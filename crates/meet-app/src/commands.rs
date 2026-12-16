@@ -772,7 +772,11 @@ pub fn apply_text_fix(
     let changed = system::apply_replacements_to_folder(&dir, std::slice::from_ref(&rule));
     if save_rule.unwrap_or(false) && !rule.find.trim().is_empty() {
         let mut rules = system::read_replacements(&state.paths);
-        if !rules.iter().any(|r| r.find.eq_ignore_ascii_case(&rule.find)) {
+        let new_key = system::fold_yo(&rule.find.trim().to_lowercase());
+        if !rules
+            .iter()
+            .any(|r| system::fold_yo(&r.find.trim().to_lowercase()) == new_key)
+        {
             rules.push(rule);
             let _ = system::save_replacements(&state.paths, &rules);
         }

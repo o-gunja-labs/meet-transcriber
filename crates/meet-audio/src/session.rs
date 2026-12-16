@@ -556,9 +556,10 @@ impl RecordingSession {
             .collect();
 
         let sys_ok = self.sys_state.lock().map(|s| s.ever_had_nonzero).unwrap_or(false);
+        let has_user_title = title.as_deref().is_some_and(|t| !t.trim().is_empty());
         let meta = RecordingMeta {
             title,
-            title_source: if self.config.title.is_some() {
+            title_source: if has_user_title {
                 Some("user".into())
             } else {
                 None
@@ -655,13 +656,22 @@ fn pid_alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn pid_alive(pid: u32) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     if pid == 0 {
         return false;
     }
+    let needle = format!("\"{pid}\"");
     std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+        .args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|line| line.split(',').nth(1).is_some_and(|col| col.trim() == needle))
+        })
         .unwrap_or(false)
 }
 
@@ -1100,6 +1110,56 @@ fn build_cpal_input_stream(
             err_fn,
             None,
         ),
+        SampleFormat::I32 => device.build_input_stream(
+            config,
+            move |data: &[i32], _| {
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&v| (v as f64 / 2_147_483_648.0) as f32)
+                        .collect();
+                    let _ = tx.try_send(buf);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U32 => device.build_input_stream(
+            config,
+            move |data: &[u32], _| {
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&v| ((v as f64 / 2_147_483_648.0) - 1.0) as f32)
+                        .collect();
+                    let _ = tx.try_send(buf);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::I8 => device.build_input_stream(
+            config,
+            move |data: &[i8], _| {
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data.iter().map(|&v| v as f32 / 128.0).collect();
+                    let _ = tx.try_send(buf);
+                }
+            },
+            err_fn,
+            None,
+        ),
+        SampleFormat::U8 => device.build_input_stream(
+            config,
+            move |data: &[u8], _| {
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data.iter().map(|&v| (v as f32 / 128.0) - 1.0).collect();
+                    let _ = tx.try_send(buf);
+                }
+            },
+            err_fn,
+            None,
+        ),
         _ => device.build_input_stream(
             config,
             move |data: &[f32], _| {
@@ -1210,5 +1270,66 @@ mod tests {
             "Sleep gap > 10s should adjust clock_offset_s instead of padding silence; got {dur3}s"
         );
         assert!(state.clock_offset_s > 119.0);
+    }
+
+    #[test]
+    fn track_writer_exits_promptly_on_writer_stop_even_when_tx_is_still_open() {
+        // Регрессионный тест на cpal 0.15 CoreAudio deadlock:
+        // даже если аудиопоток ОС не закрыл sender `tx`, `writer_stop` обязан завершить
+        // поток записи Opus за < 500 мс и не зависнуть навечно в `rx.recv()`.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mic.opus");
+        let writer = OpusTrackWriter::create(&path, 64).unwrap();
+        let start = Instant::now();
+        let state = Arc::new(Mutex::new(TrackState::new(writer, OPUS_SAMPLE_RATE, start)));
+        let meters = Arc::new(LevelMeter::new());
+        let tap = Arc::new(PcmTap {
+            mic: PcmRing::new(OPUS_SAMPLE_RATE),
+            sys: PcmRing::new(OPUS_SAMPLE_RATE),
+        });
+        let writer_stop = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(16);
+
+        let handle = spawn_track_writer(
+            rx,
+            1,
+            Arc::clone(&state),
+            Arc::clone(&meters),
+            Arc::clone(&tap),
+            start,
+            true,
+            Arc::clone(&writer_stop),
+        );
+
+        // Отправляем 100 мс звука
+        tx.send(vec![0.15f32; OPUS_SAMPLE_RATE as usize / 10]).unwrap();
+        thread::sleep(Duration::from_millis(60));
+
+        // Сигналим остановку, НАМЕРЕННО удерживая `_kept_tx = tx` открытым
+        let t0 = Instant::now();
+        writer_stop.store(true, Ordering::SeqCst);
+        let _kept_tx = tx;
+        handle.join().expect("writer thread panicked");
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "writer thread hung for {:?} when tx was kept open",
+            t0.elapsed()
+        );
+
+        let dur = state.lock().unwrap().writer.as_ref().unwrap().duration_s();
+        assert!(dur >= 0.08, "expected written audio >= 0.08s, got {dur}");
+    }
+
+    #[test]
+    fn create_unique_folder_appends_numeric_suffix_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = Local::now();
+        let (id1, p1) = create_unique_folder(dir.path(), now).unwrap();
+        let (id2, p2) = create_unique_folder(dir.path(), now).unwrap();
+        let (id3, p3) = create_unique_folder(dir.path(), now).unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(id2, format!("{id1}_2"));
+        assert_eq!(id3, format!("{id1}_3"));
+        assert!(p1.is_dir() && p2.is_dir() && p3.is_dir());
     }
 }

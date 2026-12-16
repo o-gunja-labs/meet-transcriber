@@ -377,9 +377,16 @@ pub fn scan_recording(dir: &Path) -> Option<ScannedRecording> {
         }
     }
 
-    // Если транскрипта ещё нет — пытаемся взять длительность из playback.json
+    // Если транскрипта ещё нет — берём длительность из meta.json (`duration_s`), затем из playback.json
     if duration_s == 0.0 {
-        if let Some(d) = read_playback_duration(dir) {
+        if let Some(d) = meta
+            .extra
+            .get("duration_s")
+            .and_then(|v| v.as_f64())
+            .filter(|&d| d > 0.0)
+        {
+            duration_s = d;
+        } else if let Some(d) = read_playback_duration(dir) {
             duration_s = d;
         }
     }
@@ -460,7 +467,14 @@ pub fn load_detail(dir: &Path) -> Option<RecordingDetail> {
         }
     }
     if duration_s == 0.0 {
-        if let Some(d) = read_playback_duration(dir) {
+        if let Some(d) = meta
+            .extra
+            .get("duration_s")
+            .and_then(|v| v.as_f64())
+            .filter(|&d| d > 0.0)
+        {
+            duration_s = d;
+        } else if let Some(d) = read_playback_duration(dir) {
             duration_s = d;
         }
     }
@@ -553,4 +567,31 @@ fn resolve_title(id: &str, meta: &RecordingMeta, tr: Option<&Transcript>) -> (St
         return (format!("Встреча {d} {hh}:{mm}"), "auto".to_string());
     }
     (id.to_string(), "auto".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn uses_meta_duration_before_transcript_exists() {
+        let root = tempdir().unwrap();
+        let rec = root.path().join("2026-12-16_10-30");
+        fs::create_dir_all(&rec).unwrap();
+        fs::write(rec.join("mic.opus"), b"OggS-dummy").unwrap();
+        fs::write(
+            rec.join("meta.json"),
+            r#"{ "title": "Синк команды", "title_source": "user", "duration_s": 142.5 }"#,
+        )
+        .unwrap();
+
+        let scanned = scan_recording(&rec).expect("recording should scan");
+        assert!((scanned.summary.duration_s - 142.5).abs() < 0.01);
+        assert_eq!(scanned.summary.title, "Синк команды");
+        assert_eq!(scanned.summary.title_source, "user");
+
+        let detail = load_detail(&rec).expect("detail should load");
+        assert!((detail.summary.duration_s - 142.5).abs() < 0.01);
+    }
 }

@@ -13,10 +13,17 @@ use jobs::JobManager;
 use meet_core::{AppPaths, Settings};
 use meet_store::Store;
 use recorder::RecorderManager;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+#[cfg(target_os = "macos")]
+use tauri::menu::Submenu;
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
+use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+/// Флаг явного выхода («Выход» в трее или `Cmd+Q`), отличающий завершение приложения
+/// от закрытия главного окна крестиком (которое сворачивает Meet в трей).
+struct ExitGuard(Arc<AtomicBool>);
 
 fn main() {
     tracing_subscriber::fmt()
@@ -62,6 +69,8 @@ fn main() {
     // Храним runtime живым всё время жизни приложения
     let _rt_guard = Box::leak(Box::new(rt));
 
+    let exit_guard = ExitGuard(Arc::new(AtomicBool::new(false)));
+
     let app_state = AppState {
         paths,
         settings,
@@ -72,13 +81,14 @@ fn main() {
         media_token: media_srv.token,
     };
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(w) = app.get_webview_window("main") {
-                let _ = w.unminimize();
-                let _ = w.show();
-                let _ = w.set_focus();
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // При повторном запуске с `--autostart` окно не выдёргиваем поверх пользователя
+            if args.iter().any(|a| a == "--autostart") {
+                return;
             }
+            windows::show_main_window(app);
         }))
         .plugin(
             tauri_plugin_window_state::Builder::new()
@@ -87,7 +97,36 @@ fn main() {
         )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
-        .manage(app_state)
+        .manage(exit_guard)
+        .manage(app_state);
+
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder
+            .menu(build_macos_menu)
+            .on_menu_event(|app, event| {
+                if event.id().as_ref() == "app_quit" {
+                    request_graceful_quit(app);
+                }
+            });
+    }
+
+    let app = builder
+        .on_window_event(|window, event| {
+            if window.label() == windows::MAIN_LABEL {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    let quitting = window
+                        .app_handle()
+                        .try_state::<ExitGuard>()
+                        .is_some_and(|g| g.0.load(Ordering::SeqCst));
+                    if !quitting {
+                        // Крестик главного окна сворачивает Meet в трей, сохраняя идущую запись и автозапись.
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_bootstrap,
             commands::get_settings,
@@ -181,20 +220,101 @@ fn main() {
             let st = app.state::<AppState>();
             st.jobs.attach_app(app.handle().clone());
             st.recorder.attach_app(app.handle().clone());
-            create_main_window(app.handle())?;
+            let autostarted = std::env::args().any(|a| a == "--autostart");
+            create_main_window(app.handle(), !autostarted)?;
             setup_tray(app.handle())?;
             Ok(())
         })
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("Ошибка запуска Meet");
+
+    app.run(|app_handle, event| match event {
+        // Закрытие всех окон (например, крестик главного окна или закрытие HUD)
+        // не завершает процесс: Meet продолжает жить в трее и следить за звонками.
+        RunEvent::ExitRequested { api, code, .. } => {
+            let quitting = app_handle
+                .try_state::<ExitGuard>()
+                .is_some_and(|g| g.0.load(Ordering::SeqCst));
+            if code.is_none() && !quitting {
+                api.prevent_exit();
+            }
+        }
+        // Системное завершение (выключение ПК, «Завершить» из Dock): аккуратно
+        // финализируем идущую запись, чтобы аудио и meta.json не потерялись.
+        RunEvent::Exit => {
+            if let Some(st) = app_handle.try_state::<AppState>() {
+                if st.recorder.is_recording() {
+                    let _ = st.recorder.stop_recording(false);
+                }
+            }
+        }
+        // macOS: клик по иконке в Dock возвращает скрытое главное окно.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => {
+            windows::show_main_window(app_handle);
+        }
+        _ => {}
+    });
 }
 
-fn create_main_window(app: &tauri::AppHandle) -> tauri::Result<()> {
+fn request_graceful_quit(app: &tauri::AppHandle) {
+    if let Some(guard) = app.try_state::<ExitGuard>() {
+        guard.0.store(true, Ordering::SeqCst);
+    }
+    let recorder = app.state::<AppState>().recorder.clone();
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if recorder.is_recording() {
+            let _ = recorder.stop_recording(false);
+        }
+        handle.exit(0);
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_menu(app: &tauri::AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
+    let about = PredefinedMenuItem::about(app, Some("О Meet"), None)?;
+    let sep1 = PredefinedMenuItem::separator(app)?;
+    let hide = PredefinedMenuItem::hide(app, Some("Скрыть Meet"))?;
+    let hide_others = PredefinedMenuItem::hide_others(app, Some("Скрыть остальные"))?;
+    let show_all = PredefinedMenuItem::show_all(app, Some("Показать все"))?;
+    let sep2 = PredefinedMenuItem::separator(app)?;
+    let quit = MenuItem::with_id(app, "app_quit", "Завершить Meet", true, Some("CmdOrCtrl+Q"))?;
+    let app_sub = Submenu::with_items(
+        app,
+        "Meet",
+        true,
+        &[&about, &sep1, &hide, &hide_others, &show_all, &sep2, &quit],
+    )?;
+
+    let undo = PredefinedMenuItem::undo(app, Some("Отменить"))?;
+    let redo = PredefinedMenuItem::redo(app, Some("Повторить"))?;
+    let sep_e = PredefinedMenuItem::separator(app)?;
+    let cut = PredefinedMenuItem::cut(app, Some("Вырезать"))?;
+    let copy = PredefinedMenuItem::copy(app, Some("Скопировать"))?;
+    let paste = PredefinedMenuItem::paste(app, Some("Вставить"))?;
+    let select_all = PredefinedMenuItem::select_all(app, Some("Выделить всё"))?;
+    let edit_sub = Submenu::with_items(
+        app,
+        "Правка",
+        true,
+        &[&undo, &redo, &sep_e, &cut, &copy, &paste, &select_all],
+    )?;
+
+    let minimize = PredefinedMenuItem::minimize(app, Some("Свернуть"))?;
+    let close_win = PredefinedMenuItem::close_window(app, Some("Закрыть окно"))?;
+    let win_sub = Submenu::with_items(app, "Окно", true, &[&minimize, &close_win])?;
+
+    Menu::with_items(app, &[&app_sub, &edit_sub, &win_sub])
+}
+
+fn create_main_window(app: &tauri::AppHandle, visible: bool) -> tauri::Result<()> {
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .title("Meet")
         .inner_size(1220.0, 780.0)
         .min_inner_size(680.0, 520.0)
+        .visible(visible)
         .resizable(true)
         .center();
 
@@ -283,16 +403,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 st.recorder.reload_watcher_config();
                 let _ = app.emit("settings:updated", &updated);
             }
-            "quit" => {
-                let recorder = app.state::<AppState>().recorder.clone();
-                let handle = app.clone();
-                tauri::async_runtime::spawn_blocking(move || {
-                    if recorder.is_recording() {
-                        let _ = recorder.stop_recording(false);
-                    }
-                    handle.exit(0);
-                });
-            }
+            "quit" => request_graceful_quit(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, event| {

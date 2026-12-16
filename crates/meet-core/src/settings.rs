@@ -130,7 +130,7 @@ impl Default for AutoRecordSettings {
             grace_minutes: 10.0,
             min_call_seconds: 120.0,
             processes: default_call_processes(),
-            browser_require_site: true,
+            browser_require_site: false,
             call_sites: vec![
                 "Google Meet".into(),
                 "Meet –".into(),
@@ -436,22 +436,62 @@ fn migrate_in_memory(val: &mut Value) {
     strip_nulls_in_section(
         obj,
         "ui",
-        &["theme", "aurora", "motion", "minimize_to_tray", "autostart", "wizard_completed"],
+        &[
+            "theme",
+            "aurora",
+            "motion",
+            "minimize_to_tray",
+            "autostart",
+            "wizard_completed",
+        ],
     );
     strip_nulls_in_section(
         obj,
         "recording",
-        &["skip_bluetooth_mic", "opus_bitrate_kbps", "mac_capture"],
+        &[
+            "skip_bluetooth_mic",
+            "sample_rate",
+            "opus_bitrate_kbps",
+            "mac_capture",
+        ],
+    );
+    strip_nulls_in_section(
+        obj,
+        "auto_record",
+        &[
+            "enabled",
+            "grace_minutes",
+            "min_call_seconds",
+            "processes",
+            "browser_require_site",
+            "call_sites",
+        ],
     );
     strip_nulls_in_section(
         obj,
         "asr",
-        &["model", "language", "accelerator", "auto_transcribe", "owner_name"],
+        &[
+            "preset",
+            "model",
+            "language",
+            "accelerator",
+            "voice_threshold",
+            "mic_dedupe",
+            "auto_transcribe",
+            "owner_name",
+        ],
     );
     strip_nulls_in_section(
         obj,
         "llm",
-        &["provider", "effort", "auto_summary", "auto_analysis", "auto_title", "auto_improve"],
+        &[
+            "provider",
+            "effort",
+            "auto_summary",
+            "auto_analysis",
+            "auto_title",
+            "auto_improve",
+        ],
     );
     strip_nulls_in_section(
         obj,
@@ -471,13 +511,33 @@ fn migrate_in_memory(val: &mut Value) {
     strip_nulls_in_section(
         obj,
         "assist",
-        &["profile", "autonomy", "frequency", "kb_map", "kb_exclude", "voice_buttons"],
+        &[
+            "profile",
+            "autonomy",
+            "frequency",
+            "kb_map",
+            "kb_exclude",
+            "voice_buttons",
+        ],
+    );
+    strip_nulls_in_section(
+        obj,
+        "developer",
+        &[
+            "enabled",
+            "http_api_enabled",
+            "http_api_port",
+            "worker_idle_seconds",
+        ],
     );
 
     // 1. UI: terms_accepted / wizard_done -> wizard_completed
     if let Some(ui) = obj.get_mut("ui").and_then(Value::as_object_mut) {
         let wizard_done = ui.get("wizard_done").and_then(Value::as_bool).unwrap_or(false);
-        let terms_ok = ui.get("terms_accepted").and_then(Value::as_str).is_some();
+        let terms_ok = ui
+            .get("terms_accepted")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
         if (wizard_done || terms_ok) && !ui.contains_key("wizard_completed") {
             ui.insert("wizard_completed".into(), Value::Bool(true));
         }
@@ -544,6 +604,8 @@ fn migrate_in_memory(val: &mut Value) {
     }
 
     // 4. Integrations (Jira 0.6.8) -> Export
+    // В 0.6.8 `integrations.jira_projects` мог быть массивом объектов `[{"key": "SMDEV", "aliases": [...]}]`,
+    // а в 1.0 `export.jira_projects` — `Vec<String>`. Нормализуем оба формата, чтобы не уронить десериализацию.
     let jira_url = obj
         .get("integrations")
         .and_then(|v| v.get("jira_base_url"))
@@ -554,8 +616,14 @@ fn migrate_in_memory(val: &mut Value) {
         .get("integrations")
         .and_then(|v| v.get("jira_projects"))
         .and_then(Value::as_array)
-        .cloned();
-    if jira_url.is_some() || jira_projects.is_some() {
+        .map(|arr| normalize_jira_projects(arr));
+    if let Some(exp_obj) = obj.get_mut("export").and_then(Value::as_object_mut) {
+        if let Some(existing) = exp_obj.get("jira_projects").and_then(Value::as_array) {
+            let normalized = normalize_jira_projects(existing);
+            exp_obj.insert("jira_projects".into(), Value::Array(normalized));
+        }
+    }
+    if jira_url.is_some() || jira_projects.as_ref().is_some_and(|p| !p.is_empty()) {
         let exp = obj
             .entry("export")
             .or_insert_with(|| Value::Object(Map::new()));
@@ -678,6 +746,23 @@ fn migrate_in_memory(val: &mut Value) {
     }
 }
 
+fn normalize_jira_projects(arr: &[Value]) -> Vec<Value> {
+    let mut out = Vec::new();
+    for item in arr {
+        let key = item
+            .as_str()
+            .or_else(|| item.get("key").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(k) = key {
+            if !out.iter().any(|v: &Value| v.as_str() == Some(k)) {
+                out.push(Value::String(k.to_string()));
+            }
+        }
+    }
+    out
+}
+
 fn strip_nulls_in_section(root: &mut Map<String, Value>, section: &str, keys: &[&str]) {
     if let Some(sec) = root.get_mut(section).and_then(Value::as_object_mut) {
         for &k in keys {
@@ -747,5 +832,79 @@ mod tests {
         assert_eq!(reloaded.asr.language, "auto");
         // Остальные поля не затёрлись
         assert_eq!(reloaded.asr.preset, "gigaam-v4");
+    }
+
+    #[test]
+    fn migrates_real_068_config_with_jira_object_array_and_nulls() {
+        let dir = tempdir().unwrap();
+        let paths = AppPaths::from_data_dir(dir.path());
+        let raw = r#"{
+            "version": 2,
+            "ui": {
+                "theme": "dark",
+                "aurora": "green",
+                "motion": null,
+                "terms_accepted": ""
+            },
+            "recording": {
+                "out_dir": "/tmp/meet-sync/recordings",
+                "voices_dir": "/tmp/meet-sync/voices",
+                "output_device": "MacBook Pro Speakers",
+                "sample_rate": null,
+                "speaker_name": "Андрей"
+            },
+            "auto_record": {
+                "enabled": true,
+                "grace_minutes": null,
+                "min_call_seconds": 90
+            },
+            "asr": {
+                "preset": null,
+                "language": "ru",
+                "voice_threshold": null
+            },
+            "llm": {
+                "provider": "claude-code",
+                "claude_model": "claude-sonnet-4-6",
+                "effort": null
+            },
+            "integrations": {
+                "jira_base_url": "https://tasks.example.ru",
+                "jira_projects": [
+                    { "key": "SMDEV", "aliases": ["СМДЕВ"] },
+                    { "key": "FACTORY", "aliases": [] },
+                    "FEATURES"
+                ]
+            },
+            "developer": {
+                "http_api_enabled": null,
+                "http_api_port": 8766
+            },
+            "hooks": { "on_finish": "notify" }
+        }"#;
+
+        let cfg = Settings::from_json_str(raw);
+        // Ни одна пользовательская настройка не должна сброситься в default!
+        assert_eq!(cfg.recording.out_dir.as_deref(), Some("/tmp/meet-sync/recordings"));
+        assert_eq!(cfg.recording.voices.as_deref(), Some("/tmp/meet-sync/voices"));
+        assert_eq!(cfg.recording.sys_device.as_deref(), Some("MacBook Pro Speakers"));
+        assert_eq!(cfg.asr.owner_name, "Андрей");
+        assert_eq!(cfg.llm.provider, "claude");
+        assert_eq!(cfg.llm.model.as_deref(), Some("claude-sonnet-4-6"));
+        assert!(cfg.auto_record.enabled);
+        assert_eq!(cfg.auto_record.min_call_seconds, 90.0);
+        // Пустая строка terms_accepted не считается принятыми условиями
+        assert!(!cfg.ui.wizard_completed);
+        // Объектный формат integrations.jira_projects из 0.6.8 корректно преобразован в Vec<String>
+        assert_eq!(cfg.export.jira_base_url.as_deref(), Some("https://tasks.example.ru"));
+        assert_eq!(cfg.export.jira_projects, vec!["SMDEV", "FACTORY", "FEATURES"]);
+
+        // Сохранение на диск и обратное чтение не теряет неизвестные секции 0.6.x
+        fs::write(paths.config_path(), raw).unwrap();
+        cfg.save(&paths).unwrap();
+        let disk_raw = fs::read_to_string(paths.config_path()).unwrap();
+        let disk_val: Value = serde_json::from_str(&disk_raw).unwrap();
+        assert_eq!(disk_val["hooks"]["on_finish"], json!("notify"));
+        assert_eq!(disk_val["integrations"]["jira_projects"][0]["key"], json!("SMDEV"));
     }
 }

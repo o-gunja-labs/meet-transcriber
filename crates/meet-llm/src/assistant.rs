@@ -388,12 +388,40 @@ pub fn ask_live_assistant(
     kb_exclude: &[String],
     message: &str,
 ) -> Result<(ChatEntry, ChatEntry), LlmError> {
+    ask_live_assistant_with_history(
+        folder,
+        &[],
+        live_transcript_lines,
+        cfg,
+        profile,
+        autonomy,
+        kb_exclude,
+        message,
+    )
+}
+
+/// Вариант `ask_live_assistant`, принимающий историю из памяти (`memory_history`) для
+/// пре-митинг чата и временных встреч без папки на диске.
+#[allow(clippy::too_many_arguments)]
+pub fn ask_live_assistant_with_history(
+    folder: Option<&Path>,
+    memory_history: &[ChatEntry],
+    live_transcript_lines: &[String],
+    cfg: &LlmConfig,
+    profile: &str,
+    autonomy: &str,
+    kb_exclude: &[String],
+    message: &str,
+) -> Result<(ChatEntry, ChatEntry), LlmError> {
     let now_ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
 
-    let history = folder.map(load_chat).unwrap_or_default();
+    let history = folder
+        .map(load_chat)
+        .filter(|h| !h.is_empty())
+        .unwrap_or_else(|| memory_history.to_vec());
     let next_seq = history.iter().filter_map(|e| e.seq).max().unwrap_or(0) + 1;
 
     let mut user_extra = Map::new();

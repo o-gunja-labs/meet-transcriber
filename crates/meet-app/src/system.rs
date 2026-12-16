@@ -88,6 +88,14 @@ pub fn app_version() -> &'static str {
     }
 }
 
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
 /// Установить или удалить автозапуск Meet при входе в ОС.
 pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
     #[cfg(target_os = "macos")]
@@ -95,6 +103,11 @@ pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
         let home = std::env::var("HOME").map_err(|e| e.to_string())?;
         let agents_dir = PathBuf::from(home).join("Library").join("LaunchAgents");
         let plist = agents_dir.join("com.meet.desktop.plist");
+        let legacy_plist = agents_dir.join("Meet.plist");
+        // Убираем старый LaunchAgent от 0.6.x, чтобы не запускать две копии
+        if legacy_plist.is_file() {
+            let _ = fs::remove_file(&legacy_plist);
+        }
         if !enabled {
             if plist.is_file() {
                 let _ = fs::remove_file(&plist);
@@ -103,6 +116,7 @@ pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
         }
         fs::create_dir_all(&agents_dir).map_err(|e| e.to_string())?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let exe_escaped = xml_escape(&exe.to_string_lossy());
         let xml = format!(
             r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -112,14 +126,14 @@ pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
   <string>com.meet.desktop</string>
   <key>ProgramArguments</key>
   <array>
-    <string>{}</string>
+    <string>{exe_escaped}</string>
+    <string>--autostart</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
 </dict>
 </plist>
-"#,
-            exe.display()
+"#
         );
         write_atomic(&plist, xml.as_bytes()).map_err(|e| e.to_string())?;
         Ok(true)
@@ -127,11 +141,15 @@ pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
 
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
         use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let key = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run";
         if !enabled {
             let _ = Command::new("reg")
                 .args(["delete", key, "/v", "Meet", "/f"])
+                .creation_flags(CREATE_NO_WINDOW)
                 .output();
             return Ok(false);
         }
@@ -145,9 +163,10 @@ pub fn apply_autostart(enabled: bool) -> Result<bool, String> {
                 "/t",
                 "REG_SZ",
                 "/d",
-                &format!("\"{}\"", exe.display()),
+                &format!("\"{}\" --autostart", exe.display()),
                 "/f",
             ])
+            .creation_flags(CREATE_NO_WINDOW)
             .status()
             .map_err(|e| e.to_string())?;
         if !status.success() {
@@ -175,7 +194,25 @@ pub fn is_autostart_registered() -> bool {
             })
             .unwrap_or(false)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        use std::process::Command;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Meet",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     {
         false
     }
@@ -258,7 +295,7 @@ pub fn read_replacements(paths: &AppPaths) -> Vec<ReplacementRule> {
     out
 }
 
-fn fold_yo(s: &str) -> String {
+pub(crate) fn fold_yo(s: &str) -> String {
     s.replace('ё', "е")
 }
 
@@ -778,12 +815,7 @@ pub fn scan_legacy_artifacts(paths: &AppPaths, settings: &Settings) -> LegacyCle
         }
     }
 
-    // 3. Служебные файлы резидента 0.6.x и временные папки
-    push_path(
-        "legacy-agy-clean",
-        "Временная папка профиля agy-clean",
-        paths.data_dir.join("agy-clean"),
-    );
+    // 3. Служебные файлы резидента 0.6.x (agy-clean используется самим Meet 1.0, его не трогаем!)
     let legacy_files = [
         "watch.log",
         "gpu.lock",
@@ -1309,6 +1341,9 @@ mod tests {
         fs::write(data_dir.join("config.json"), b"{\"version\":3}").unwrap();
         fs::create_dir_all(data_dir.join("models/sherpa-onnx-gigaam")).unwrap();
         fs::write(data_dir.join("models/silero_vad_v5.onnx"), b"onnx").unwrap();
+        // Активный профиль agy-clean используется самим Meet 1.0 и тоже должен выжить
+        fs::create_dir_all(data_dir.join("agy-clean/config")).unwrap();
+        fs::write(data_dir.join("agy-clean/config/mcp_config.json"), b"{}").unwrap();
 
         // Устаревший мусор 0.6.x (должен удалиться)
         fs::create_dir_all(data_dir.join("engine/venv")).unwrap();
@@ -1321,6 +1356,7 @@ mod tests {
         assert!(report.total_bytes >= 3072);
         assert!(report.items.iter().any(|i| i.id == "legacy-engine"));
         assert!(report.items.iter().any(|i| i.id == "legacy-model-gigaam"));
+        assert!(!report.items.iter().any(|i| i.path.contains("agy-clean")));
 
         let res = clean_legacy_artifacts(&paths, &settings);
         assert!(res.errors.is_empty());
@@ -1335,7 +1371,60 @@ mod tests {
         assert!(data_dir.join("config.json").is_file());
         assert!(data_dir.join("models/sherpa-onnx-gigaam").is_dir());
         assert!(data_dir.join("models/silero_vad_v5.onnx").is_file());
+        assert!(data_dir.join("agy-clean/config/mcp_config.json").is_file());
 
         let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn fold_yo_normalizes_cyrillic_and_deduplicates_replacement_rules() {
+        assert_eq!(fold_yo(&"Артём".to_lowercase()), fold_yo(&"артем".to_lowercase()));
+
+        let dir = std::env::temp_dir().join(format!("meet-repl-test-{}", Uuid::new_v4().simple()));
+        fs::create_dir_all(&dir).unwrap();
+        let tr = serde_json::json!({
+            "segments": [
+                { "start": 0.0, "end": 2.0, "speaker": "Вы", "text": "Подключаем кликхаус и кафку" }
+            ]
+        });
+        fs::write(dir.join("transcript.json"), tr.to_string()).unwrap();
+
+        let rules = vec![ReplacementRule {
+            find: "кликхаус".into(),
+            replace: "ClickHouse".into(),
+            case_sensitive: false,
+        }];
+        let changed = apply_replacements_to_folder(&dir, &rules);
+        assert_eq!(changed, 1);
+        let after = fs::read_to_string(dir.join("transcript.json")).unwrap();
+        assert!(after.contains("ClickHouse"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tauri_deadlock_guard_critical_commands_must_be_async() {
+        // Охранный тест против Tauri 2 / wry#583 и tray.set_tooltip deadlock:
+        // команды, управляющие записью и созданием/показом окон, обязаны быть `pub async fn`,
+        // чтобы никогда не выполняться синхронно на главном UI-потоке.
+        let src = include_str!("commands.rs");
+        for fn_name in [
+            "start_recording",
+            "stop_recording",
+            "set_recording_title",
+            "open_live_hud",
+            "close_live_hud",
+            "set_hud_mode",
+            "set_hud_pinned",
+            "toggle_hud_maximize",
+            "show_main_window",
+            "hide_tray_panel",
+        ] {
+            let expected = format!("pub async fn {fn_name}");
+            assert!(
+                src.contains(&expected),
+                "Критическая Tauri-команда `{fn_name}` должна быть объявлена как `{expected}` (защита от deadlock на main thread)"
+            );
+        }
     }
 }

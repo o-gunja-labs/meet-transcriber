@@ -7,7 +7,10 @@ use meet_audio::{
     WatcherAction, WatcherConfig, WatcherSnapshot, LIVE_SAMPLE_RATE,
 };
 use meet_core::{AppPaths, ChatEntry, Settings};
-use meet_llm::{ask_live_assistant as llm_ask_live, clear_chat, load_chat, LlmConfig};
+use meet_llm::{
+    append_chat_entry, ask_live_assistant_with_history as llm_ask_live, clear_chat, load_chat,
+    LlmConfig,
+};
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
 use serde::{Deserialize, Serialize};
@@ -119,11 +122,26 @@ impl RecorderManager {
                     if !should_stop {
                         return;
                     }
-                    let min_s = this.settings.read().unwrap().auto_record.min_call_seconds;
+                    let (min_s, grace_s) = {
+                        let s = this.settings.read().unwrap();
+                        (
+                            s.auto_record.min_call_seconds,
+                            (s.auto_record.grace_minutes * 60.0).max(0.0),
+                        )
+                    };
                     let elapsed = this.snapshot().elapsed_s;
-                    let discard = elapsed < min_s;
-                    info!(reason = %reason, elapsed_s = elapsed, discard, "Автозапись: звонок завершён");
-                    let _ = this.stop_recording(discard);
+                    // Вычитаем грейс-период из полной длительности, а короткий звонок не удаляем
+                    // с диска, а лишь не отправляем в авторасшифровку (как в 0.6.8).
+                    let effective_s = (elapsed - grace_s).max(0.0);
+                    let skip_auto_transcribe = effective_s < min_s;
+                    info!(
+                        reason = %reason,
+                        elapsed_s = elapsed,
+                        effective_s = effective_s,
+                        skip_auto_transcribe,
+                        "Автозапись: звонок завершён"
+                    );
+                    let _ = this.stop_recording_inner(false, skip_auto_transcribe);
                 }
                 WatcherAction::None => {}
             }
@@ -218,8 +236,18 @@ impl RecorderManager {
             )
         };
 
+        let mem_history = if folder.is_none() {
+            self.live_chat_mem
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let (user_entry, assistant_entry) = llm_ask_live(
             folder.as_deref(),
+            &mem_history,
             &lines,
             &cfg,
             &profile,
@@ -299,14 +327,21 @@ impl RecorderManager {
         let session = RecordingSession::start(cfg).map_err(|e| e.to_string())?;
         let pcm_tap = session.pcm_tap();
         let snap = session.snapshot();
+        let session_folder = (!temporary).then(|| session.folder().to_path_buf());
         *guard = Some(session);
         drop(guard);
 
-        // Очищаем живые реплики и чат прошлой сессии и запускаем фоновую живую расшифровку
+        // Очищаем живые реплики прошлой сессии; пре-митинг сообщения из памяти переносим
+        // в `assistant/chat.jsonl` новой записи (если она не временная), чтобы чат не терялся.
         if let Ok(mut g) = self.live_segments.lock() {
             g.clear();
         }
         if let Ok(mut g) = self.live_chat_mem.lock() {
+            if let Some(ref dir) = session_folder {
+                for entry in g.iter() {
+                    let _ = append_chat_entry(dir, entry);
+                }
+            }
             g.clear();
         }
         self.spawn_live_asr(pcm_tap, models_dir, preset, language, owner_name);
@@ -430,6 +465,14 @@ impl RecorderManager {
     }
 
     pub fn stop_recording(&self, discard: bool) -> Result<FinishedRecording, String> {
+        self.stop_recording_inner(discard, false)
+    }
+
+    fn stop_recording_inner(
+        &self,
+        discard: bool,
+        skip_auto_transcribe: bool,
+    ) -> Result<FinishedRecording, String> {
         if let Ok(mut slot) = self.live_stop.lock() {
             if let Some(flag) = slot.take() {
                 flag.store(true, Ordering::SeqCst);
@@ -456,7 +499,7 @@ impl RecorderManager {
             self.emit_event("library:updated", &finished.id);
 
             let settings = self.settings.read().unwrap().clone();
-            if settings.asr.auto_transcribe {
+            if settings.asr.auto_transcribe && !skip_auto_transcribe {
                 if let Ok(dir) = self.store.recording_dir(&finished.id) {
                     let _ = self.jobs.enqueue_transcribe(
                         finished.id.clone(),

@@ -156,7 +156,59 @@ pub fn rename_recording_speaker(
         }
     }
 
+    // Обновляем отображаемое имя в `<date>_speakers.json`, чтобы повторное переименование
+    // не потеряло связь с эмбеддингом спикера.
+    rename_speaker_in_embeddings_file(folder, &old_nfc, &new_nfc);
+
     Ok(updated)
+}
+
+fn rename_speaker_in_embeddings_file(folder: &Path, old_nfc: &str, new_nfc: &str) {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or_default();
+        if !name.ends_with("_speakers.json") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            continue;
+        };
+        let mut modified = false;
+        if let Some(arr) = val.get_mut("speakers").and_then(|s| s.as_array_mut()) {
+            for item in arr {
+                let matches = item
+                    .get("display")
+                    .and_then(|d| d.as_str())
+                    .map(|s| s.trim().nfc().collect::<String>() == old_nfc)
+                    .unwrap_or(false)
+                    || item
+                        .get("label")
+                        .and_then(|l| l.as_str())
+                        .map(|s| s.trim().nfc().collect::<String>() == old_nfc)
+                        .unwrap_or(false);
+                if matches {
+                    if let Some(obj) = item.as_object_mut() {
+                        obj.insert("display".into(), serde_json::Value::String(new_nfc.to_string()));
+                        modified = true;
+                    }
+                }
+            }
+        }
+        if modified {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&val) {
+                let _ = write_atomic(&path, &bytes);
+            }
+        }
+    }
 }
 
 /// Отменить последнюю правку спикеров (`transcript.json.bak` -> `transcript.json`).
@@ -345,4 +397,65 @@ fn append_voice_sample(
     let json = serde_json::to_string_pretty(&vf)?;
     write_atomic(&path, json.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn double_rename_preserves_embedding_and_saves_to_voice_db() {
+        let dir = tempdir().unwrap();
+        let rec = dir.path().join("2026-12-16_11-00");
+        let voices = dir.path().join("voices");
+        fs::create_dir_all(&rec).unwrap();
+        fs::create_dir_all(&voices).unwrap();
+
+        let transcript = serde_json::json!({
+            "segments": [
+                { "start": 0.0, "end": 4.0, "speaker": "Спикер 1", "text": "Привет всем" },
+                { "start": 4.0, "end": 7.0, "speaker": "Вы", "text": "Начинаем" }
+            ],
+            "speakers": { "SPEAKER_00": "Спикер 1" }
+        });
+        fs::write(rec.join("transcript.json"), transcript.to_string()).unwrap();
+
+        let speakers_json = serde_json::json!({
+            "speakers": [
+                {
+                    "label": "SPEAKER_00",
+                    "display": "Спикер 1",
+                    "embedding": [0.5, 0.5, 0.5, 0.5]
+                }
+            ]
+        });
+        fs::write(
+            rec.join("2026-12-16_speakers.json"),
+            speakers_json.to_string(),
+        )
+        .unwrap();
+
+        // 1. Первое переименование БЕЗ сохранения в базу голосов
+        let n1 = rename_recording_speaker(&rec, &voices, "2026-12-16_11-00", "Спикер 1", "Коллега", false).unwrap();
+        assert_eq!(n1, 1);
+        assert!(!voices.join("Коллега.json").exists());
+
+        // 2. Второе переименование С сохранением в базу — эмбеддинг не должен был потеряться!
+        let n2 = rename_recording_speaker(&rec, &voices, "2026-12-16_11-00", "Коллега", "Иван Петров", true).unwrap();
+        assert_eq!(n2, 1);
+        assert!(voices.join("Иван Петров.json").is_file());
+
+        // 3. Undo возвращает имя "Коллега"
+        assert!(undo_speaker_edit(&rec).unwrap());
+        let tr_after: Transcript =
+            serde_json::from_str(&fs::read_to_string(rec.join("transcript.json")).unwrap()).unwrap();
+        assert_eq!(tr_after.segments[0].speaker, "Коллега");
+
+        // 4. Редактирование текста реплики
+        assert!(edit_segment_text(&rec, 0, "Добрый день всем").unwrap());
+        let tr_edited: Transcript =
+            serde_json::from_str(&fs::read_to_string(rec.join("transcript.json")).unwrap()).unwrap();
+        assert_eq!(tr_edited.segments[0].text, "Добрый день всем");
+    }
 }

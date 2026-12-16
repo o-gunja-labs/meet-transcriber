@@ -233,12 +233,37 @@ where
             total_bytes: total_bytes.max(downloaded),
             stage: "extracting".to_string(),
         });
-        let f = File::open(&tmp_path)?;
-        let dec = BzDecoder::new(f);
-        let mut archive = Archive::new(dec);
-        let res = archive.unpack(models_dir);
+        // Распаковываем во временную папку и переносим целевую директорию модели атомарно,
+        // чтобы обрыв на полпути не оставил битую модель, помеченную как установленную.
+        let stage_dir = models_dir.join(format!(".extract-{}-{}", id, std::process::id()));
+        if stage_dir.exists() {
+            let _ = fs::remove_dir_all(&stage_dir);
+        }
+        fs::create_dir_all(&stage_dir)?;
+
+        let unpack_res = (|| -> std::io::Result<()> {
+            let f = File::open(&tmp_path)?;
+            let dec = BzDecoder::new(f);
+            let mut archive = Archive::new(dec);
+            archive.unpack(&stage_dir)?;
+            for entry in fs::read_dir(&stage_dir)? {
+                let entry = entry?;
+                let src = entry.path();
+                let dst = models_dir.join(entry.file_name());
+                if dst.exists() {
+                    if dst.is_dir() {
+                        fs::remove_dir_all(&dst)?;
+                    } else {
+                        fs::remove_file(&dst)?;
+                    }
+                }
+                fs::rename(&src, &dst)?;
+            }
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&stage_dir);
         let _ = fs::remove_file(&tmp_path);
-        res?;
+        unpack_res?;
     } else {
         if let Some(parent) = marker.parent() {
             fs::create_dir_all(parent)?;
