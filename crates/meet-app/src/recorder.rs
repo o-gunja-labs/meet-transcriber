@@ -480,18 +480,23 @@ impl RecorderManager {
     }
 
     fn update_tray_tooltip(&self, recording: bool) {
-        if let Ok(g) = self.app.lock() {
-            if let Some(ref app) = *g {
-                if let Some(tray) = app.tray_by_id("main-tray") {
-                    let tip = if recording {
-                        "Meet — идёт запись"
-                    } else {
-                        "Meet"
-                    };
-                    let _ = tray.set_tooltip(Some(tip));
-                }
+        let app = self.app.lock().ok().and_then(|g| g.clone());
+        let Some(app) = app else {
+            return;
+        };
+        let tip = if recording {
+            "Meet — идёт запись"
+        } else {
+            "Meet"
+        };
+        // Выполняем на фоновом потоке, чтобы вызов `tray.set_tooltip` (который в Tauri 2
+        // синхронно ждёт main thread через run_on_main_thread + rx.recv) никогда не мог
+        // привести к deadlock, даже если кто-то позовёт метод с главного потока.
+        thread::spawn(move || {
+            if let Some(tray) = app.tray_by_id("main-tray") {
+                let _ = tray.set_tooltip(Some(tip));
             }
-        }
+        });
     }
 }
 

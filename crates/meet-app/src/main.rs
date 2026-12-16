@@ -247,22 +247,30 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "open" => windows::show_main_window(app),
             "open_hud" => {
-                let _ = windows::open_live_hud(app);
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _ = windows::open_live_hud(&handle);
+                });
             }
             "toggle_record" => {
-                let st = app.state::<AppState>();
-                if st.recorder.is_recording() {
-                    let _ = st.recorder.stop_recording(false);
-                } else {
-                    let _ = st.recorder.start_recording(None, false);
-                }
+                let recorder = app.state::<AppState>().recorder.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if recorder.is_recording() {
+                        let _ = recorder.stop_recording(false);
+                    } else {
+                        let _ = recorder.start_recording(None, false);
+                    }
+                });
             }
             "temp_record" => {
-                let st = app.state::<AppState>();
-                if !st.recorder.is_recording() {
-                    let _ = st.recorder.start_recording(Some("Временная встреча".into()), true);
-                    let _ = windows::open_live_hud(app);
-                }
+                let recorder = app.state::<AppState>().recorder.clone();
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if !recorder.is_recording() {
+                        let _ = recorder.start_recording(Some("Временная встреча".into()), true);
+                        let _ = windows::open_live_hud(&handle);
+                    }
+                });
             }
             "toggle_auto_record" => {
                 let st = app.state::<AppState>();
@@ -276,11 +284,14 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let _ = app.emit("settings:updated", &updated);
             }
             "quit" => {
-                let st = app.state::<AppState>();
-                if st.recorder.is_recording() {
-                    let _ = st.recorder.stop_recording(false);
-                }
-                app.exit(0);
+                let recorder = app.state::<AppState>().recorder.clone();
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if recorder.is_recording() {
+                        let _ = recorder.stop_recording(false);
+                    }
+                    handle.exit(0);
+                });
             }
             _ => {}
         })
@@ -292,7 +303,11 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 ..
             } = event
             {
-                windows::toggle_tray_panel(tray.app_handle(), position.x, position.y);
+                let handle = tray.app_handle().clone();
+                let (px, py) = (position.x, position.y);
+                tauri::async_runtime::spawn_blocking(move || {
+                    windows::toggle_tray_panel(&handle, px, py);
+                });
             }
         });
 

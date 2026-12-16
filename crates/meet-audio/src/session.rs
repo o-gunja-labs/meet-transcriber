@@ -705,6 +705,7 @@ fn run_mic_loop(
         }
 
         let stream_broken = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(TRACK_CHANNEL_CAPACITY);
         let stream_result = build_cpal_input_stream(
             &device,
@@ -712,6 +713,7 @@ fn run_mic_loop(
             sample_format,
             tx,
             Arc::clone(&stream_broken),
+            Arc::clone(&writer_stop),
         );
 
         let Ok(stream) = stream_result else {
@@ -732,9 +734,12 @@ fn run_mic_loop(
             Arc::clone(&tap),
             session_start,
             true,
+            Arc::clone(&writer_stop),
         );
 
         if stream.play().is_err() {
+            writer_stop.store(true, Ordering::SeqCst);
+            let _ = stream.pause();
             drop(stream);
             let _ = writer_handle.join();
             sleep_interruptible(&stop, Duration::from_secs(backoff_s));
@@ -744,7 +749,7 @@ fn run_mic_loop(
 
         let opened_at = Instant::now();
         while !stop.load(Ordering::Relaxed) && !stream_broken.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(100));
             let dead = state
                 .lock()
                 .map(|s| {
@@ -760,6 +765,10 @@ fn run_mic_loop(
                 backoff_s = 2;
             }
         }
+        // Явно ставим флаг остановки и паузу CoreAudio/WASAPI перед drop(stream):
+        // в cpal 0.15 на CoreAudio сам drop(stream) может не отпустить tx из IOThread.
+        writer_stop.store(true, Ordering::SeqCst);
+        let _ = stream.pause();
         drop(stream);
         let _ = writer_handle.join();
         if let Ok(mut s) = state.lock() {
@@ -812,8 +821,23 @@ fn run_sys_loop(
     while !stop.load(Ordering::Relaxed) {
         match audiotap::spawn_stream(&mac_capture, self_pid) {
             Ok((mut child, rate)) => {
+                if stop.load(Ordering::SeqCst) {
+                    let _ = child.stdin.take();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 if let Ok(mut slot) = stdin_slot.lock() {
                     *slot = child.stdin.take();
+                }
+                // Повторная проверка после записи stdin_slot — исключает гонку с stop()
+                if stop.load(Ordering::SeqCst) {
+                    if let Ok(mut slot) = stdin_slot.lock() {
+                        let _ = slot.take();
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
                 }
                 if let Ok(mut s) = state.lock() {
                     s.reset_rate(rate);
@@ -927,6 +951,7 @@ fn run_sys_loop(
         }
 
         let stream_broken = Arc::new(AtomicBool::new(false));
+        let writer_stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(TRACK_CHANNEL_CAPACITY);
         let stream_result = build_cpal_input_stream(
             &device,
@@ -934,6 +959,7 @@ fn run_sys_loop(
             sample_format,
             tx,
             Arc::clone(&stream_broken),
+            Arc::clone(&writer_stop),
         );
 
         let Ok(stream) = stream_result else {
@@ -954,9 +980,12 @@ fn run_sys_loop(
             Arc::clone(&tap),
             session_start,
             false,
+            Arc::clone(&writer_stop),
         );
 
         if stream.play().is_err() {
+            writer_stop.store(true, Ordering::SeqCst);
+            let _ = stream.pause();
             drop(stream);
             let _ = writer_handle.join();
             sleep_interruptible(&stop, Duration::from_secs(backoff_s));
@@ -965,8 +994,10 @@ fn run_sys_loop(
         }
 
         while !stop.load(Ordering::Relaxed) && !stream_broken.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(100));
         }
+        writer_stop.store(true, Ordering::SeqCst);
+        let _ = stream.pause();
         drop(stream);
         let _ = writer_handle.join();
         if let Ok(mut s) = state.lock() {
@@ -976,6 +1007,7 @@ fn run_sys_loop(
 }
 
 /// Выделенный фоновый поток кодирования Opus + заполнения PcmRing, полностью развязанный с RT-колбэком cpal.
+#[allow(clippy::too_many_arguments)]
 fn spawn_track_writer(
     rx: mpsc::Receiver<Vec<f32>>,
     channels: usize,
@@ -984,9 +1016,10 @@ fn spawn_track_writer(
     tap: Arc<PcmTap>,
     session_start: Instant,
     is_mic: bool,
+    stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
     thread::spawn(move || {
-        while let Ok(samples) = rx.recv() {
+        let handle_chunk = |samples: Vec<f32>| {
             if is_mic {
                 meters.update_mic(&samples);
             } else {
@@ -995,6 +1028,21 @@ fn spawn_track_writer(
             if let Ok(mut s) = state.lock() {
                 let ring = if is_mic { &tap.mic } else { &tap.sys };
                 s.ingest(&samples, channels, session_start, Instant::now(), Some(ring));
+            }
+        };
+
+        loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(samples) => handle_chunk(samples),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if stop.load(Ordering::Relaxed) {
+                        while let Ok(samples) = rx.try_recv() {
+                            handle_chunk(samples);
+                        }
+                        break;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
         }
     })
@@ -1006,6 +1054,7 @@ fn build_cpal_input_stream(
     format: SampleFormat,
     tx: mpsc::SyncSender<Vec<f32>>,
     broken: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
 ) -> Result<Stream, cpal::BuildStreamError> {
     let err_flag = Arc::clone(&broken);
     let err_fn = move |err| {
@@ -1019,7 +1068,9 @@ fn build_cpal_input_stream(
         SampleFormat::F32 => device.build_input_stream(
             config,
             move |data: &[f32], _| {
-                let _ = tx.try_send(data.to_vec());
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = tx.try_send(data.to_vec());
+                }
             },
             err_fn,
             None,
@@ -1027,8 +1078,10 @@ fn build_cpal_input_stream(
         SampleFormat::I16 => device.build_input_stream(
             config,
             move |data: &[i16], _| {
-                let buf: Vec<f32> = data.iter().map(|&v| v as f32 / 32768.0).collect();
-                let _ = tx.try_send(buf);
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data.iter().map(|&v| v as f32 / 32768.0).collect();
+                    let _ = tx.try_send(buf);
+                }
             },
             err_fn,
             None,
@@ -1036,8 +1089,13 @@ fn build_cpal_input_stream(
         SampleFormat::U16 => device.build_input_stream(
             config,
             move |data: &[u16], _| {
-                let buf: Vec<f32> = data.iter().map(|&v| (v as f32 / 32768.0) - 1.0).collect();
-                let _ = tx.try_send(buf);
+                if !stop.load(Ordering::Relaxed) {
+                    let buf: Vec<f32> = data
+                        .iter()
+                        .map(|&v| (v as f32 / 32768.0) - 1.0)
+                        .collect();
+                    let _ = tx.try_send(buf);
+                }
             },
             err_fn,
             None,
@@ -1045,7 +1103,9 @@ fn build_cpal_input_stream(
         _ => device.build_input_stream(
             config,
             move |data: &[f32], _| {
-                let _ = tx.try_send(data.to_vec());
+                if !stop.load(Ordering::Relaxed) {
+                    let _ = tx.try_send(data.to_vec());
+                }
             },
             err_fn,
             None,

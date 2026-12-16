@@ -155,7 +155,7 @@ mod imp {
         let bin = find_audiotap_bin()
             .ok_or_else(|| "Помощник meet-audiotap не найден".to_string())?;
         let src_arg = if source == "screencapturekit" || source == "screen" {
-            "screen"
+            "screencapturekit"
         } else {
             "process_tap"
         };
@@ -173,7 +173,7 @@ mod imp {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::null())
             .spawn()
             .map_err(|e| format!("Не удалось запустить meet-audiotap: {e}"))?;
 

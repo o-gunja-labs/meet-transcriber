@@ -173,9 +173,10 @@ async fn rec_status(State(st): State<ApiState>) -> Json<serde_json::Value> {
 async fn rec_start(
     State(st): State<ApiState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let snap = st
-        .recorder
-        .start_recording(None, false)
+    let recorder = st.recorder.clone();
+    let snap = tokio::task::spawn_blocking(move || recorder.start_recording(None, false))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::CONFLICT, e))?;
     Ok(Json(serde_json::json!(snap)))
 }
@@ -183,9 +184,10 @@ async fn rec_start(
 async fn rec_stop(
     State(st): State<ApiState>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let fin = st
-        .recorder
-        .stop_recording(false)
+    let recorder = st.recorder.clone();
+    let fin = tokio::task::spawn_blocking(move || recorder.stop_recording(false))
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     Ok(Json(serde_json::json!(fin)))
 }

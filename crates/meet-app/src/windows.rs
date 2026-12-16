@@ -105,27 +105,47 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
 
     let win = builder.build().map_err(|e| e.to_string())?;
 
-    if let (Some(x), Some(y)) = (saved.x, saved.y) {
+    let restored = saved
+        .x
+        .zip(saved.y)
+        .filter(|&(x, y)| position_is_visible(&win, x, y));
+
+    if let Some((x, y)) = restored {
         let _ = win.set_position(PhysicalPosition::new(x, y));
-    } else if let Ok(Some(mon)) = win.current_monitor() {
+    } else if let Ok(Some(mon)) = win.current_monitor().or_else(|_| win.primary_monitor()) {
         let scale = mon.scale_factor();
-        let sw = mon.size().width as f64 / scale;
-        let sh = mon.size().height as f64 / scale;
-        let x = (sw - w_init - 20.0).max(20.0);
-        let y = (sh - h_init - 36.0).max(40.0);
+        let area = mon.work_area();
+        let ax = area.position.x as f64 / scale;
+        let ay = area.position.y as f64 / scale;
+        let sw = area.size.width as f64 / scale;
+        let sh = area.size.height as f64 / scale;
+        let x = ax + (sw - w_init - 20.0).max(20.0);
+        let y = ay + (sh - h_init - 36.0).max(40.0);
         let _ = win.set_position(LogicalPosition::new(x, y));
     }
 
-    // Запоминаем перемещение и размер окна HUD
+    let _ = win.show();
+    let _ = win.set_focus();
+
+    // Запоминаем перемещение и размер окна HUD (игнорируем Windows -32000 при сворачивании)
     let win_track = win.clone();
     win.on_window_event(move |ev| match ev {
         WindowEvent::Moved(pos) => {
+            if pos.x <= -10_000
+                || pos.y <= -10_000
+                || win_track.is_minimized().unwrap_or(false)
+            {
+                return;
+            }
             let mut st = load_live_state();
             st.x = Some(pos.x);
             st.y = Some(pos.y);
             save_live_state(&st);
         }
         WindowEvent::Resized(size) => {
+            if size.width == 0 || size.height == 0 || win_track.is_minimized().unwrap_or(false) {
+                return;
+            }
             if let Ok(scale) = win_track.scale_factor() {
                 let lw = size.width as f64 / scale;
                 let lh = size.height as f64 / scale;
@@ -142,6 +162,28 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     });
 
     Ok(())
+}
+
+/// Проверить, что сохранённая точка (левый верхний угол окна) попадает в видимую область
+/// хотя бы одного подключённого монитора (защита от `-32000` на Windows и отключённых экранов).
+fn position_is_visible(win: &tauri::WebviewWindow, x: i32, y: i32) -> bool {
+    if x <= -10_000 || y <= -10_000 {
+        return false;
+    }
+    let Ok(monitors) = win.available_monitors() else {
+        return false;
+    };
+    if monitors.is_empty() {
+        return false;
+    }
+    monitors.iter().any(|m| {
+        let area = m.work_area();
+        let left = area.position.x - 80;
+        let top = area.position.y - 20;
+        let right = area.position.x + area.size.width as i32 - 80;
+        let bottom = area.position.y + area.size.height as i32 - 48;
+        x >= left && x <= right && y >= top && y <= bottom
+    })
 }
 
 /// Переключить геометрию HUD: "pill" (1 строка), "chat" (440×560), "wide" (800×560 с живой расшифровкой).

@@ -296,30 +296,39 @@ pub fn list_jobs(state: State<'_, AppState>) -> Vec<JobInfo> {
 }
 
 #[tauri::command]
-pub fn start_recording(
+pub async fn start_recording(
     state: State<'_, AppState>,
     title: Option<String>,
     temporary: Option<bool>,
 ) -> Result<RecordingSnapshot, String> {
-    state
-        .recorder
-        .start_recording(title, temporary.unwrap_or(false))
+    let recorder = state.recorder.clone();
+    let temp = temporary.unwrap_or(false);
+    tokio::task::spawn_blocking(move || recorder.start_recording(title, temp))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn stop_recording(
+pub async fn stop_recording(
     state: State<'_, AppState>,
     discard: Option<bool>,
 ) -> Result<FinishedRecording, String> {
-    state.recorder.stop_recording(discard.unwrap_or(false))
+    let recorder = state.recorder.clone();
+    let disc = discard.unwrap_or(false);
+    tokio::task::spawn_blocking(move || recorder.stop_recording(disc))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub fn set_recording_title(
+pub async fn set_recording_title(
     state: State<'_, AppState>,
     title: Option<String>,
-) -> RecordingSnapshot {
-    state.recorder.set_title(title)
+) -> Result<RecordingSnapshot, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.set_title(title))
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -590,23 +599,25 @@ pub fn delete_recording(
     Ok(())
 }
 
+// Оконные команды обязаны быть async: в Tauri 2 создание/изменение WebviewWindow
+// из синхронной команды приводит к deadlock WebView2 на Windows.
 #[tauri::command]
-pub fn open_live_hud(app: AppHandle) -> Result<(), String> {
+pub async fn open_live_hud(app: AppHandle) -> Result<(), String> {
     windows::open_live_hud(&app)
 }
 
 #[tauri::command]
-pub fn close_live_hud(app: AppHandle) {
+pub async fn close_live_hud(app: AppHandle) {
     windows::close_live_hud(&app);
 }
 
 #[tauri::command]
-pub fn set_hud_mode(app: AppHandle, mode: String) -> Result<(), String> {
+pub async fn set_hud_mode(app: AppHandle, mode: String) -> Result<(), String> {
     windows::set_hud_mode(&app, &mode)
 }
 
 #[tauri::command]
-pub fn set_hud_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
+pub async fn set_hud_pinned(app: AppHandle, pinned: bool) -> Result<bool, String> {
     windows::set_hud_pinned(&app, pinned)
 }
 
@@ -616,7 +627,7 @@ pub fn get_hud_pinned() -> bool {
 }
 
 #[tauri::command]
-pub fn toggle_hud_maximize(app: AppHandle) -> Result<bool, String> {
+pub async fn toggle_hud_maximize(app: AppHandle) -> Result<bool, String> {
     windows::toggle_hud_maximize(&app)
 }
 
@@ -637,13 +648,13 @@ pub async fn pick_chat_attachment(app: AppHandle) -> Option<String> {
 }
 
 #[tauri::command]
-pub fn show_main_window(app: AppHandle) {
+pub async fn show_main_window(app: AppHandle) {
     windows::hide_tray_panel(&app);
     windows::show_main_window(&app);
 }
 
 #[tauri::command]
-pub fn hide_tray_panel(app: AppHandle) {
+pub async fn hide_tray_panel(app: AppHandle) {
     windows::hide_tray_panel(&app);
 }
 
