@@ -85,6 +85,9 @@ pub struct RecordingSnapshot {
     pub auto_started: bool,
     pub call_app: Option<String>,
     pub warnings: Vec<String>,
+    /// Сколько секунд подряд на обеих дорожках нет речи (для автозавершения по тишине).
+    #[serde(default)]
+    pub silent_for_s: f64,
 }
 
 impl Default for RecordingSnapshot {
@@ -105,6 +108,7 @@ impl Default for RecordingSnapshot {
             auto_started: false,
             call_app: None,
             warnings: Vec::new(),
+            silent_for_s: 0.0,
         }
     }
 }
@@ -453,29 +457,40 @@ impl RecordingSession {
         self.temporary.load(Ordering::SeqCst)
     }
 
+    /// Сбросить счётчик тишины (пользователь нажал «Не останавливать»).
+    pub fn reset_silence_timer(&self) {
+        let now_s = self.start_instant.elapsed().as_secs_f64();
+        if let Ok(mut s) = self.mic_state.lock() {
+            s.last_speech_s = now_s;
+        }
+        if let Ok(mut s) = self.sys_state.lock() {
+            s.last_speech_s = now_s;
+        }
+    }
+
     pub fn snapshot(&self) -> RecordingSnapshot {
         let mut warnings = Vec::new();
-        let (mic_ok, mic_device) = self
+        let (mic_ok, mic_device, mic_last_speech) = self
             .mic_state
             .lock()
             .map(|s| {
                 if let Some(ref w) = s.warning {
                     warnings.push(w.clone());
                 }
-                (s.active, s.device_name.clone())
+                (s.active, s.device_name.clone(), s.last_speech_s)
             })
-            .unwrap_or((false, None));
+            .unwrap_or((false, None, 0.0));
 
-        let sys_ok = self
+        let (sys_ok, sys_last_speech) = self
             .sys_state
             .lock()
             .map(|s| {
                 if let Some(ref w) = s.warning {
                     warnings.push(w.clone());
                 }
-                s.active
+                (s.active, s.last_speech_s)
             })
-            .unwrap_or(false);
+            .unwrap_or((false, 0.0));
 
         let sys_source = if cfg!(target_os = "macos") {
             self.config.mac_capture.clone()
@@ -483,12 +498,16 @@ impl RecordingSession {
             "wasapi_loopback".to_string()
         };
 
+        let elapsed_s = self.start_instant.elapsed().as_secs_f64();
+        let last_speech_s = mic_last_speech.max(sys_last_speech);
+        let silent_for_s = (elapsed_s - last_speech_s).max(0.0);
+
         RecordingSnapshot {
             active: true,
             id: Some(self.id.clone()),
             folder: Some(self.folder.to_string_lossy().into_owned()),
             title: self.title.lock().ok().and_then(|t| t.clone()),
-            elapsed_s: self.start_instant.elapsed().as_secs_f64(),
+            elapsed_s,
             mic_level: self.meters.mic(),
             sys_level: self.meters.sys(),
             mic_ok,
@@ -499,6 +518,7 @@ impl RecordingSession {
             auto_started: self.config.auto_started,
             call_app: self.config.call_app.clone(),
             warnings,
+            silent_for_s,
         }
     }
 

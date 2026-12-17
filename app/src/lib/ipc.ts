@@ -102,6 +102,7 @@ export const api = {
     invoke<RecordingSnapshot>("set_recording_title", { title }),
   keepTemporaryRecording: () =>
     invoke<RecordingSnapshot>("keep_temporary_recording"),
+  extendRecordingSilence: () => invoke<void>("extend_recording_silence"),
   getRecordingStatus: () => invoke<RecordingSnapshot>("get_recording_status"),
   listAudioDevices: () => invoke<AudioDevices>("list_audio_devices"),
   checkAudioPermissions: () => invoke<AudioPermissions>("check_audio_permissions"),

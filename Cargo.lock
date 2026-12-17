@@ -2774,6 +2774,7 @@ name = "meet-app"
 version = "1.0.0"
 dependencies = [
  "axum",
+ "block2",
  "bzip2 0.5.2",
  "chrono",
  "hound",

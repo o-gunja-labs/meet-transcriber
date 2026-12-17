@@ -326,6 +326,36 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               onCheckedChange={(v) => onPatch({ recording: { skip_bluetooth_mic: v } })}
             />
           </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Автозавершение при тишине</span>
+                <InfoTip text="Если на микрофоне и у собеседников нет речи дольше выбранного времени, запись остановится и сохранится автоматически. За минуту до остановки появится кнопка «Не останавливать»." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Защита от забытой записи после окончания встречи
+              </div>
+            </div>
+            <SelectField
+              aria-label="Автозавершение при тишине"
+              value={String(settings.recording.auto_stop_silence_minutes ?? 15)}
+              onValueChange={(v) =>
+                onPatch({
+                  recording: { auto_stop_silence_minutes: Number(v) || 0 },
+                })
+              }
+              options={[
+                { value: "0", label: "Выключено" },
+                { value: "5", label: "Через 5 мин" },
+                { value: "10", label: "Через 10 мин" },
+                { value: "15", label: "Через 15 мин" },
+                { value: "30", label: "Через 30 мин" },
+                { value: "60", label: "Через 60 мин" },
+              ]}
+              className="w-44"
+            />
+          </div>
         </div>
       </section>
 

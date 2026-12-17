@@ -10,9 +10,10 @@ import { useRecordingStore } from "../lib/recordingStore";
 
 interface Props {
   onStopped: (recordingId: string | null) => void;
+  onOpenActiveView?: () => void;
 }
 
-export function RecordingBar({ onStopped }: Props) {
+export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
   const rec = useRecordingStore((s) => s.recording);
   const [title, setTitle] = useState(rec.title ?? "");
   const [busy, setBusy] = useState(false);
@@ -134,6 +135,16 @@ export function RecordingBar({ onStopped }: Props) {
         )}
 
         <div className="flex items-center gap-1.5">
+          {onOpenActiveView && (
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={onOpenActiveView}
+              className="h-7 rounded-lg px-2.5 text-xs"
+            >
+              Экран записи
+            </Button>
+          )}
           <Button
             size="sm"
             variant="secondary"

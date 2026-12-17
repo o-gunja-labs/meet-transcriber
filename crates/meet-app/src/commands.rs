@@ -423,6 +423,11 @@ pub async fn keep_temporary_recording(
 }
 
 #[tauri::command]
+pub fn extend_recording_silence(state: State<'_, AppState>) {
+    state.recorder.reset_silence_timer();
+}
+
+#[tauri::command]
 pub fn get_recording_status(state: State<'_, AppState>) -> RecordingSnapshot {
     state.recorder.snapshot()
 }

@@ -420,6 +420,22 @@ export function AiSettings({ settings, onPatch }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Голосовые ответы и кнопки на звонке</span>
+                <InfoTip text="Во время встречи можно обратиться к ассистенту вслух («Ассистент, …», «Мит, …») или подтвердить предложенную им кнопку голосом («Да, проверь», «Глянь», «Не надо»)." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Позволяет подтверждать кнопки ассистента вслух без переключения окна
+              </div>
+            </div>
+            <Switch
+              checked={settings.assist.voice_buttons ?? true}
+              onCheckedChange={(v) => onPatch({ assist: { voice_buttons: v } })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
               <div className="text-xs font-medium">Карта базы знаний</div>
               <div className="text-[11px] text-muted">
                 Помогает ассистенту ориентироваться в структуре вашей базы Obsidian

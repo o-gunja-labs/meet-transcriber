@@ -90,6 +90,8 @@ pub struct RecordingSettings {
     pub skip_bluetooth_mic: bool,
     /// Битрейт Opus на дорожку, кбит/с (64 кбит/с студийный голос по умолчанию в 1.0, 48 кГц Fullband)
     pub opus_bitrate_kbps: u32,
+    /// Автоматически завершать запись после N минут полной тишины на обеих дорожках (0 — выключено)
+    pub auto_stop_silence_minutes: u32,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -105,6 +107,7 @@ impl Default for RecordingSettings {
             mac_capture: "process_tap".to_string(),
             skip_bluetooth_mic: true,
             opus_bitrate_kbps: 64,
+            auto_stop_silence_minutes: 15,
             extra: Map::new(),
         }
     }
@@ -246,6 +249,8 @@ pub struct AssistSettings {
     pub frequency: String,
     pub kb_map: bool,
     pub kb_exclude: Vec<String>,
+    /// Голосовое подтверждение кнопок под сообщениями живого ассистента («Да, проверь», «Глянь»).
+    pub voice_buttons: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -258,6 +263,7 @@ impl Default for AssistSettings {
             frequency: "more".to_string(),
             kb_map: true,
             kb_exclude: Vec::new(),
+            voice_buttons: true,
             extra: Map::new(),
         }
     }

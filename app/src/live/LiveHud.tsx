@@ -164,7 +164,9 @@ export function LiveHud() {
         const u1 = await listen<RecordingSnapshot>("recording:state", (e) => setRec(e.payload));
         const u2 = await listen<RecordingSnapshot>("recording:levels", (e) => setRec(e.payload));
         const u3 = await listen<LiveSegment>("live:segment", (e) => {
-          setSegments((prev) => [...prev, e.payload]);
+          setSegments((prev) =>
+            prev.some((s) => s.id === e.payload.id) ? prev : [...prev, e.payload],
+          );
         });
         const u3rel = await listen<{ from: string; to: string }>("live:relabel", (e) => {
           if (!e.payload?.from || !e.payload?.to) return;
@@ -184,6 +186,8 @@ export function LiveHud() {
           setProactiveThinking(false);
         });
         const u5 = await listen("live:chat_updated", () => {
+          setStreamingText("");
+          setLiveTools([]);
           api.getLiveChat().then(setChat).catch(() => {});
         });
         const u5sum = await listen<LiveSummaryState>("live:summary_updated", (e) => {
@@ -191,6 +195,8 @@ export function LiveHud() {
         });
         const u5pro = await listen<boolean>("live:proactive_thinking", (e) => {
           setProactiveThinking(Boolean(e.payload));
+          setStreamingText("");
+          setLiveTools([]);
         });
         const u6 = await listen<{ delta: string }>("live:chat_chunk", (e) => {
           if (e.payload?.delta) {

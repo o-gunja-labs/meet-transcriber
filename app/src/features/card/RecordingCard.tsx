@@ -2033,119 +2033,138 @@ export function RecordingCard({
           </div>
         )}
 
-        {/* Контент вкладки «Итоги» — чистый документ в одной колонке */}
+        {/* Контент вкладки «Итоги» — 2 колонки: текст итогов слева, компактные ключевые наблюдения справа */}
         {cardTab === "summary" && (
           <div
             key={`sum-${recordingId}`}
-            className="meet-panel-enter flex-1 overflow-y-auto px-7 py-6"
+            className="meet-panel-enter flex-1 overflow-y-auto px-6 py-5"
           >
-            <div className="mx-auto max-w-3xl space-y-5 pb-6">
-              {aiMessage && (
-                <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-surface-secondary px-3.5 py-2 text-xs text-foreground/90">
-                  <span>{aiMessage}</span>
-                  <button
-                    type="button"
-                    onClick={() => setAiMessage(null)}
-                    className="text-muted hover:text-foreground"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              )}
-
-              {detail.summary_md ? (
-                <article className="space-y-5">
-                  {analysis && analysis.insights.length > 0 && (
-                    <section className="space-y-2.5">
-                      <h3 className="flex items-center gap-1.5 px-1 text-[11px] font-semibold uppercase tracking-wider text-accent">
-                        <Sparkles className="h-3.5 w-3.5" />
-                        Ключевые наблюдения
-                      </h3>
-                      <div className="grid grid-cols-1 gap-2.5 md:grid-cols-2">
-                        {analysis.insights.map((ins, i) => {
-                          const firstRef = ins.refs?.[0];
-                          const refSeg =
-                            typeof firstRef === "number" ? segments[firstRef] : undefined;
-                          const kindMeta =
-                            PHRASE_TYPE_LABELS[normalizePhraseType(ins.kind)];
-                          return (
-                            <div
-                              key={ins.id ?? i}
-                              className="group/ins flex flex-col justify-between gap-2.5 rounded-2xl border border-border/65 bg-surface-secondary/45 p-3.5 text-[13px] leading-relaxed text-foreground/92 shadow-2xs transition-all duration-150 hover:-translate-y-0.5 hover:border-accent/40 hover:bg-surface-secondary/70 hover:shadow-xs"
-                            >
-                              <div className="space-y-1.5">
-                                {kindMeta && (
-                                  <span
-                                    className={`inline-flex rounded-full px-2 py-0.5 text-[10px] font-medium ${kindMeta.className}`}
-                                  >
-                                    {kindMeta.label}
-                                  </span>
-                                )}
-                                <p>{ins.text}</p>
-                                {ins.why && (
-                                  <p className="text-[11.5px] leading-snug text-muted">
-                                    {ins.why}
-                                  </p>
-                                )}
-                              </div>
-                              <div className="flex items-center justify-between gap-2 pt-0.5">
-                                {refSeg && typeof firstRef === "number" ? (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToSegment(firstRef)}
-                                    className="inline-flex items-center gap-1 rounded-md bg-accent/12 px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums text-accent transition-colors hover:bg-accent/22"
-                                  >
-                                    <Play className="h-2.5 w-2.5 fill-current" />
-                                    {formatDuration(refSeg.start)}
-                                  </button>
-                                ) : (
-                                  <span />
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setAssistantQuote(ins.text);
-                                    setCardTab("assistant");
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted opacity-0 transition-opacity hover:bg-surface hover:text-accent group-hover/ins:opacity-100 focus-visible:opacity-100"
-                                >
-                                  <Sparkles className="h-3 w-3" />
-                                  Спросить
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </section>
+            {(() => {
+              const hasInsights = Boolean(analysis && analysis.insights.length > 0);
+              return (
+                <div
+                  className={`mx-auto space-y-4 pb-6 ${
+                    hasInsights ? "max-w-6xl" : "max-w-3xl"
+                  }`}
+                >
+                  {aiMessage && (
+                    <div className="flex items-center justify-between gap-2 rounded-xl border border-border/60 bg-surface-secondary px-3.5 py-2 text-xs text-foreground/90">
+                      <span>{aiMessage}</span>
+                      <button
+                        type="button"
+                        onClick={() => setAiMessage(null)}
+                        className="text-muted hover:text-foreground"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
                   )}
-                  <div className="rounded-2xl border border-border/65 bg-surface p-7 shadow-xs">
-                    <MarkdownView
-                      content={linkJiraMarkdown(
-                        detail.summary_md,
-                        jiraExport?.jira_base_url,
-                        jiraExport?.jira_projects,
-                        jiraExport?.jira_project_aliases,
+
+                  {detail.summary_md ? (
+                    <div
+                      className={
+                        hasInsights
+                          ? "grid grid-cols-1 items-start gap-5 lg:grid-cols-[minmax(0,1fr)_296px] xl:grid-cols-[minmax(0,1fr)_336px]"
+                          : "block"
+                      }
+                    >
+                      <article className="min-w-0 rounded-2xl border border-border/65 bg-surface p-6 shadow-xs">
+                        <MarkdownView
+                          content={linkJiraMarkdown(
+                            detail.summary_md,
+                            jiraExport?.jira_base_url,
+                            jiraExport?.jira_projects,
+                            jiraExport?.jira_project_aliases,
+                          )}
+                        />
+                      </article>
+
+                      {hasInsights && analysis && (
+                        <aside className="min-w-0 space-y-2 lg:sticky lg:top-0">
+                          <h3 className="flex items-center gap-1.5 px-1 text-[10.5px] font-semibold uppercase tracking-wider text-accent">
+                            <Sparkles className="h-3 w-3" />
+                            Ключевые наблюдения
+                            <span className="font-mono text-[10px] font-normal text-muted">
+                              {analysis.insights.length}
+                            </span>
+                          </h3>
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-1">
+                            {analysis.insights.map((ins, i) => {
+                              const firstRef = ins.refs?.[0];
+                              const refSeg =
+                                typeof firstRef === "number" ? segments[firstRef] : undefined;
+                              const kindMeta =
+                                PHRASE_TYPE_LABELS[normalizePhraseType(ins.kind)];
+                              return (
+                                <div
+                                  key={ins.id ?? i}
+                                  className="group/ins flex flex-col gap-1.5 rounded-xl border border-border/60 bg-surface-secondary/45 px-3 py-2.5 text-[12px] leading-snug text-foreground/92 shadow-2xs transition-all duration-150 hover:border-accent/40 hover:bg-surface-secondary/75"
+                                >
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex min-w-0 items-center gap-1.5">
+                                      {kindMeta && (
+                                        <span
+                                          className={`inline-flex shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-medium leading-none ${kindMeta.className}`}
+                                        >
+                                          {kindMeta.label}
+                                        </span>
+                                      )}
+                                      {refSeg && typeof firstRef === "number" && (
+                                        <button
+                                          type="button"
+                                          onClick={() => jumpToSegment(firstRef)}
+                                          className="inline-flex shrink-0 items-center gap-0.5 rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums text-accent transition-colors hover:bg-accent/22"
+                                        >
+                                          <Play className="h-2 w-2 fill-current" />
+                                          {formatDuration(refSeg.start)}
+                                        </button>
+                                      )}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setAssistantQuote(ins.text);
+                                        setCardTab("assistant");
+                                      }}
+                                      className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium leading-none text-muted opacity-0 transition-opacity hover:bg-surface hover:text-accent group-hover/ins:opacity-100 focus-visible:opacity-100"
+                                    >
+                                      <Sparkles className="h-2.5 w-2.5" />
+                                      Спросить
+                                    </button>
+                                  </div>
+                                  <p className="text-[12px] leading-snug text-foreground/92">
+                                    {ins.text}
+                                  </p>
+                                  {ins.why && (
+                                    <p className="text-[11px] leading-snug text-muted">
+                                      {ins.why}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </aside>
                       )}
-                    />
-                  </div>
-                </article>
-              ) : (
-                <div className="flex flex-col items-center justify-center gap-2.5 py-24 text-center">
-                  <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border/60 bg-surface-secondary/70 text-muted">
-                    <Sparkles className="h-5 w-5" />
-                  </div>
-                  <p className="text-sm font-semibold text-foreground">
-                    Итоги встречи пока не сформированы
-                  </p>
-                  <p className="max-w-sm text-xs leading-relaxed text-muted">
-                    {summary.has_transcript
-                      ? "Нажмите «Сформировать итоги», чтобы собрать решения, задачи и открытые вопросы со ссылками на моменты записи."
-                      : "Сначала расшифруйте запись — после этого здесь можно будет собрать итоги."}
-                  </p>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center justify-center gap-2.5 py-24 text-center">
+                      <div className="flex h-12 w-12 items-center justify-center rounded-2xl border border-border/60 bg-surface-secondary/70 text-muted">
+                        <Sparkles className="h-5 w-5" />
+                      </div>
+                      <p className="text-sm font-semibold text-foreground">
+                        Итоги встречи пока не сформированы
+                      </p>
+                      <p className="max-w-sm text-xs leading-relaxed text-muted">
+                        {summary.has_transcript
+                          ? "Нажмите «Сформировать итоги», чтобы собрать решения, задачи и открытые вопросы со ссылками на моменты записи."
+                          : "Сначала расшифруйте запись — после этого здесь можно будет собрать итоги."}
+                      </p>
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              );
+            })()}
           </div>
         )}
 

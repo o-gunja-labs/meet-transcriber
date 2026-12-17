@@ -189,16 +189,22 @@ fn main() {
     let app = builder
         .on_window_event(|window, event| {
             if window.label() == windows::MAIN_LABEL {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let quitting = window
-                        .app_handle()
-                        .try_state::<ExitGuard>()
-                        .is_some_and(|g| g.0.load(Ordering::SeqCst));
-                    if !quitting {
-                        // Крестик главного окна сворачивает Meet в трей, сохраняя идущую запись и автозапись.
-                        api.prevent_close();
-                        let _ = window.hide();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let quitting = window
+                            .app_handle()
+                            .try_state::<ExitGuard>()
+                            .is_some_and(|g| g.0.load(Ordering::SeqCst));
+                        if !quitting {
+                            // Крестик главного окна сворачивает Meet в трей, сохраняя идущую запись и автозапись.
+                            api.prevent_close();
+                            let _ = window.hide();
+                        }
                     }
+                    WindowEvent::Focused(true) => {
+                        windows::hide_tray_panel(window.app_handle());
+                    }
+                    _ => {}
                 }
             }
         })
@@ -231,6 +237,7 @@ fn main() {
             commands::stop_recording,
             commands::set_recording_title,
             commands::keep_temporary_recording,
+            commands::extend_recording_silence,
             commands::get_recording_status,
             commands::list_audio_devices,
             commands::check_audio_permissions,

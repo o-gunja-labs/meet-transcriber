@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, CheckCircle2, HardDrive, Info, Trash2, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { Spinner } from "./components/ui/spinner";
@@ -17,6 +17,7 @@ import { RecordingBar } from "./components/RecordingBar";
 import { TermsDialog } from "./components/TermsDialog";
 import { UpgradeWizardDialog } from "./components/UpgradeWizardDialog";
 import { WhatsNewDialog } from "./components/WhatsNewDialog";
+import { ActiveRecordingView } from "./features/card/ActiveRecordingView";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { LibraryHome } from "./features/recordings/LibraryHome";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
@@ -26,7 +27,7 @@ import { trackActivity } from "./lib/activityStore";
 import { api } from "./lib/ipc";
 import { useJobsStore } from "./lib/jobsStore";
 import { useRecordingStore } from "./lib/recordingStore";
-import { NO_GROUP_FILTER, useUiStore } from "./lib/store";
+import { ACTIVE_RECORDING_ID, NO_GROUP_FILTER, useUiStore } from "./lib/store";
 import type {
   DownloadProgress,
   JobInfo,
@@ -52,6 +53,12 @@ export function App() {
   const toast = useUiStore((s) => s.toast);
   const showToast = useUiStore((s) => s.showToast);
   const clearToast = useUiStore((s) => s.clearToast);
+  const activeRecording = useRecordingStore((s) => s.recording);
+  const prevRecordingActiveRef = useRef(activeRecording.active);
+  const lastActiveRecIdRef = useRef<{ id: string | null; temporary: boolean }>({
+    id: null,
+    temporary: false,
+  });
 
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
@@ -331,7 +338,13 @@ export function App() {
   // При открытии показываем LibraryHome (как в 0.6.8), если встреча не выбрана.
   // Если выбранная встреча была удалена, сбрасываем выбор.
   useEffect(() => {
-    if (selectedId && !listLoading && recordings.length > 0 && !recordings.some((r) => r.id === selectedId)) {
+    if (
+      selectedId &&
+      selectedId !== ACTIVE_RECORDING_ID &&
+      !listLoading &&
+      recordings.length > 0 &&
+      !recordings.some((r) => r.id === selectedId)
+    ) {
       // Не сбрасываем при активном поиске или фильтрах, чтобы не терять открытую карточку
       if (
         !searchQuery &&
@@ -346,6 +359,29 @@ export function App() {
       }
     }
   }, [categoryFilter, durationFilter, groupFilter, hasFilter, listLoading, periodFilter, recordings, searchQuery, selectRecording, selectedId, speakerFilter]);
+
+  // Автопереход на экран текущей записываемой встречи при старте записи и возврат к сохранённой после остановки
+  useEffect(() => {
+    if (activeRecording.active) {
+      lastActiveRecIdRef.current = {
+        id: activeRecording.id,
+        temporary: activeRecording.temporary,
+      };
+    }
+    const wasActive = prevRecordingActiveRef.current;
+    prevRecordingActiveRef.current = activeRecording.active;
+
+    if (!wasActive && activeRecording.active) {
+      if (section === "recordings") {
+        selectRecording(ACTIVE_RECORDING_ID);
+      }
+    } else if (wasActive && !activeRecording.active) {
+      if (selectedId === ACTIVE_RECORDING_ID) {
+        const prev = lastActiveRecIdRef.current;
+        selectRecording(!prev.temporary && prev.id ? prev.id : null);
+      }
+    }
+  }, [activeRecording.active, activeRecording.id, activeRecording.temporary, section, selectRecording, selectedId]);
 
   const patchSettingsMut = useMutation({
     mutationFn: (patch: Record<string, unknown>) => api.patchSettings(patch),
@@ -432,6 +468,8 @@ export function App() {
       } else {
         const snap = await api.startRecording(null, false);
         if (snap) useRecordingStore.getState().setRecording(snap);
+        setSection("recordings");
+        selectRecording(ACTIVE_RECORDING_ID);
       }
       clearToast();
     } catch (err) {
@@ -529,15 +567,25 @@ export function App() {
         />
 
         <div className="flex h-full min-w-0 flex-1 flex-col overflow-hidden">
-          <RecordingBar
-            onStopped={(id) => {
-              qc.invalidateQueries({ queryKey: ["recordings"] });
-              if (id) {
-                selectRecording(id);
+          {!(
+            section === "recordings" &&
+            selectedId === ACTIVE_RECORDING_ID &&
+            activeRecording.active
+          ) && (
+            <RecordingBar
+              onOpenActiveView={() => {
                 setSection("recordings");
-              }
-            }}
-          />
+                selectRecording(ACTIVE_RECORDING_ID);
+              }}
+              onStopped={(id) => {
+                qc.invalidateQueries({ queryKey: ["recordings"] });
+                if (id) {
+                  selectRecording(id);
+                  setSection("recordings");
+                }
+              }}
+            />
+          )}
 
           {!legacyBannerDismissed &&
             legacyQ.data &&
@@ -587,7 +635,18 @@ export function App() {
                   isMac={isMac}
                 />
                 <ErrorBoundary scope="card">
-                  {selectedId ? (
+                  {selectedId === ACTIVE_RECORDING_ID && activeRecording.active ? (
+                    <ActiveRecordingView
+                      autoStopMinutes={
+                        bootstrap.settings.recording.auto_stop_silence_minutes ?? 15
+                      }
+                      onStopped={(id) => {
+                        qc.invalidateQueries({ queryKey: ["recordings"] });
+                        qc.invalidateQueries({ queryKey: ["bootstrap"] });
+                        selectRecording(id);
+                      }}
+                    />
+                  ) : selectedId && selectedId !== ACTIVE_RECORDING_ID ? (
                     <RecordingCard
                       recordingId={selectedId}
                       mediaPort={bootstrap.media_port}

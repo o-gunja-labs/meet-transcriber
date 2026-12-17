@@ -8,6 +8,7 @@ export type PeriodFilter = "all" | "today" | "7d" | "30d";
 export type HasFilter = "summary" | "analysis" | "transcript" | "no_transcript" | "kb";
 export type DurationFilter = "all" | "short" | "medium" | "long";
 export const NO_GROUP_FILTER = "__none__";
+export const ACTIVE_RECORDING_ID = "__active_recording__";
 export type SettingsSection =
   | "general"
   | "audio"

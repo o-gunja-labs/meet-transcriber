@@ -9,14 +9,15 @@ use meet_audio::{
 };
 use meet_core::{AppPaths, ChatEntry, Settings};
 use meet_llm::{
-    append_chat_entry, clear_chat, load_chat, run_participant_turn, update_live_summary,
-    AssistantStreamEvent, LiveSummaryState, LiveTranscriptLine, LlmConfig, ParticipantInput,
+    append_chat_entry, clear_chat, is_voice_addressing_assistant, load_chat, match_voice_button,
+    run_participant_turn, update_live_summary, AssistantStreamEvent, LiveSummaryState,
+    LiveTranscriptLine, LlmConfig, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -53,6 +54,7 @@ pub struct RecorderManager {
     live_last_seg_at: Arc<Mutex<Option<Instant>>>,
     live_turn_lock: Arc<Mutex<()>>,
     live_summary_lock: Arc<Mutex<()>>,
+    session_gen: Arc<AtomicU64>,
     pending_consents: ConsentMap,
 }
 
@@ -83,13 +85,16 @@ impl RecorderManager {
             live_last_seg_at: Arc::new(Mutex::new(None)),
             live_turn_lock: Arc::new(Mutex::new(())),
             live_summary_lock: Arc::new(Mutex::new(())),
+            session_gen: Arc::new(AtomicU64::new(0)),
             pending_consents,
         });
 
-        // Фоновый поток телеметрии уровней (~10 Гц, только пока идёт запись) + таймер в Menu Bar macOS
+        // Фоновый поток телеметрии уровней (~10 Гц, только пока идёт запись),
+        // таймера в Menu Bar macOS и автозавершения записи при длительной тишине.
         let weak = Arc::downgrade(&mgr);
         thread::spawn(move || {
             let mut last_tray_sec: u64 = u64::MAX;
+            let mut auto_stop_gen: u64 = 0;
             loop {
                 thread::sleep(Duration::from_millis(100));
                 let Some(this) = weak.upgrade() else {
@@ -108,6 +113,42 @@ impl RecorderManager {
                         last_tray_sec = sec;
                         this.update_tray_elapsed(Some(sec));
                     }
+
+                    // Автозавершение при длительной тишине на обеих дорожках
+                    let silence_limit_min = this
+                        .settings
+                        .read()
+                        .map(|s| s.recording.auto_stop_silence_minutes)
+                        .unwrap_or(0);
+                    if silence_limit_min > 0 {
+                        let cur_gen = this.session_gen.load(Ordering::Relaxed);
+                        let limit_s = f64::from(silence_limit_min) * 60.0;
+                        if cur_gen != auto_stop_gen
+                            && snap.elapsed_s >= 60.0
+                            && snap.silent_for_s >= limit_s
+                        {
+                            auto_stop_gen = cur_gen;
+                            info!(
+                                elapsed_s = snap.elapsed_s,
+                                silent_for_s = snap.silent_for_s,
+                                limit_min = silence_limit_min,
+                                "Автозавершение записи: тишина на дорожках превысила порог"
+                            );
+                            let this_stop = Arc::clone(&this);
+                            thread::spawn(move || {
+                                if let Ok(finished) = this_stop.stop_recording_inner(false, false) {
+                                    if !finished.discarded {
+                                        this_stop.send_notification(
+                                            "Запись завершена",
+                                            &format!(
+                                                "На дорожках не было речи {silence_limit_min} мин — встреча сохранена."
+                                            ),
+                                        );
+                                    }
+                                }
+                            });
+                        }
+                    }
                 } else if last_tray_sec != u64::MAX {
                     last_tray_sec = u64::MAX;
                     this.update_tray_elapsed(None);
@@ -115,28 +156,50 @@ impl RecorderManager {
             }
         });
 
-        // Фоновый поток проактивного агента-участника и инкрементальной живой сводки (ритм 0.6.8:
-        // PAUSE_S = 4 с, MIN_GAP_S = 8 с, MAX_INTERVAL_S = 25 с, MERGE_WINDOW_S = 15 с, сводка ~60 с).
+        // Фоновый поток живого агента-участника (голосовые кнопки, прямое голосовое обращение,
+        // проактивные реплики по паузе и инкрементальная живая сводка).
         let weak_agent = Arc::downgrade(&mgr);
         thread::spawn(move || {
-            const PAUSE_S: f64 = 4.0;
-            const MIN_GAP_S: f64 = 8.0;
-            const MAX_INTERVAL_S: f64 = 25.0;
-            const MERGE_WINDOW_S: f64 = 15.0;
+            const VOICE_BUTTON_PAUSE_S: f64 = 1.4;
+            const VOICE_REQUEST_PAUSE_S: f64 = 1.8;
+            const VOICE_BUTTON_TTL_S: f64 = 30.0;
+            const PAUSE_S: f64 = 3.5;
+            const MIN_GAP_S: f64 = 6.0;
+            const MAX_INTERVAL_S: f64 = 22.0;
+            const MERGE_WINDOW_S: f64 = 12.0;
             const SUMMARY_INTERVAL_S: f64 = 60.0;
             const SUMMARY_MIN_NEW_SEGS: usize = 6;
 
+            let mut last_gen: u64 = 0;
             let mut last_turn_at = Instant::now() - Duration::from_secs(60);
             let mut last_say_at = Instant::now() - Duration::from_secs(60);
             let mut last_summary_at = Instant::now() - Duration::from_secs(120);
             let mut consecutive_fails: u32 = 0;
+            let mut has_said_in_session = false;
+            let mut fail_notified = false;
 
             loop {
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_millis(500));
                 let Some(this) = weak_agent.upgrade() else {
                     break;
                 };
-                if !this.is_recording() || this.live_dnd.load(Ordering::Relaxed) {
+                if !this.is_recording() {
+                    continue;
+                }
+
+                // При старте новой записи сбрасываем все локальные таймеры и счётчики сбоев
+                let cur_gen = this.session_gen.load(Ordering::Relaxed);
+                if cur_gen != last_gen {
+                    last_gen = cur_gen;
+                    last_turn_at = Instant::now() - Duration::from_secs(60);
+                    last_say_at = Instant::now() - Duration::from_secs(60);
+                    last_summary_at = Instant::now() - Duration::from_secs(120);
+                    consecutive_fails = 0;
+                    has_said_in_session = false;
+                    fail_notified = false;
+                }
+
+                if this.live_dnd.load(Ordering::Relaxed) {
                     continue;
                 }
                 // Если провайдер падает 3 раза подряд, снижаем частоту до 60 с, чтобы не спамить ошибками
@@ -144,37 +207,133 @@ impl RecorderManager {
                     continue;
                 }
 
-                let total_segs = this.live_segments.lock().map(|g| g.len()).unwrap_or(0);
-                let seen_segs = this.live_agent_seen.lock().map(|g| *g).unwrap_or(0);
+                let (total_segs, seen_segs, new_segs) = {
+                    let seen = this.live_agent_seen.lock().map(|g| *g).unwrap_or(0);
+                    let segs = this
+                        .live_segments
+                        .lock()
+                        .map(|g| {
+                            let len = g.len();
+                            let slice = if seen < len {
+                                g[seen..].to_vec()
+                            } else {
+                                Vec::new()
+                            };
+                            (len, slice)
+                        })
+                        .unwrap_or((0, Vec::new()));
+                    (segs.0, seen, segs.1)
+                };
                 let last_seg_at = this.live_last_seg_at.lock().ok().and_then(|g| *g);
 
-                // 1. Проактивный ход агента-участника по новым репликам
-                if total_segs > seen_segs {
-                    let since_turn = last_turn_at.elapsed().as_secs_f64();
-                    let since_say = last_say_at.elapsed().as_secs_f64();
+                // 1. Обработка новых реплик: сначала голосовые кнопки и прямое голосовое обращение,
+                // затем спокойный проактивный ход.
+                if total_segs > seen_segs && !new_segs.is_empty() {
                     let silence_s = last_seg_at
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or(0.0);
-                    let ready_by_pause = silence_s >= PAUSE_S && since_turn >= MIN_GAP_S;
-                    let ready_by_interval = since_turn >= MAX_INTERVAL_S;
+                    let voice_buttons_enabled = this
+                        .settings
+                        .read()
+                        .map(|s| s.assist.voice_buttons)
+                        .unwrap_or(true);
 
-                    if (ready_by_pause || ready_by_interval) && since_say >= MERGE_WINDOW_S {
+                    // Собираем последние реплики пользователя с микрофона (включая склейку микропауз)
+                    let recent_mic_texts: Vec<&str> = new_segs
+                        .iter()
+                        .filter(|s| s.track == "mic")
+                        .map(|s| s.text.trim())
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    let last_mic_text = recent_mic_texts.last().copied().unwrap_or("");
+                    let combined_mic_text = if recent_mic_texts.len() >= 2 {
+                        let tail = &recent_mic_texts[recent_mic_texts.len().saturating_sub(2)..];
+                        tail.join(" ")
+                    } else {
+                        last_mic_text.to_string()
+                    };
+
+                    // 1a. Голосовое нажатие кнопки под свежим сообщением ассистента (<= 30 с)
+                    let matched_button = if voice_buttons_enabled
+                        && !last_mic_text.is_empty()
+                        && silence_s >= VOICE_BUTTON_PAUSE_S
+                    {
+                        this.recent_live_buttons(VOICE_BUTTON_TTL_S).and_then(|btns| {
+                            match_voice_button(last_mic_text, &btns)
+                                .or_else(|| match_voice_button(&combined_mic_text, &btns))
+                        })
+                    } else {
+                        None
+                    };
+
+                    // 1b. Прямое голосовое обращение («Ассистент, …», «Мит, …», «Агент, …»)
+                    let direct_voice_req = if matched_button.is_none()
+                        && !combined_mic_text.is_empty()
+                        && silence_s >= VOICE_REQUEST_PAUSE_S
+                    {
+                        if is_voice_addressing_assistant(last_mic_text) {
+                            Some(last_mic_text.to_string())
+                        } else if is_voice_addressing_assistant(&combined_mic_text) {
+                            Some(combined_mic_text.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let planned_input = if let Some(label) = matched_button {
+                        info!(button = %label, "Живой ассистент: голосовое нажатие кнопки");
+                        Some(ParticipantInput::ButtonClick {
+                            label,
+                            via_voice: true,
+                        })
+                    } else if let Some(text) = direct_voice_req {
+                        info!("Живой ассистент: прямое голосовое обращение");
+                        Some(ParticipantInput::VoiceRequest { text })
+                    } else {
+                        let since_turn = last_turn_at.elapsed().as_secs_f64();
+                        let since_say = last_say_at.elapsed().as_secs_f64();
+                        let ready_by_pause = silence_s >= PAUSE_S && since_turn >= MIN_GAP_S;
+                        let ready_by_interval = since_turn >= MAX_INTERVAL_S;
+                        if (ready_by_pause || ready_by_interval)
+                            && (!has_said_in_session || since_say >= MERGE_WINDOW_S)
+                        {
+                            Some(ParticipantInput::Proactive)
+                        } else {
+                            None
+                        }
+                    };
+
+                    if let Some(input) = planned_input {
+                        let is_proactive = matches!(input, ParticipantInput::Proactive);
                         if let Ok(_guard) = this.live_turn_lock.try_lock() {
                             last_turn_at = Instant::now();
                             this.emit_event("live:proactive_thinking", &true);
-                            let res =
-                                this.execute_participant_turn_locked(ParticipantInput::Proactive);
+                            let res = this.execute_participant_turn_locked(input);
                             this.emit_event("live:proactive_thinking", &false);
                             match res {
                                 Ok(entries) => {
                                     consecutive_fails = 0;
+                                    fail_notified = false;
                                     if !entries.is_empty() {
                                         last_say_at = Instant::now();
+                                        has_said_in_session = true;
                                     }
                                 }
                                 Err(e) => {
                                     consecutive_fails = consecutive_fails.saturating_add(1);
-                                    warn!(error = %e, "Проактивный ход живого ассистента не удался");
+                                    warn!(
+                                        error = %e,
+                                        proactive = is_proactive,
+                                        "Ход живого ассистента не удался"
+                                    );
+                                    if (!is_proactive || consecutive_fails >= 3) && !fail_notified {
+                                        fail_notified = true;
+                                        this.push_live_system_note(&format!(
+                                            "Живой ассистент не получил ответ от ИИ ({e}). Проверьте провайдера в настройках."
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -553,7 +712,10 @@ impl RecorderManager {
     }
 
     pub fn click_live_button(&self, label: String) -> Result<ChatEntry, String> {
-        let entries = self.execute_participant_turn(ParticipantInput::ButtonClick { label })?;
+        let entries = self.execute_participant_turn(ParticipantInput::ButtonClick {
+            label,
+            via_voice: false,
+        })?;
         Ok(entries.into_iter().last().unwrap_or_else(|| ChatEntry {
             id: Uuid::new_v4().to_string(),
             kind: "assistant".into(),
@@ -563,6 +725,79 @@ impl RecorderManager {
             after_meeting: false,
             extra: Default::default(),
         }))
+    }
+
+    /// Сбросить счётчик тишины текущей записи (пользователь нажал «Не останавливать»).
+    pub fn reset_silence_timer(&self) {
+        let snap = if let Ok(g) = self.session.lock() {
+            g.as_ref().map(|s| {
+                s.reset_silence_timer();
+                s.snapshot()
+            })
+        } else {
+            None
+        };
+        if let Some(snap) = snap {
+            self.emit_event("recording:levels", &snap);
+        }
+    }
+
+    /// Вернуть кнопки последнего сообщения ассистента, если оно свежее `max_age_s` и после него
+    /// пользователь ещё не отвечал.
+    fn recent_live_buttons(&self, max_age_s: f64) -> Option<Vec<String>> {
+        let chat = self.live_chat();
+        let last = chat.iter().rev().find(|e| e.kind != "system")?;
+        if last.kind != "assistant" && last.kind != "agent" {
+            return None;
+        }
+        let at = last.at?;
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        if now_s - at > max_age_s {
+            return None;
+        }
+        let buttons: Vec<String> = last
+            .extra
+            .get("buttons")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if buttons.is_empty() {
+            None
+        } else {
+            Some(buttons)
+        }
+    }
+
+    /// Добавить системную заметку в живой чат (например, при сбое провайдера ИИ).
+    fn push_live_system_note(&self, text: &str) {
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let entry = ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "system".into(),
+            text: Some(text.to_string()),
+            at: Some(now_ts),
+            seq: None,
+            after_meeting: false,
+            extra: Default::default(),
+        };
+        if let Some(dir) = self.active_folder() {
+            let _ = append_chat_entry(&dir, &entry);
+        } else if let Ok(mut mem) = self.live_chat_mem.lock() {
+            mem.push(entry);
+        }
+        self.emit_event("live:chat_updated", &true);
     }
 
     pub fn react_live_message(
@@ -885,6 +1120,7 @@ impl RecorderManager {
         let snap = session.snapshot();
         let session_folder = (!temporary).then(|| session.folder().to_path_buf());
         *guard = Some(session);
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
         drop(guard);
 
         // Очищаем живые реплики, сводку и курсоры прошлой сессии; пре-митинг сообщения из памяти

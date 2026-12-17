@@ -26,6 +26,7 @@ import {
   X,
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
+import { MeetRingMark } from "../../components/MeetRingMark";
 import { Checkbox } from "../../components/ui/checkbox";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import {
@@ -43,6 +44,7 @@ import {
   CATEGORY_LABELS,
   categoryLabel,
   formatDateTime,
+  formatDuration,
   formatShortDuration,
   speakerBadgeClass,
 } from "../../lib/format";
@@ -52,6 +54,7 @@ import { useJobsStore } from "../../lib/jobsStore";
 import { useRecordingStore } from "../../lib/recordingStore";
 import { getRecordingBadge, recordingBadgeClass } from "../../lib/recordingStatus";
 import {
+  ACTIVE_RECORDING_ID,
   NO_GROUP_FILTER,
   useUiStore,
   type DurationFilter,
@@ -907,16 +910,28 @@ export function RecordingsSidebar({
                 <DropdownMenu
                   key={g.id}
                   open={groupMenuOpenId === g.id}
-                  onOpenChange={(open) => setGroupMenuOpenId(open ? g.id : null)}
+                  onOpenChange={(open) => {
+                    // Меню группы открываем только по ПКМ (onContextMenu); обычный клик фильтрует список
+                    if (!open) setGroupMenuOpenId(null);
+                  }}
                 >
                   <DropdownMenuTrigger asChild>
                     <button
                       type="button"
                       role="tab"
                       aria-selected={isSelected}
+                      onPointerDown={(e) => {
+                        if (e.button === 0) e.preventDefault();
+                      }}
                       onClick={(e) => {
                         e.preventDefault();
                         setGroupFilter(isSelected ? null : g.id);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setGroupFilter(isSelected ? null : g.id);
+                        }
                       }}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -1174,6 +1189,42 @@ export function RecordingsSidebar({
 
       {/* Виртуализованный список записей */}
       <div ref={listRef} className="flex-1 overflow-y-auto px-2 pb-3">
+        {activeRecording.active && (
+          <div className="mb-1.5 pt-0.5">
+            <button
+              type="button"
+              onClick={() => selectRecording(ACTIVE_RECORDING_ID)}
+              className={`group/active flex w-full items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left transition-all ${
+                selectedId === ACTIVE_RECORDING_ID
+                  ? "border-rose-500/45 bg-rose-500/12 text-foreground shadow-2xs"
+                  : "border-rose-500/25 bg-rose-500/[0.06] text-foreground hover:bg-rose-500/10"
+              }`}
+            >
+              <MeetRingMark variant="ring" size={20} recording alt="Идёт запись" />
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[12.5px] font-semibold text-foreground">
+                    {activeRecording.title?.trim() ||
+                      (activeRecording.call_app
+                        ? `Звонок (${activeRecording.call_app})`
+                        : "Идёт запись встречи")}
+                  </span>
+                  <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-rose-600 dark:text-rose-400">
+                    {formatDuration(activeRecording.elapsed_s)}
+                  </span>
+                </div>
+                <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
+                  <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500" />
+                  <span>
+                    {activeRecording.temporary
+                      ? "Временная запись"
+                      : "Живая расшифровка и ассистент"}
+                  </span>
+                </div>
+              </div>
+            </button>
+          </div>
+        )}
         {loading && recordings.length === 0 ? (
           <div className="space-y-2 px-1 pt-2" aria-busy="true" aria-label="Загрузка встреч">
             {[74, 58, 68, 52, 64].map((w, i) => (

@@ -25,11 +25,14 @@ export function ToolCallPill({
   compact?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const hasDetail = Boolean(preview && preview.trim());
+  const cleanPreview = preview?.trim() ?? "";
+  const fullCommandDetail = !cleanPreview && name.length > 64 ? name : "";
+  const detailText = cleanPreview || fullCommandDetail;
+  const hasDetail = Boolean(detailText);
 
   return (
     <div
-      className={`rounded-xl border border-border/60 bg-surface-secondary/50 ${
+      className={`min-w-0 max-w-full overflow-hidden rounded-xl border border-border/60 bg-surface-secondary/50 ${
         compact ? "px-2.5 py-1.5 text-[11px]" : "px-3 py-2 text-xs"
       }`}
     >
@@ -37,7 +40,8 @@ export function ToolCallPill({
         type="button"
         onClick={() => hasDetail && setOpen((v) => !v)}
         disabled={!hasDetail}
-        className={`flex w-full items-center gap-2 text-left ${
+        title={summary ? `${name}: ${summary}` : name}
+        className={`flex w-full min-w-0 items-center gap-2 overflow-hidden text-left ${
           hasDetail ? "cursor-pointer" : "cursor-default"
         }`}
       >
@@ -49,7 +53,15 @@ export function ToolCallPill({
           <XCircle className="h-3.5 w-3.5 shrink-0 text-danger" />
         )}
         <Wrench className="h-3 w-3 shrink-0 text-muted" />
-        <span className="shrink-0 font-medium text-foreground/90">{name}</span>
+        <span
+          className={
+            summary
+              ? "max-w-[45%] shrink-0 truncate font-medium text-foreground/90"
+              : "min-w-0 flex-1 truncate font-medium text-foreground/90"
+          }
+        >
+          {name}
+        </span>
         {summary && (
           <span className="min-w-0 flex-1 truncate font-mono text-[10.5px] text-muted">
             {summary}
@@ -65,9 +77,9 @@ export function ToolCallPill({
           </span>
         )}
       </button>
-      {open && preview && (
-        <pre className="mt-1.5 max-h-36 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/40 bg-surface/80 px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed text-muted">
-          {preview}
+      {open && detailText && (
+        <pre className="mt-1.5 max-h-36 max-w-full overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border/40 bg-surface/80 px-2.5 py-1.5 font-mono text-[10.5px] leading-relaxed text-muted">
+          {detailText}
         </pre>
       )}
     </div>
@@ -114,7 +126,7 @@ export function LiveToolsList({
 }) {
   if (tools.length === 0) return null;
   return (
-    <div className="space-y-1.5">
+    <div className="min-w-0 max-w-full space-y-1.5 overflow-hidden">
       {tools.map((t) => (
         <ToolCallPill
           key={t.id}
@@ -148,18 +160,18 @@ export function ConsentCard({
 
   return (
     <div
-      className={`meet-msg-in rounded-xl border border-amber-500/40 bg-amber-500/8 ${
+      className={`meet-msg-in min-w-0 max-w-full overflow-hidden rounded-xl border border-amber-500/40 bg-amber-500/8 ${
         compact ? "p-2.5 text-[11px]" : "p-3.5 text-xs"
       }`}
     >
-      <div className="flex items-start gap-2">
+      <div className="flex min-w-0 items-start gap-2">
         <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
         <div className="min-w-0 flex-1 space-y-1">
-          <div className="font-medium text-foreground">
+          <div className="break-words font-medium text-foreground">
             Ассистент запрашивает разрешение ({request.tool})
           </div>
           {request.target && (
-            <div className="text-foreground/90">{request.target}</div>
+            <div className="break-words text-foreground/90">{request.target}</div>
           )}
           {request.detail && (
             <pre className="max-h-24 overflow-auto whitespace-pre-wrap break-all rounded-lg border border-border/50 bg-surface/85 px-2 py-1 font-mono text-[10.5px] text-muted">

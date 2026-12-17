@@ -9,7 +9,7 @@ use meet_core::AppPaths;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
@@ -24,6 +24,8 @@ const LIVE_STATE_FILE: &str = "live_window.json";
 const TRAY_BLUR_DEBOUNCE_MS: u64 = 250;
 
 static LAST_TRAY_BLUR_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(target_os = "macos")]
+static TRAY_OUTSIDE_MONITOR_INSTALLED: AtomicBool = AtomicBool::new(false);
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -267,21 +269,22 @@ pub fn close_live_hud(app: &AppHandle) {
 }
 
 /// Показать или скрыть всплывающую панель трея у координат клика.
+/// На macOS панель показывается через `NSWindow::orderFrontRegardless()` без активации
+/// всего приложения, чтобы клик по иконке трея не вытаскивал главное окно поверх других программ.
 pub fn toggle_tray_panel(app: &AppHandle, click_x: f64, click_y: f64) {
     if let Some(w) = app.get_webview_window(TRAY_LABEL) {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
             return;
         }
-        // Защита от двойного срабатывания: клик по иконке трея сначала вызывает Focused(false),
-        // которое прячет панель, и через несколько миллисекунд приходит TrayIconEvent::Click.
+        // Защита от двойного срабатывания: клик по иконке трея сначала прячет открытую панель
+        // (через Focused(false) или глобальный монитор кликов), а следом приходит TrayIconEvent::Click.
         let since_blur = now_epoch_ms().saturating_sub(LAST_TRAY_BLUR_MS.load(Ordering::Relaxed));
         if since_blur < TRAY_BLUR_DEBOUNCE_MS {
             return;
         }
         position_tray_panel(&w, click_x, click_y);
-        let _ = w.show();
-        let _ = w.set_focus();
+        present_tray_panel(app, &w);
         return;
     }
 
@@ -301,15 +304,14 @@ pub fn toggle_tray_panel(app: &AppHandle, click_x: f64, click_y: f64) {
     .shadow(false)
     .build()
     else {
-        show_main_window(app);
+        tracing::warn!("Не удалось создать окно панели трея");
         return;
     };
 
     position_tray_panel(&win, click_x, click_y);
-    let _ = win.show();
-    let _ = win.set_focus();
+    present_tray_panel(app, &win);
 
-    // Автоскрытие панели трея при потере фокуса
+    // Автоскрытие панели трея при потере фокуса (Windows/Linux и локальный фокус macOS)
     let win_clone = win.clone();
     win.on_window_event(move |ev| {
         if let WindowEvent::Focused(false) = ev {
@@ -317,6 +319,58 @@ pub fn toggle_tray_panel(app: &AppHandle, click_x: f64, click_y: f64) {
             let _ = win_clone.hide();
         }
     });
+}
+
+/// Показать панель трея поверх текущего пространства, не поднимая главное окно `main`.
+fn present_tray_panel(app: &AppHandle, w: &tauri::WebviewWindow) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = w.set_visible_on_all_workspaces(true);
+        let win_for_main = w.clone();
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            use block2::RcBlock;
+            use objc2_app_kit::{NSEvent, NSEventMask, NSWindow};
+            use std::ptr::NonNull;
+
+            if let Ok(ptr) = win_for_main.ns_window() {
+                // SAFETY: `ns_window()` возвращает валидный указатель на `NSWindow` на главном потоке AppKit.
+                unsafe {
+                    let ns_win = &*(ptr as *const NSWindow);
+                    // NSStatusWindowLevel = 25 — поверх обычных окон и рядом с Menu Bar.
+                    ns_win.setLevel(25);
+                    ns_win.setHidesOnDeactivate(false);
+                    // Показываем только панель трея без `NSApp.activateIgnoringOtherApps`,
+                    // чтобы главное окно Meet не вылезало поверх активного приложения.
+                    ns_win.orderFrontRegardless();
+                }
+            } else {
+                let _ = win_for_main.show();
+            }
+
+            if !TRAY_OUTSIDE_MONITOR_INSTALLED.swap(true, Ordering::SeqCst) {
+                let app_for_cb = app_for_main.clone();
+                let block = RcBlock::new(move |_ev: NonNull<NSEvent>| {
+                    if let Some(panel) = app_for_cb.get_webview_window(TRAY_LABEL) {
+                        if panel.is_visible().unwrap_or(false) {
+                            LAST_TRAY_BLUR_MS.store(now_epoch_ms(), Ordering::Relaxed);
+                            let _ = panel.hide();
+                        }
+                    }
+                });
+                let mask = NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown;
+                // Монитор живёт на всё время процесса (возвращаемый handle намеренно удерживаем).
+                let monitor = NSEvent::addGlobalMonitorForEventsMatchingMask_handler(mask, &block);
+                std::mem::forget(monitor);
+            }
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = app;
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
 }
 
 pub fn hide_tray_panel(app: &AppHandle) {

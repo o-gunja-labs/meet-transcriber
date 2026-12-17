@@ -234,6 +234,7 @@ let settings: Settings = {
     mac_capture: "process_tap",
     skip_bluetooth_mic: true,
     opus_bitrate_kbps: 64,
+    auto_stop_silence_minutes: 15,
   },
   auto_record: {
     enabled: true,
@@ -270,6 +271,7 @@ let settings: Settings = {
     frequency: "normal",
     kb_map: true,
     kb_exclude: ["Personal", "Passwords"],
+    voice_buttons: true,
   },
   export: {
     meetings_dir: "/Users/ndrsvh/Vaults/Work/20 Meetings",
@@ -923,6 +925,7 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         mic_ok: true,
         sys_ok: true,
         warnings: [],
+        silent_for_s: 0,
       };
       return mockRecordingState as T;
     }
@@ -1278,6 +1281,9 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
     case "keep_temporary_recording":
       mockRecordingState = { ...mockRecordingState, temporary: false };
       return mockRecordingState as T;
+    case "extend_recording_silence":
+      mockRecordingState = { ...mockRecordingState, silent_for_s: 0 };
+      return undefined as T;
     case "create_backup":
       return {
         path: "/Users/ndrsvh/Library/Application Support/meet/backups/meet-backup-2026-12-16_15-30-00.tar.bz2",

@@ -95,6 +95,7 @@ export interface ChatEntry {
   proactive?: boolean;
   reaction?: "up" | "down" | "explain" | string;
   explains?: string;
+  via?: "voice" | "voice_button" | "button" | string;
 }
 
 export interface LiveSummaryItem {
@@ -222,6 +223,7 @@ export interface Settings {
     mac_capture: "process_tap" | "screencapturekit";
     skip_bluetooth_mic: boolean;
     opus_bitrate_kbps: number;
+    auto_stop_silence_minutes: number;
   };
   auto_record: {
     enabled: boolean;
@@ -259,6 +261,7 @@ export interface Settings {
     frequency: "less" | "normal" | "more";
     kb_map: boolean;
     kb_exclude: string[];
+    voice_buttons?: boolean;
   };
   export: {
     meetings_dir: string | null;
@@ -386,6 +389,7 @@ export interface RecordingSnapshot {
   auto_started: boolean;
   call_app: string | null;
   warnings: string[];
+  silent_for_s?: number;
 }
 
 export interface FinishedRecording {

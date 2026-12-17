@@ -17,6 +17,7 @@ const EMPTY_RECORDING: RecordingSnapshot = {
   auto_started: false,
   call_app: null,
   warnings: [],
+  silent_for_s: 0,
 };
 
 const EMPTY_WATCHER: WatcherSnapshot = {

@@ -72,6 +72,7 @@ const MOCK_SETTINGS: Settings = {
     mac_capture: "process_tap",
     skip_bluetooth_mic: true,
     opus_bitrate_kbps: 64,
+    auto_stop_silence_minutes: 15,
   },
   auto_record: {
     enabled: false,
