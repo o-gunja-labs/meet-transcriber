@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, CheckCircle2, HardDrive, Info, Trash2, X } from "lucide-react";
+import { AlertCircle, ArrowDownToLine, CheckCircle2, HardDrive, Info, Trash2, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { Spinner } from "./components/ui/spinner";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -40,6 +40,7 @@ export function App() {
   const qc = useQueryClient();
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
+  const settingsSection = useUiStore((s) => s.settingsSection);
   const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const selectedId = useUiStore((s) => s.selectedId);
   const selectRecording = useUiStore((s) => s.selectRecording);
@@ -65,6 +66,13 @@ export function App() {
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
   const [updateCheckReady, setUpdateCheckReady] = useState(false);
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem("meet.update_banner_dismissed");
+    } catch {
+      return null;
+    }
+  });
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
   const [upgradeWizardOpen, setUpgradeWizardOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
@@ -172,10 +180,38 @@ export function App() {
     queryFn: api.checkForUpdates,
     enabled: Boolean(bootstrap) && updateCheckReady,
     staleTime: 6 * 60 * 60 * 1000,
+    refetchInterval: 6 * 60 * 60 * 1000,
+    refetchIntervalInBackground: true,
     retry: false,
   });
-  const availableUpdateVersion =
-    updateQ.data?.has_update && updateQ.data.latest ? updateQ.data.latest : null;
+  const availableUpdate =
+    updateQ.data?.has_update && updateQ.data.latest ? updateQ.data : null;
+  const availableUpdateVersion = availableUpdate?.latest ?? null;
+
+  // Присылаем системное уведомление ОС ровно один раз для каждой найденной новой версии
+  useEffect(() => {
+    if (!availableUpdateVersion) return;
+    try {
+      const notified = window.localStorage.getItem("meet.update_notified_version");
+      if (notified === availableUpdateVersion) return;
+      window.localStorage.setItem("meet.update_notified_version", availableUpdateVersion);
+    } catch {
+      // ignore storage errors
+    }
+    api
+      .notifyUpdateAvailable(availableUpdateVersion, Boolean(availableUpdate?.is_prerelease))
+      .catch(() => {});
+  }, [availableUpdate?.is_prerelease, availableUpdateVersion]);
+
+  const handleDismissUpdateBanner = () => {
+    if (!availableUpdateVersion) return;
+    setDismissedUpdateVer(availableUpdateVersion);
+    try {
+      window.localStorage.setItem("meet.update_banner_dismissed", availableUpdateVersion);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   const { data: rawRecordings = [], isLoading: listLoading } = useQuery({
     queryKey: ["recordings", searchQuery, categoryFilter, groupFilter, speakerFilter],
@@ -608,6 +644,44 @@ export function App() {
               }}
             />
           )}
+
+          {availableUpdateVersion &&
+            dismissedUpdateVer !== availableUpdateVersion &&
+            !(section === "settings" && settingsSection === "system") && (
+              <div className="flex items-center justify-between gap-3 border-b border-emerald-500/25 bg-emerald-500/10 px-4 py-2 text-xs">
+                <div className="flex min-w-0 items-center gap-2 text-foreground">
+                  <ArrowDownToLine className="h-3.5 w-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                  <span className="truncate">
+                    {availableUpdate?.is_prerelease
+                      ? `Доступна новая тестовая версия Meet ${availableUpdateVersion}`
+                      : `Доступна новая версия Meet ${availableUpdateVersion}`}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
+                    onClick={() => {
+                      setSettingsSection("system");
+                      setSection("settings");
+                    }}
+                  >
+                    <ArrowDownToLine className="h-3 w-3 text-emerald-600 dark:text-emerald-400" />
+                    Обновить…
+                  </Button>
+                  <button
+                    type="button"
+                    onClick={handleDismissUpdateBanner}
+                    aria-label="Скрыть уведомление об обновлении"
+                    title="Позже (установить можно в Настройках → Система)"
+                    className="rounded-md p-1 text-muted transition-colors hover:bg-surface hover:text-foreground"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
 
           {!legacyBannerDismissed &&
             legacyQ.data &&

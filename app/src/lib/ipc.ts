@@ -242,6 +242,8 @@ export const api = {
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
+  notifyUpdateAvailable: (version: string, isPrerelease = false) =>
+    invoke<void>("notify_update_available", { version, isPrerelease }),
   downloadAndInstallUpdate: (
     assetUrl: string,
     assetName: string,

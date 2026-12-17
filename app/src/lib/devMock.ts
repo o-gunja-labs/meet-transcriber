@@ -1228,6 +1228,8 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
           "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0-rc.2/SHA256SUMS.txt",
         asset_size: 48 * 1024 * 1024,
       } as T;
+    case "notify_update_available":
+      return undefined as T;
     case "download_and_install_update":
       return {
         downloaded_path: "/tmp/meet-update/Meet_1.0.0-rc.2_aarch64.dmg",

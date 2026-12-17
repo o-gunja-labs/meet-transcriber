@@ -308,6 +308,7 @@ fn main() {
             commands::list_llm_models,
             commands::get_diagnostics,
             commands::check_for_updates,
+            commands::notify_update_available,
             commands::download_and_install_update,
             commands::scan_legacy_cleanup,
             commands::run_legacy_cleanup,

@@ -1248,6 +1248,23 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
 }
 
 #[tauri::command]
+pub fn notify_update_available(app: AppHandle, version: String, is_prerelease: bool) {
+    use tauri_plugin_notification::NotificationExt;
+    let clean = version.trim();
+    if clean.is_empty() {
+        return;
+    }
+    let kind = if is_prerelease {
+        "тестовая версия"
+    } else {
+        "новая версия"
+    };
+    let title = format!("Доступен Meet {clean}");
+    let body = format!("Вышла {kind} Meet {clean}. Откройте приложение, чтобы обновиться.");
+    let _ = app.notification().builder().title(&title).body(&body).show();
+}
+
+#[tauri::command]
 pub async fn download_and_install_update(
     app: AppHandle,
     state: State<'_, AppState>,
