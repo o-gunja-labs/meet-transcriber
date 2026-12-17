@@ -1,5 +1,6 @@
 import {
   AlertTriangle,
+  ArrowDownToLine,
   AudioLines,
   Megaphone,
   Mic,
@@ -21,9 +22,11 @@ interface Props {
   isMac: boolean;
   syncing: boolean;
   hasUnreadWhatsNew?: boolean;
+  availableUpdateVersion?: string | null;
   onSync: () => void;
   onToggleRecord: () => void;
   onOpenWhatsNew?: () => void;
+  onOpenUpdate?: () => void;
 }
 
 const TOP_NAV_ITEMS: {
@@ -57,9 +60,11 @@ export function AppRail({
   isMac,
   syncing,
   hasUnreadWhatsNew,
+  availableUpdateVersion,
   onSync,
   onToggleRecord,
   onOpenWhatsNew,
+  onOpenUpdate,
 }: Props) {
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
@@ -221,6 +226,29 @@ export function AppRail({
         </Tooltip>
 
         <div className="my-1 h-px w-6 bg-separator/70" />
+
+        {availableUpdateVersion && onOpenUpdate && (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="ghost"
+                aria-label={`Доступно обновление Meet ${availableUpdateVersion}`}
+                className="group relative h-9 w-9 rounded-xl text-emerald-600 hover:bg-emerald-500/12 hover:text-emerald-500 dark:text-emerald-400"
+                onClick={onOpenUpdate}
+              >
+                <ArrowDownToLine className="h-[17px] w-[17px] transition-transform duration-150 group-hover:translate-y-0.5" />
+                <span
+                  aria-hidden="true"
+                  className="absolute right-1.5 top-1.5 h-2 w-2 rounded-full bg-emerald-500 ring-2 ring-surface"
+                />
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">
+              Доступен Meet {availableUpdateVersion} — открыть установку
+            </TooltipContent>
+          </Tooltip>
+        )}
 
         {onOpenWhatsNew && (
           <Tooltip>

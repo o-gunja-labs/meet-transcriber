@@ -40,6 +40,7 @@ export function App() {
   const qc = useQueryClient();
   const section = useUiStore((s) => s.section);
   const setSection = useUiStore((s) => s.setSection);
+  const setSettingsSection = useUiStore((s) => s.setSettingsSection);
   const selectedId = useUiStore((s) => s.selectedId);
   const selectRecording = useUiStore((s) => s.selectRecording);
   const searchQuery = useUiStore((s) => s.searchQuery);
@@ -63,6 +64,7 @@ export function App() {
   const [systemDark, setSystemDark] = useState(
     () => window.matchMedia("(prefers-color-scheme: dark)").matches,
   );
+  const [updateCheckReady, setUpdateCheckReady] = useState(false);
   const [wizardManualOpen, setWizardManualOpen] = useState(false);
   const [upgradeWizardOpen, setUpgradeWizardOpen] = useState(false);
   const [termsOpen, setTermsOpen] = useState(false);
@@ -159,6 +161,21 @@ export function App() {
       // ignore storage errors
     }
   };
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setUpdateCheckReady(true), 4000);
+    return () => window.clearTimeout(timer);
+  }, []);
+
+  const updateQ = useQuery({
+    queryKey: ["app-update"],
+    queryFn: api.checkForUpdates,
+    enabled: Boolean(bootstrap) && updateCheckReady,
+    staleTime: 6 * 60 * 60 * 1000,
+    retry: false,
+  });
+  const availableUpdateVersion =
+    updateQ.data?.has_update && updateQ.data.latest ? updateQ.data.latest : null;
 
   const { data: rawRecordings = [], isLoading: listLoading } = useQuery({
     queryKey: ["recordings", searchQuery, categoryFilter, groupFilter, speakerFilter],
@@ -559,8 +576,13 @@ export function App() {
           isMac={isMac}
           syncing={syncMut.isPending}
           hasUnreadWhatsNew={whatsNewSeen !== bootstrap.version}
+          availableUpdateVersion={availableUpdateVersion}
           onSync={() => syncMut.mutate()}
           onOpenWhatsNew={() => setWhatsNewOpen(true)}
+          onOpenUpdate={() => {
+            setSettingsSection("system");
+            setSection("settings");
+          }}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
           }}

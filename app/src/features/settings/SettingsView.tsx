@@ -131,7 +131,13 @@ export function SettingsView({
   const active = useUiStore((s) => s.settingsSection);
   const setActive = useUiStore((s) => s.setSettingsSection);
   const [search, setSearch] = useState("");
-  const [updateResult, setUpdateResult] = useState<UpdateInfo | null>(null);
+  const cachedUpdateQ = useQuery({
+    queryKey: ["app-update"],
+    queryFn: api.checkForUpdates,
+    enabled: false,
+  });
+  const [manualUpdateResult, setUpdateResult] = useState<UpdateInfo | null>(null);
+  const updateResult = manualUpdateResult ?? cachedUpdateQ.data ?? null;
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateInstallMsg, setUpdateInstallMsg] = useState<string | null>(null);
   const [updateInstallErr, setUpdateInstallErr] = useState<string | null>(null);
@@ -234,6 +240,7 @@ export function SettingsView({
         api.checkForUpdates(),
       ),
     onSuccess: (info) => {
+      qc.setQueryData(["app-update"], info);
       setUpdateResult(info);
       setUpdateInstallMsg(null);
       setUpdateInstallErr(null);

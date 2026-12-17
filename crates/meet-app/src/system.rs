@@ -1098,8 +1098,16 @@ fn install_macos_dmg(dmg_path: &Path, sha256_verified: bool) -> Result<UpdateIns
     let _ = fs::remove_dir_all(&mount_point);
 
     if installed_automatically {
-        let _ = Command::new("open")
-            .args(["-n", target_app.to_string_lossy().as_ref()])
+        // Ждём фактического завершения текущего PID, чтобы новый экземпляр не закрылся
+        // о `tauri-plugin-single-instance`, и только потом запускаем обновлённый Meet.app.
+        let pid = std::process::id().to_string();
+        let app_path = target_app.to_string_lossy().into_owned();
+        let relaunch_script = r#"pid="$1"; app="$2"; i=0; while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done; sleep 0.2; open -a "$app""#;
+        let _ = Command::new("/bin/sh")
+            .args(["-c", relaunch_script, "meet-relaunch", &pid, &app_path])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn();
         Ok(UpdateInstallResult {
             installed_path: target_app.to_string_lossy().into_owned(),
