@@ -1313,8 +1313,12 @@ where
         })?
         .to_string();
 
-    // 3. Выбор модели
-    if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // 3. Выбор модели: проверяем, что запрошенная модель есть в списке ACP, и страхуемся от
+    // пустого `currentModelId` (иначе agy падает с `failed to construct executor: plan model not specified`).
+    let requested_model = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (target_model, fallback_model) = resolve_agy_acp_model(&new_resp, requested_model);
+    let mut active_model = requested_model.map(String::from);
+    if let Some(ref m) = target_model {
         send_acp_rpc(
             &mut stdin,
             &serde_json::json!({
@@ -1324,12 +1328,35 @@ where
                 "params": { "sessionId": session_id, "modelId": m }
             }),
         )?;
-        let _ = recv_until_id(3, &mut stdin, &mut dummy, on_event, on_consent);
+        match recv_until_id(3, &mut stdin, &mut dummy, on_event, on_consent) {
+            Ok(_) => {
+                active_model = Some(m.clone());
+            }
+            Err(err) => {
+                warn!(model = %m, error = %err, "agy acp отклонил модель, пробую запасную");
+                if let Some(ref fb) = fallback_model {
+                    if fb != m {
+                        send_acp_rpc(
+                            &mut stdin,
+                            &serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": 31,
+                                "method": "session/set_model",
+                                "params": { "sessionId": session_id, "modelId": fb }
+                            }),
+                        )?;
+                        if recv_until_id(31, &mut stdin, &mut dummy, on_event, on_consent).is_ok() {
+                            active_model = Some(fb.clone());
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // 4. Уровень рассуждений (только если модель сама не фиксирует уровень)
     if let Some(effort) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        if !model_has_effort_suffix(cfg.model.as_deref()) {
+        if !model_has_effort_suffix(active_model.as_deref()) {
             let thought_id = new_resp
                 .get("result")
                 .and_then(|r| r.get("configOptions"))
@@ -1390,7 +1417,114 @@ where
             message: "Пустой ответ от agy acp".into(),
         });
     }
+    if let Some(err_msg) = extract_agy_inline_error(&full_text) {
+        return Err(LlmError::Exec {
+            provider: "agy".into(),
+            message: format!("Antigravity CLI вернул ошибку: {err_msg}"),
+        });
+    }
     Ok(full_text)
+}
+
+/// Выбрать модель для `agy acp` по ответу `session/new`.
+/// Возвращает `(модель_для_set_model, запасная_модель)`.
+/// Если текущая модель в сессии уже валидна и пользователь не задал другую — первый элемент `None`.
+fn resolve_agy_acp_model(
+    new_resp: &serde_json::Value,
+    requested: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let models_obj = new_resp.get("result").and_then(|r| r.get("models"));
+    let current = models_obj
+        .and_then(|m| m.get("currentModelId"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let available: Vec<String> = models_obj
+        .and_then(|m| m.get("availableModels"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("modelId").and_then(|s| s.as_str()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let preferred_fallback = available
+        .iter()
+        .find(|id| id.eq_ignore_ascii_case("gemini-4-neon-medium"))
+        .or_else(|| {
+            available
+                .iter()
+                .find(|id| id.to_ascii_lowercase().starts_with("gemini-4-neon-"))
+        })
+        .or_else(|| available.first())
+        .cloned();
+
+    let current_is_valid = current.is_some_and(|c| {
+        available.is_empty() || available.iter().any(|a| a.eq_ignore_ascii_case(c))
+    });
+
+    if let Some(req_id) = requested {
+        if available.is_empty() {
+            return (Some(req_id.to_string()), preferred_fallback);
+        }
+        if let Some(exact) = available.iter().find(|a| a.eq_ignore_ascii_case(req_id)) {
+            return (Some(exact.clone()), preferred_fallback);
+        }
+        warn!(
+            requested = req_id,
+            fallback = ?preferred_fallback,
+            "Запрошенная модель отсутствует в agy acp — переключаюсь на доступную"
+        );
+        if current_is_valid {
+            return (None, preferred_fallback);
+        }
+        return (preferred_fallback.clone(), preferred_fallback);
+    }
+
+    if current_is_valid {
+        (None, preferred_fallback)
+    } else {
+        // Если у agy не задана дефолтная модель (например, пустой currentModelId на Windows),
+        // выставляем первую валидную модель явно, чтобы не получить `plan model not specified`.
+        (preferred_fallback.clone(), preferred_fallback)
+    }
+}
+
+/// Распознать системную ошибку `agy`, пришедшую обычным текстовым чанком (`⚠ failed to construct executor: ...`),
+/// чтобы Meet не сохранял текст ошибки в `summary.md` и базу знаний как готовые итоги.
+fn extract_agy_inline_error(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    let rest = trimmed
+        .strip_prefix("⚠ ")
+        .or_else(|| trimmed.strip_prefix("⚠️ "))?
+        .trim();
+    if rest.is_empty() || rest.len() > 500 || rest.lines().count() > 3 {
+        return None;
+    }
+    let lower = rest.to_ascii_lowercase();
+    const ERROR_MARKERS: &[&str] = &[
+        "failed to construct executor",
+        "plan model not specified",
+        "must specify a valid model",
+        "unknown model",
+        "invalid model",
+        "failed to ",
+        "error:",
+        "authentication",
+        "unauthorized",
+        "quota",
+        "rate limit",
+        "unavailable",
+    ];
+    if ERROR_MARKERS.iter().any(|m| lower.contains(m)) {
+        Some(rest)
+    } else {
+        None
+    }
 }
 
 fn run_agy_stream_json(
@@ -1510,9 +1644,21 @@ fn parse_agy_stream_json(raw: &str) -> Result<String, LlmError> {
         });
     }
     if let Some(resp) = last_response {
+        if let Some(err_msg) = extract_agy_inline_error(&resp) {
+            return Err(LlmError::Exec {
+                provider: "agy".into(),
+                message: format!("Antigravity CLI вернул ошибку: {err_msg}"),
+            });
+        }
         return Ok(resp);
     }
     if !saw_json_event && !raw.trim().is_empty() {
+        if let Some(err_msg) = extract_agy_inline_error(raw) {
+            return Err(LlmError::Exec {
+                provider: "agy".into(),
+                message: format!("Antigravity CLI вернул ошибку: {err_msg}"),
+            });
+        }
         return Ok(raw.to_string());
     }
     Err(LlmError::Exec {
@@ -2471,6 +2617,45 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
             }
             _ => panic!("expected ToolResult"),
         }
+    }
+
+    #[test]
+    fn resolves_agy_acp_model_and_detects_inline_executor_error() {
+        let new_resp_empty_current = serde_json::json!({
+            "result": {
+                "sessionId": "s1",
+                "models": {
+                    "currentModelId": "",
+                    "availableModels": [
+                        { "modelId": "gemini-4-neon-high" },
+                        { "modelId": "gemini-4-neon-medium" }
+                    ]
+                }
+            }
+        });
+        // Пустая модель в конфиге + пустой currentModelId -> выбираем gemini-4-neon-medium
+        let (target, fb) = resolve_agy_acp_model(&new_resp_empty_current, None);
+        assert_eq!(target.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(fb.as_deref(), Some("gemini-4-neon-medium"));
+
+        // Устаревшая/чужая модель (например sonnet) -> fallback на валидную модель
+        let (target2, _) = resolve_agy_acp_model(&new_resp_empty_current, Some("sonnet"));
+        assert_eq!(target2.as_deref(), Some("gemini-4-neon-medium"));
+
+        // Валидная запрошенная модель -> передаётся как есть
+        let (target3, _) =
+            resolve_agy_acp_model(&new_resp_empty_current, Some("gemini-4-neon-high"));
+        assert_eq!(target3.as_deref(), Some("gemini-4-neon-high"));
+
+        // Распознаём inline-ошибку agy и не ломаем обычные markdown-итоги
+        assert_eq!(
+            extract_agy_inline_error(
+                "⚠ failed to construct executor: plan model not specified; you must specify a valid model"
+            ),
+            Some("failed to construct executor: plan model not specified; you must specify a valid model")
+        );
+        assert!(extract_agy_inline_error("## Главное\nВстреча прошла успешно.").is_none());
+        assert!(extract_agy_inline_error("⚠ Важный риск по срокам релиза").is_none());
     }
 
     #[test]
