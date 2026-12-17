@@ -1041,6 +1041,42 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return liveSegments as T;
     case "get_live_chat":
       return chatEntries as T;
+    case "list_harness_commands":
+      return {
+        provider: "agy",
+        commands: [
+          { name: "summary", hint: "", description: "Краткие промежуточные итоги обсуждения", source: "meet" },
+          { name: "tasks", hint: "", description: "Список задач и договорённостей со звонка", source: "meet" },
+          { name: "decisions", hint: "", description: "Какие решения уже приняты", source: "meet" },
+          { name: "risks", hint: "", description: "Риски и открытые вопросы прямо сейчас", source: "meet" },
+          { name: "brief", hint: "", description: "Что было за последние 5 минут и что ждут от вас", source: "meet" },
+          { name: "help", hint: "", description: "Показать все команды и доступные навыки харнесса", source: "meet" },
+          { name: "mcp", hint: "", description: "Список настроенных MCP-серверов харнесса", source: "meet" },
+          { name: "model", hint: "[модель]", description: "Показать текущую модель или переключить модель", source: "meet" },
+          { name: "clear", hint: "", description: "Очистить переписку текущей сессии", source: "meet" },
+          { name: "plan", hint: "[задача]", description: "Пошаговое планирование перед выполнением", source: "cli" },
+          { name: "compact", hint: "[указание]", description: "Сжать контекст разговора", source: "cli" },
+          { name: "newbug", hint: "[описание]", description: "Оформить баг в Jira-проект SMDEV", source: "skill", plugin: "tasks-powers" },
+          { name: "supreply", hint: "[заявка]", description: "Разобрать заявку клиента из поддержки", source: "skill", plugin: "integrator-powers" },
+        ],
+        mcp_servers: [
+          { name: "vb-jira-tasks", status: "configured" },
+          { name: "vb-atlas", status: "configured" },
+        ],
+      } as T;
+    case "get_live_summary":
+    case "refresh_live_summary":
+      return {
+        topic: "Обсуждение стенда и релиза",
+        points: [{ id: "p1", text: "Агрегации на тестовом стенде работают медленно" }],
+        decisions: [],
+        tasks: [],
+        open_questions: [],
+      } as T;
+    case "set_live_dnd":
+      return undefined as T;
+    case "react_live_message":
+      return null as T;
     case "clear_assistant_chat":
     case "clear_live_chat":
       chatEntries = [];
@@ -1121,6 +1157,7 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       return { name_a: `${name} A`, name_b: `${name} B`, moved: 4 } as T;
     }
     case "ask_live_assistant":
+    case "click_live_button":
     case "respond_assistant_consent":
       return true as T;
     case "ask_assistant": {

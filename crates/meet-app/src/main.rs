@@ -3,6 +3,7 @@
 mod api;
 mod commands;
 mod hooks;
+mod icons;
 mod jobs;
 mod media;
 mod pty;
@@ -27,17 +28,59 @@ use tauri::{Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, Window
 /// от закрытия главного окна крестиком (которое сворачивает Meet в трей).
 struct ExitGuard(Arc<AtomicBool>);
 
+fn init_logging(paths: &AppPaths) {
+    use std::fs::{self, OpenOptions};
+    use std::io::{self, Write};
+    use std::sync::Mutex;
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+    let logs_dir = paths.data_dir.join("logs");
+    let _ = fs::create_dir_all(&logs_dir);
+    let log_path = logs_dir.join("meet.log");
+    // Простая ротация при старте: если лог > 5 МБ, сдвигаем в meet.log.1
+    if let Ok(meta) = fs::metadata(&log_path) {
+        if meta.len() > 5 * 1024 * 1024 {
+            let _ = fs::rename(&log_path, logs_dir.join("meet.log.1"));
+        }
+    }
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| "meet_app=info,meet_store=info,meet_audio=info,meet_ml=info".into());
+
+    if let Ok(file) = OpenOptions::new().create(true).append(true).open(&log_path) {
+        let shared = Arc::new(Mutex::new(file));
+        let file_writer = move || -> Box<dyn Write + Send> {
+            struct SharedFile(Arc<Mutex<std::fs::File>>);
+            impl Write for SharedFile {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if let Ok(mut f) = self.0.lock() {
+                        let _ = f.write_all(buf);
+                    }
+                    Ok(buf.len())
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    if let Ok(mut f) = self.0.lock() {
+                        let _ = f.flush();
+                    }
+                    Ok(())
+                }
+            }
+            Box::new(SharedFile(Arc::clone(&shared)))
+        };
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(io::stderr.and(file_writer))
+            .init();
+    } else {
+        tracing_subscriber::fmt().with_env_filter(filter).init();
+    }
+}
+
 fn main() {
     system::adopt_login_path();
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "meet_app=info,meet_store=info".into()),
-        )
-        .init();
-
     let paths = AppPaths::discover();
     let _ = paths.ensure_base_dirs();
+    init_logging(&paths);
     let settings = Arc::new(RwLock::new(Settings::load(&paths)));
     let store = Arc::new(
         Store::open(&paths, &settings.read().unwrap())
@@ -224,8 +267,14 @@ fn main() {
             commands::hide_tray_panel,
             commands::get_live_segments,
             commands::get_live_chat,
+            commands::get_live_summary,
+            commands::list_harness_commands,
+            commands::set_live_dnd,
             commands::clear_live_chat,
             commands::ask_live_assistant,
+            commands::click_live_button,
+            commands::react_live_message,
+            commands::refresh_live_summary,
             commands::pick_folder,
             commands::open_path,
             commands::set_autostart,
@@ -274,7 +323,9 @@ fn main() {
             st.jobs.attach_app(app.handle().clone());
             st.recorder.attach_app(app.handle().clone());
             let autostarted = std::env::args().any(|a| a == "--autostart");
+            let aurora = st.settings.read().unwrap().ui.aurora.clone();
             create_main_window(app.handle(), !autostarted)?;
+            icons::apply_app_accent_icon(app.handle(), &aurora);
             setup_tray(app.handle())?;
             Ok(())
         })
@@ -589,7 +640,11 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
             }
         });
 
-    if let Ok(icon) = tauri::image::Image::from_bytes(include_bytes!("../icons/tray-idle-64.png")) {
+    let aurora = app
+        .try_state::<AppState>()
+        .map(|st| st.settings.read().unwrap().ui.aurora.clone())
+        .unwrap_or_else(|| "blue".into());
+    if let Some(icon) = icons::tinted_tray_idle_icon(&aurora) {
         tray = tray.icon(icon);
     } else if let Some(icon) = app.default_window_icon().cloned() {
         tray = tray.icon(icon);

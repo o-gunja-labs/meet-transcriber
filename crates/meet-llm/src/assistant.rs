@@ -688,7 +688,30 @@ where
         prompt.push_str(&format!("ВЫДЕЛЕННЫЙ ФРАГМЕНТ:\n> {q}\n\n"));
     }
     append_attachments_to_dirs_and_prompt(attachments, &mut add_dirs, &mut prompt);
-    prompt.push_str(&format!("ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{}", message.trim()));
+    let trimmed_msg = message.trim();
+    if let Some(rest) = trimmed_msg.strip_prefix('/') {
+        let cmd_name = rest.split_whitespace().next().unwrap_or("");
+        if !cmd_name.is_empty() && !cmd_name.contains('/') {
+            if let Some(skill) =
+                crate::slash::find_harness_skill(&cfg.provider, Some(folder), cmd_name)
+                    .filter(|c| c.source == "skill" || c.path.is_some())
+            {
+                if let Some(ref sp) = skill.path {
+                    if let Some(parent) = Path::new(sp).parent() {
+                        let pb = parent.to_path_buf();
+                        if pb.is_dir() && !add_dirs.contains(&pb) {
+                            add_dirs.push(pb);
+                        }
+                    }
+                    prompt.push_str(&format!(
+                        "ВЫЗВАН НАВЫК ХАРНЕССА `/{}` (файл `{}`). Прочитай его инструкции и выполни:\n",
+                        skill.name, sp
+                    ));
+                }
+            }
+        }
+    }
+    prompt.push_str(&format!("ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{trimmed_msg}"));
 
     let mut recorded_tools: Vec<RecordedTool> = Vec::new();
     let resp = complete_interactive(

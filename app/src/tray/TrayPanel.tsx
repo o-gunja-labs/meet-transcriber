@@ -12,6 +12,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { Button } from "../components/ui/button";
+import { MeetRingMark } from "../components/MeetRingMark";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import { Switch } from "../components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
@@ -160,22 +161,12 @@ export function TrayPanel() {
 
   return (
     <div className="h-full w-full p-2 select-none">
-      <div className="flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl border border-border/85 bg-surface/98 p-3 text-foreground shadow-md">
+      <div className="meet-glass-panel flex h-full w-full flex-col justify-between overflow-hidden rounded-2xl border p-3 text-foreground">
         {/* Статус и действия */}
         <div className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex min-w-0 items-center gap-2">
-              <span
-                className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                  isRec
-                    ? "animate-pulse bg-rose-500"
-                    : watcher?.in_call
-                      ? "bg-amber-500"
-                      : settings?.auto_record.enabled
-                        ? "bg-emerald-500"
-                        : "bg-muted/40"
-                }`}
-              />
+              <MeetRingMark variant="ring" size={20} recording={isRec} alt="Meet" />
               <span className="truncate text-xs font-semibold">
                 {isRec
                   ? rec?.temporary

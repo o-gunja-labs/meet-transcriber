@@ -4,7 +4,9 @@
 pub mod assistant;
 pub mod attachments;
 pub mod consent;
+pub mod participant;
 pub mod provider;
+pub mod slash;
 pub mod tasks;
 
 pub use assistant::{
@@ -14,6 +16,15 @@ pub use assistant::{
     load_chat,
 };
 pub use consent::{ActionKind, AutonomyMode, ConsentDecision, ConsentGate};
+pub use participant::{
+    build_participant_system, extract_streaming_say_preview, parse_participant_reply,
+    run_participant_turn, update_live_summary, LiveSummaryItem, LiveSummaryState, LiveSummaryTask,
+    LiveTranscriptLine, ParticipantAction, ParticipantInput,
+};
+pub use slash::{
+    discover_harness_commands, find_harness_skill, resolve_active_provider, HarnessCommand,
+    HarnessCommandsPayload, HarnessMcpServer,
+};
 pub use provider::{
     complete, complete_interactive, complete_streaming, detect_providers, list_provider_models,
     AssistantStreamEvent, ConsentPrompt, LlmConfig, LlmError, LlmRequest, LlmResponse,

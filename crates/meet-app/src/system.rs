@@ -1788,6 +1788,13 @@ pub fn create_backup(
             }
         }
     }
+    let rec_groups = settings.recordings_dir(paths).join(".meet-groups.json");
+    if rec_groups.is_file() {
+        if let Ok(bytes) = fs::read(&rec_groups) {
+            append_bytes_to_tar(&mut builder, "recordings-groups.json", &bytes)?;
+            files_count += 1;
+        }
+    }
 
     // 3. База голосов (включая `_owner/owner.json` и аватары `.png`)
     let voices_dir = settings.voices_dir(paths);
@@ -1979,6 +1986,7 @@ pub fn merge_recordings(
     ids: &[String],
     title: Option<String>,
     keep_originals: bool,
+    opus_bitrate_kbps: u32,
 ) -> Result<meet_core::RecordingSummary, String> {
     if ids.len() < 2 {
         return Err("Выберите минимум 2 записи для объединения".into());
@@ -2010,8 +2018,9 @@ pub fn merge_recordings(
     fs::create_dir_all(&dest_dir).map_err(|e| e.to_string())?;
 
     let opus_path = dest_dir.join("source.opus");
-    let mut opus_writer =
-        meet_audio::encoder::OpusTrackWriter::create(&opus_path, 64).map_err(|e| e.to_string())?;
+    let bitrate = opus_bitrate_kbps.clamp(16, 256);
+    let mut opus_writer = meet_audio::encoder::OpusTrackWriter::create(&opus_path, bitrate)
+        .map_err(|e| e.to_string())?;
     let mut resampler =
         meet_audio::encoder::StreamResampler::new(16_000, meet_audio::encoder::OPUS_SAMPLE_RATE);
     let mut pcm48_buf = Vec::new();

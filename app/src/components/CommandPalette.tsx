@@ -199,7 +199,7 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label="Палитра команд"
-        className="meet-popover w-full max-w-xl overflow-hidden rounded-2xl border border-border/80 bg-surface shadow-2xl"
+        className="meet-popover meet-glass-panel w-full max-w-xl overflow-hidden rounded-2xl border"
       >
         <div className="flex items-center gap-3 border-b border-separator/80 px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-muted" />

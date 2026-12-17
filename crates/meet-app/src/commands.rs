@@ -135,11 +135,12 @@ pub fn patch_settings(
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<Settings, String> {
-    let updated = {
+    let (prev_aurora, updated) = {
         let mut guard = state.settings.write().unwrap();
+        let prev = guard.ui.aurora.clone();
         guard.apply_patch(patch).map_err(|e| e.to_string())?;
         guard.save(&state.paths).map_err(|e| e.to_string())?;
-        guard.clone()
+        (prev, guard.clone())
     };
     let dirs_changed = state.store.update_dirs(
         updated.recordings_dir(&state.paths),
@@ -150,6 +151,10 @@ pub fn patch_settings(
         let _ = app.emit("library:updated", "");
     }
     let _ = app.emit("settings:updated", &updated);
+    if prev_aurora != updated.ui.aurora {
+        crate::icons::apply_app_accent_icon(&app, &updated.ui.aurora);
+        state.recorder.sync_tray();
+    }
     state.recorder.reload_watcher_config();
     Ok(updated)
 }
@@ -216,6 +221,7 @@ pub fn list_voices(state: State<'_, AppState>) -> Result<Vec<VoiceProfile>, Stri
 
 #[tauri::command]
 pub fn set_voice_role(
+    app: AppHandle,
     state: State<'_, AppState>,
     name: String,
     role: Option<String>,
@@ -223,11 +229,14 @@ pub fn set_voice_role(
     state
         .store
         .set_voice_role(&name, role)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "voices");
+    Ok(())
 }
 
 #[tauri::command]
 pub fn rename_voice(
+    app: AppHandle,
     state: State<'_, AppState>,
     old_name: String,
     new_name: String,
@@ -235,16 +244,25 @@ pub fn rename_voice(
     state
         .store
         .rename_voice(&old_name, &new_name)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "voices");
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_voice(state: State<'_, AppState>, name: String) -> Result<(), String> {
-    state.store.delete_voice(&name).map_err(|e| e.to_string())
+pub fn delete_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<(), String> {
+    state.store.delete_voice(&name).map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "voices");
+    Ok(())
 }
 
 #[tauri::command]
 pub fn merge_voices(
+    app: AppHandle,
     state: State<'_, AppState>,
     from_name: String,
     to_name: String,
@@ -252,7 +270,9 @@ pub fn merge_voices(
     state
         .store
         .merge_voices(&from_name, &to_name)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("library:updated", "voices");
+    Ok(())
 }
 
 #[tauri::command]
@@ -546,6 +566,23 @@ pub async fn ask_assistant(
     attachments: Option<Vec<String>>,
 ) -> Result<ChatEntry, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
+    let att_paths: Vec<PathBuf> = attachments
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .collect();
+    if att_paths.is_empty() && quote.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        if let Some(local_reply) = state
+            .recorder
+            .handle_local_slash_for_folder(Some(&folder), &message, true)?
+        {
+            let _ = state.store.reindex_id(&id);
+            let _ = app.emit("library:updated", &id);
+            return Ok(local_reply);
+        }
+    }
     let (cfg, profile, autonomy, kb_exclude) = {
         let s = state.settings.read().unwrap();
         (
@@ -555,13 +592,6 @@ pub async fn ask_assistant(
             s.assist.kb_exclude.clone(),
         )
     };
-    let att_paths: Vec<PathBuf> = attachments
-        .unwrap_or_default()
-        .into_iter()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-        .collect();
     let store = state.store.clone();
     let rec_id = id.clone();
     let app_for_stream = app.clone();
@@ -845,6 +875,36 @@ pub fn get_live_chat(state: State<'_, AppState>) -> Vec<ChatEntry> {
 }
 
 #[tauri::command]
+pub fn get_live_summary(state: State<'_, AppState>) -> meet_llm::LiveSummaryState {
+    state.recorder.live_summary()
+}
+
+#[tauri::command]
+pub fn list_harness_commands(
+    state: State<'_, AppState>,
+    recording_id: Option<String>,
+) -> meet_llm::HarnessCommandsPayload {
+    let provider = {
+        let s = state.settings.read().unwrap();
+        s.llm.provider.clone()
+    };
+    let cwd = recording_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|id| state.store.recording_dir(id).ok())
+        .or_else(|| {
+            let s = state.settings.read().unwrap();
+            s.knowledge_dir()
+        });
+    meet_llm::discover_harness_commands(&provider, cwd.as_deref())
+}
+
+#[tauri::command]
+pub fn set_live_dnd(state: State<'_, AppState>, dnd: bool) {
+    state.recorder.set_live_dnd(dnd);
+}
+
+#[tauri::command]
 pub fn clear_live_chat(state: State<'_, AppState>) -> Result<(), String> {
     state.recorder.clear_live_chat()
 }
@@ -925,6 +985,39 @@ pub async fn ask_live_assistant(
     let recorder = state.recorder.clone();
     let att = attachments.unwrap_or_default();
     tokio::task::spawn_blocking(move || recorder.ask_live_assistant(message, att))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn click_live_button(
+    state: State<'_, AppState>,
+    label: String,
+) -> Result<ChatEntry, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.click_live_button(label))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn react_live_message(
+    state: State<'_, AppState>,
+    message_id: String,
+    kind: String,
+) -> Result<Option<ChatEntry>, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.react_live_message(message_id, kind))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn refresh_live_summary(
+    state: State<'_, AppState>,
+) -> Result<meet_llm::LiveSummaryState, String> {
+    let recorder = state.recorder.clone();
+    tokio::task::spawn_blocking(move || recorder.refresh_live_summary())
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1464,16 +1557,18 @@ pub async fn merge_recordings(
     keep_originals: Option<bool>,
 ) -> Result<RecordingSummary, String> {
     let store = state.store.clone();
+    let bitrate = state.settings.read().unwrap().recording.opus_bitrate_kbps;
     let keep = keep_originals.unwrap_or(true);
     if !keep {
         for id in &ids {
             state.pty.kill_for_recording(id);
         }
     }
-    let summary =
-        tokio::task::spawn_blocking(move || system::merge_recordings(&store, &ids, title, keep))
-            .await
-            .map_err(|e| e.to_string())??;
+    let summary = tokio::task::spawn_blocking(move || {
+        system::merge_recordings(&store, &ids, title, keep, bitrate)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
     let _ = app.emit("library:updated", &summary.id);
     Ok(summary)
 }

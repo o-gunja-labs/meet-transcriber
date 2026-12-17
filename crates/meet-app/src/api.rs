@@ -412,6 +412,7 @@ async fn patch_recording(
         );
     }
     if let Some(summary) = last {
+        st.recorder.notify_library_updated(&id);
         Ok(Json(json!(summary)))
     } else {
         let detail = st
@@ -429,6 +430,7 @@ async fn delete_recording(
     st.store
         .delete_recording(&id)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.recorder.notify_library_updated(&id);
     Ok(Json(json!({ "ok": true, "deleted": id })))
 }
 
@@ -499,6 +501,7 @@ async fn kb_export(
         .store
         .export_to_kb(&id, &exp_settings, force)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.recorder.notify_library_updated(&id);
     Ok(Json(json!(res)))
 }
 
@@ -573,6 +576,9 @@ async fn post_speakers(
         .store
         .list_recording_speakers(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if total_renamed > 0 {
+        st.recorder.notify_library_updated(&id);
+    }
     Ok(Json(json!({
         "ok": true,
         "renamed": total_renamed,
@@ -596,6 +602,9 @@ async fn relabel_speakers(
         .store
         .list_recording_speakers(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if changed > 0 {
+        st.recorder.notify_library_updated(&id);
+    }
     Ok(Json(json!({
         "ok": true,
         "changed": changed,
@@ -667,6 +676,9 @@ async fn apply_speakers(
         .store
         .list_recording_speakers(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if total_changed > 0 {
+        st.recorder.notify_library_updated(&id);
+    }
     Ok(Json(json!({
         "ok": true,
         "changed": total_changed,
@@ -687,6 +699,9 @@ async fn undo_speakers(
         .store
         .list_recording_speakers(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    if ok {
+        st.recorder.notify_library_updated(&id);
+    }
     Ok(Json(json!({
         "ok": ok,
         "speakers": panel.speakers,
@@ -737,6 +752,7 @@ async fn run_summary(
         title.as_deref(),
         false,
     );
+    st.recorder.notify_library_updated(&id);
     Ok(Json(json!({ "ok": true, "summary": md })))
 }
 
@@ -754,6 +770,7 @@ async fn run_analysis(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = st.store.reindex_id(&id);
+    st.recorder.notify_library_updated(&id);
     Ok(Json(json!(analysis)))
 }
 
@@ -775,6 +792,7 @@ async fn run_improve(
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
     let _ = st.store.reindex_id(&id);
+    st.recorder.notify_library_updated(&id);
     Ok(Json(json!({ "ok": true, "edited_segments": edited })))
 }
 
@@ -830,6 +848,7 @@ async fn delete_voice(
     st.store
         .delete_voice(&name)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.recorder.notify_library_updated("voices");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -841,6 +860,7 @@ async fn rename_voice(
     st.store
         .rename_voice(&name, &body.new_name)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.recorder.notify_library_updated("voices");
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -852,6 +872,7 @@ async fn merge_voice(
     st.store
         .merge_voices(&name, &body.to)
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))?;
+    st.recorder.notify_library_updated("voices");
     Ok(Json(json!({ "ok": true })))
 }
 

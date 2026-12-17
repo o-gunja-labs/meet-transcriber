@@ -609,15 +609,17 @@ impl AsrEngine {
     }
 }
 
-/// Создать потоковый Silero VAD v5 для живой расшифровки в HUD (отклик 1.0–2.5 с, лимит 8 с).
+/// Создать потоковый Silero VAD v5 для живой расшифровки в HUD (отклик 1.5–2.5 с, лимит 8 с).
+/// `min_silence_duration = 0.65` не разрывает предложение на коротких вдохах, сохраняя цельные реплики
+/// как для читаемости ленты, так и для точного узнавания голоса WeSpeaker.
 pub fn create_live_vad(models_dir: &Path) -> Result<VoiceActivityDetector, AsrError> {
     let vad_file = model_path(models_dir, MODEL_SILERO_VAD)?;
     let vad_cfg = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(vad_file.to_string_lossy().into_owned()),
-            threshold: 0.42,
-            min_silence_duration: 0.42,
-            min_speech_duration: 0.18,
+            threshold: 0.45,
+            min_silence_duration: 0.65,
+            min_speech_duration: 0.25,
             window_size: 512,
             max_speech_duration: 8.0,
         },

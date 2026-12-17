@@ -9,8 +9,8 @@ use meet_audio::{
 };
 use meet_core::{AppPaths, ChatEntry, Settings};
 use meet_llm::{
-    append_chat_entry, ask_live_assistant_interactive as llm_ask_live_interactive, clear_chat,
-    load_chat, AssistantStreamEvent, LlmConfig,
+    append_chat_entry, clear_chat, load_chat, run_participant_turn, update_live_summary,
+    AssistantStreamEvent, LiveSummaryState, LiveTranscriptLine, LlmConfig, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
@@ -19,7 +19,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -45,6 +45,14 @@ pub struct RecorderManager {
     live_segments: Arc<Mutex<Vec<LiveSegment>>>,
     live_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     live_chat_mem: Arc<Mutex<Vec<ChatEntry>>>,
+    live_summary: Arc<Mutex<LiveSummaryState>>,
+    live_dnd: Arc<AtomicBool>,
+    live_notes: Arc<Mutex<Vec<String>>>,
+    live_agent_seen: Arc<Mutex<usize>>,
+    live_summary_seen: Arc<Mutex<usize>>,
+    live_last_seg_at: Arc<Mutex<Option<Instant>>>,
+    live_turn_lock: Arc<Mutex<()>>,
+    live_summary_lock: Arc<Mutex<()>>,
     pending_consents: ConsentMap,
 }
 
@@ -67,6 +75,14 @@ impl RecorderManager {
             live_segments: Arc::new(Mutex::new(Vec::new())),
             live_stop: Arc::new(Mutex::new(None)),
             live_chat_mem: Arc::new(Mutex::new(Vec::new())),
+            live_summary: Arc::new(Mutex::new(LiveSummaryState::default())),
+            live_dnd: Arc::new(AtomicBool::new(false)),
+            live_notes: Arc::new(Mutex::new(Vec::new())),
+            live_agent_seen: Arc::new(Mutex::new(0)),
+            live_summary_seen: Arc::new(Mutex::new(0)),
+            live_last_seg_at: Arc::new(Mutex::new(None)),
+            live_turn_lock: Arc::new(Mutex::new(())),
+            live_summary_lock: Arc::new(Mutex::new(())),
             pending_consents,
         });
 
@@ -95,6 +111,85 @@ impl RecorderManager {
                 } else if last_tray_sec != u64::MAX {
                     last_tray_sec = u64::MAX;
                     this.update_tray_elapsed(None);
+                }
+            }
+        });
+
+        // Фоновый поток проактивного агента-участника и инкрементальной живой сводки (ритм 0.6.8:
+        // PAUSE_S = 4 с, MIN_GAP_S = 8 с, MAX_INTERVAL_S = 25 с, MERGE_WINDOW_S = 15 с, сводка ~60 с).
+        let weak_agent = Arc::downgrade(&mgr);
+        thread::spawn(move || {
+            const PAUSE_S: f64 = 4.0;
+            const MIN_GAP_S: f64 = 8.0;
+            const MAX_INTERVAL_S: f64 = 25.0;
+            const MERGE_WINDOW_S: f64 = 15.0;
+            const SUMMARY_INTERVAL_S: f64 = 60.0;
+            const SUMMARY_MIN_NEW_SEGS: usize = 6;
+
+            let mut last_turn_at = Instant::now() - Duration::from_secs(60);
+            let mut last_say_at = Instant::now() - Duration::from_secs(60);
+            let mut last_summary_at = Instant::now() - Duration::from_secs(120);
+            let mut consecutive_fails: u32 = 0;
+
+            loop {
+                thread::sleep(Duration::from_secs(1));
+                let Some(this) = weak_agent.upgrade() else {
+                    break;
+                };
+                if !this.is_recording() || this.live_dnd.load(Ordering::Relaxed) {
+                    continue;
+                }
+                // Если провайдер падает 3 раза подряд, снижаем частоту до 60 с, чтобы не спамить ошибками
+                if consecutive_fails >= 3 && last_turn_at.elapsed().as_secs_f64() < 60.0 {
+                    continue;
+                }
+
+                let total_segs = this.live_segments.lock().map(|g| g.len()).unwrap_or(0);
+                let seen_segs = this.live_agent_seen.lock().map(|g| *g).unwrap_or(0);
+                let last_seg_at = this.live_last_seg_at.lock().ok().and_then(|g| *g);
+
+                // 1. Проактивный ход агента-участника по новым репликам
+                if total_segs > seen_segs {
+                    let since_turn = last_turn_at.elapsed().as_secs_f64();
+                    let since_say = last_say_at.elapsed().as_secs_f64();
+                    let silence_s = last_seg_at
+                        .map(|t| t.elapsed().as_secs_f64())
+                        .unwrap_or(0.0);
+                    let ready_by_pause = silence_s >= PAUSE_S && since_turn >= MIN_GAP_S;
+                    let ready_by_interval = since_turn >= MAX_INTERVAL_S;
+
+                    if (ready_by_pause || ready_by_interval) && since_say >= MERGE_WINDOW_S {
+                        if let Ok(_guard) = this.live_turn_lock.try_lock() {
+                            last_turn_at = Instant::now();
+                            this.emit_event("live:proactive_thinking", &true);
+                            let res =
+                                this.execute_participant_turn_locked(ParticipantInput::Proactive);
+                            this.emit_event("live:proactive_thinking", &false);
+                            match res {
+                                Ok(entries) => {
+                                    consecutive_fails = 0;
+                                    if !entries.is_empty() {
+                                        last_say_at = Instant::now();
+                                    }
+                                }
+                                Err(e) => {
+                                    consecutive_fails = consecutive_fails.saturating_add(1);
+                                    warn!(error = %e, "Проактивный ход живого ассистента не удался");
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2. Спокойное обновление структурированной сводки раз в ~60 с речи (не засоряет чат)
+                let summary_seen = this.live_summary_seen.lock().map(|g| *g).unwrap_or(0);
+                if total_segs >= summary_seen + SUMMARY_MIN_NEW_SEGS
+                    && last_summary_at.elapsed().as_secs_f64() >= SUMMARY_INTERVAL_S
+                {
+                    last_summary_at = Instant::now();
+                    if let Err(e) = this.refresh_live_summary() {
+                        warn!(error = %e, "Фоновое обновление живой сводки не удалось");
+                    }
                 }
             }
         });
@@ -236,28 +331,405 @@ impl RecorderManager {
         Ok(())
     }
 
+    pub fn live_summary(&self) -> LiveSummaryState {
+        self.live_summary
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_live_dnd(&self, dnd: bool) {
+        self.live_dnd.store(dnd, Ordering::Relaxed);
+    }
+
+    pub fn notify_library_updated(&self, id: &str) {
+        self.emit_event("library:updated", &id);
+    }
+
     pub fn ask_live_assistant(
         &self,
         message: String,
         attachments: Vec<String>,
     ) -> Result<ChatEntry, String> {
-        let folder = self.active_folder();
-        let lines: Vec<String> = self
-            .live_segments()
+        // Локальные команды чата Meet (`/help`, `/mcp`, `/model`) выполняются мгновенно без вызова LLM (как в 0.6.8)
+        if attachments.is_empty() {
+            let folder = self.active_folder();
+            if let Some(local_reply) =
+                self.handle_local_slash_for_folder(folder.as_deref(), &message, false)?
+            {
+                return Ok(local_reply);
+            }
+        }
+        let att_paths: Vec<PathBuf> = attachments
             .into_iter()
-            .map(|s| {
-                let mins = (s.start / 60.0).floor() as u64;
-                let secs = (s.start % 60.0).floor() as u64;
-                format!("[{mins:02}:{secs:02}] {}: {}", s.speaker, s.text)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect();
+        let entries = self.execute_participant_turn(ParticipantInput::UserMessage {
+            text: message,
+            attachments: att_paths,
+        })?;
+        Ok(entries.into_iter().last().unwrap_or_else(|| ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "assistant".into(),
+            text: Some(String::new()),
+            at: None,
+            seq: None,
+            after_meeting: false,
+            extra: Default::default(),
+        }))
+    }
+
+    pub fn handle_local_slash_for_folder(
+        &self,
+        folder: Option<&std::path::Path>,
+        raw_msg: &str,
+        after_meeting: bool,
+    ) -> Result<Option<ChatEntry>, String> {
+        let trimmed = raw_msg.trim();
+        let Some(rest) = trimmed.strip_prefix('/') else {
+            return Ok(None);
+        };
+        let mut parts = rest.splitn(2, char::is_whitespace);
+        let cmd = parts.next().unwrap_or("").to_lowercase();
+        let arg = parts.next().map(str::trim).unwrap_or("");
+
+        let reply_text = match cmd.as_str() {
+            "help" => {
+                let provider = {
+                    let s = self.settings.read().unwrap();
+                    s.llm.provider.clone()
+                };
+                let payload = meet_llm::discover_harness_commands(&provider, folder);
+                let meet_cmds: Vec<String> = payload
+                    .commands
+                    .iter()
+                    .filter(|c| c.source == "meet")
+                    .map(|c| format!("- `/{}` — {}", c.name, c.description))
+                    .collect();
+                let cli_cmds: Vec<String> = payload
+                    .commands
+                    .iter()
+                    .filter(|c| c.source == "cli")
+                    .map(|c| format!("- `/{}` — {}", c.name, c.description))
+                    .collect();
+                let skills: Vec<String> = payload
+                    .commands
+                    .iter()
+                    .filter(|c| c.source == "skill")
+                    .take(25)
+                    .map(|c| match c.plugin.as_deref() {
+                        Some(p) => format!("- `/{}` ({p}) — {}", c.name, c.description),
+                        None => format!("- `/{}` — {}", c.name, c.description),
+                    })
+                    .collect();
+                let total_skills = payload
+                    .commands
+                    .iter()
+                    .filter(|c| c.source == "skill")
+                    .count();
+                let mut text = format!("**Команды Meet** (провайдер: `{}`):\n{}", payload.provider, meet_cmds.join("\n"));
+                if !cli_cmds.is_empty() {
+                    text.push_str(&format!("\n\n**Команды харнесса:**\n{}", cli_cmds.join("\n")));
+                }
+                if !skills.is_empty() {
+                    text.push_str(&format!(
+                        "\n\n**Навыки ({total_skills}):**\n{}",
+                        skills.join("\n")
+                    ));
+                    if total_skills > skills.len() {
+                        text.push_str(&format!(
+                            "\n…и ещё {} — наберите `/` и первые буквы имени для поиска.",
+                            total_skills - skills.len()
+                        ));
+                    }
+                }
+                text
+            }
+            "mcp" => {
+                let provider = {
+                    let s = self.settings.read().unwrap();
+                    s.llm.provider.clone()
+                };
+                let payload = meet_llm::discover_harness_commands(&provider, folder);
+                if payload.mcp_servers.is_empty() {
+                    format!(
+                        "Для провайдера `{}` в локальных конфигах MCP-серверы не найдены.",
+                        payload.provider
+                    )
+                } else {
+                    let list: Vec<String> = payload
+                        .mcp_servers
+                        .iter()
+                        .map(|s| format!("- `{}` — настроен", s.name))
+                        .collect();
+                    format!(
+                        "**MCP-серверы (`{}`):**\n{}",
+                        payload.provider,
+                        list.join("\n")
+                    )
+                }
+            }
+            "model" => {
+                if arg.is_empty() {
+                    let (provider, cur_model, cfg) = {
+                        let s = self.settings.read().unwrap();
+                        (s.llm.provider.clone(), s.llm.model.clone(), LlmConfig::from(&s.llm))
+                    };
+                    let active = meet_llm::resolve_active_provider(&provider);
+                    let cur = cur_model.as_deref().unwrap_or("по умолчанию");
+                    let models = meet_llm::list_provider_models(&cfg, Some(&active));
+                    let list: Vec<String> = models
+                        .iter()
+                        .take(8)
+                        .map(|m| format!("- `{}` — {}", m.id, m.label))
+                        .collect();
+                    if list.is_empty() {
+                        format!("Провайдер: `{active}`, текущая модель: `{cur}`. Сменить: `/model <имя>`.")
+                    } else {
+                        format!(
+                            "Провайдер: `{active}`, текущая модель: `{cur}`.\n\n**Доступные модели:**\n{}\n\nСменить: `/model <имя>`.",
+                            list.join("\n")
+                        )
+                    }
+                } else {
+                    let mut s = self.settings.write().unwrap();
+                    if arg.eq_ignore_ascii_case("default") || arg == "auto" {
+                        s.llm.model = None;
+                    } else {
+                        s.llm.model = Some(arg.to_string());
+                    }
+                    let _ = s.save(&self.paths);
+                    let cloned = s.clone();
+                    drop(s);
+                    self.emit_event("settings:updated", &cloned);
+                    format!("Модель переключена на `{arg}` для следующих ходов.")
+                }
+            }
+            _ => return Ok(None),
+        };
+
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let existing_chat = folder.map(load_chat).unwrap_or_else(|| self.live_chat());
+        let next_seq = existing_chat
+            .iter()
+            .filter_map(|e| e.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let user_entry = ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "user".into(),
+            text: Some(trimmed.to_string()),
+            at: Some(now_ts),
+            seq: Some(next_seq),
+            after_meeting,
+            extra: Default::default(),
+        };
+        let assistant_entry = ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "assistant".into(),
+            text: Some(reply_text),
+            at: Some(now_ts),
+            seq: Some(next_seq + 1),
+            after_meeting,
+            extra: Default::default(),
+        };
+        if let Some(dir) = folder {
+            let _ = append_chat_entry(dir, &user_entry);
+            let _ = append_chat_entry(dir, &assistant_entry);
+        } else if let Ok(mut mem) = self.live_chat_mem.lock() {
+            mem.push(user_entry);
+            mem.push(assistant_entry.clone());
+        }
+        if !after_meeting {
+            self.emit_event("live:chat_updated", &true);
+        }
+        Ok(Some(assistant_entry))
+    }
+
+    pub fn click_live_button(&self, label: String) -> Result<ChatEntry, String> {
+        let entries = self.execute_participant_turn(ParticipantInput::ButtonClick { label })?;
+        Ok(entries.into_iter().last().unwrap_or_else(|| ChatEntry {
+            id: Uuid::new_v4().to_string(),
+            kind: "assistant".into(),
+            text: Some(String::new()),
+            at: None,
+            seq: None,
+            after_meeting: false,
+            extra: Default::default(),
+        }))
+    }
+
+    pub fn react_live_message(
+        &self,
+        target_id: String,
+        kind: String,
+    ) -> Result<Option<ChatEntry>, String> {
+        let norm_kind = match kind.trim().to_lowercase().as_str() {
+            "up" | "useful" | "👍" => "up".to_string(),
+            "down" | "offtopic" | "👎" => "down".to_string(),
+            _ => "explain".to_string(),
+        };
+
+        let existing_chat = self.live_chat();
+        let target_text = existing_chat
+            .iter()
+            .find(|e| e.id == target_id)
+            .and_then(|e| e.text.clone())
+            .unwrap_or_default();
+
+        // Сохраняем реакцию патчем в chat.jsonl (совместимо с 0.6.8) и в памяти
+        let folder = self.active_folder();
+        if let Some(ref dir) = folder {
+            let patch = serde_json::json!({
+                "v": 1,
+                "rec": "patch",
+                "id": target_id,
+                "set": { "reaction": norm_kind }
+            });
+            let path = meet_llm::assistant::chat_log_path(dir);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+            {
+                use std::io::Write;
+                let _ = writeln!(f, "{patch}");
+            }
+        }
+        if let Ok(mut mem) = self.live_chat_mem.lock() {
+            if let Some(entry) = mem.iter_mut().find(|e| e.id == target_id) {
+                entry
+                    .extra
+                    .insert("reaction".into(), serde_json::json!(norm_kind));
+            }
+        }
+        self.emit_event("live:chat_updated", &true);
+
+        // 👍 сохраняется и учитывается в следующих ходах без лишнего вызова модели;
+        // 👎 и ❓ сразу уходят агенту (на 👎 он молча перестраивается, на ❓ поясняет).
+        if norm_kind == "up" {
+            if let Ok(mut notes) = self.live_notes.lock() {
+                let sample: String = target_text.chars().take(80).collect();
+                notes.push(format!("Пользователь отметил 👍 «Полезно» на твоё «{sample}»"));
+            }
+            return Ok(None);
+        }
+
+        let entries = self.execute_participant_turn(ParticipantInput::Reaction {
+            target_id,
+            target_text,
+            kind: norm_kind,
+        })?;
+        Ok(entries.into_iter().last())
+    }
+
+    pub fn refresh_live_summary(&self) -> Result<LiveSummaryState, String> {
+        let _guard = self
+            .live_summary_lock
+            .lock()
+            .map_err(|_| "Mutex poisoned".to_string())?;
+        let segs = self.live_segments();
+        if segs.is_empty() {
+            return Ok(self.live_summary());
+        }
+        let seen = self.live_summary_seen.lock().map(|g| *g).unwrap_or(0).min(segs.len());
+        let all_lines: Vec<LiveTranscriptLine> = segs
+            .iter()
+            .map(|s| LiveTranscriptLine {
+                start_s: s.start,
+                speaker: s.speaker.clone(),
+                text: s.text.clone(),
+                track: s.track.clone(),
             })
             .collect();
+        let (tail_lines, new_lines) = if seen == 0 || seen >= all_lines.len() {
+            (&[][..], all_lines.as_slice())
+        } else {
+            let tail_start = seen.saturating_sub(20);
+            (&all_lines[tail_start..seen], &all_lines[seen..])
+        };
 
-        let (cfg, profile, autonomy, kb_exclude) = {
+        let (cfg, profile) = {
+            let s = self.settings.read().unwrap();
+            (LlmConfig::from(&s.llm), s.assist.profile.clone())
+        };
+
+        let mut next_state = self.live_summary();
+        let changed = update_live_summary(&mut next_state, tail_lines, new_lines, &cfg, &profile)
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut g) = self.live_summary_seen.lock() {
+            *g = segs.len();
+        }
+        if changed || !next_state.is_empty() {
+            if let Ok(mut g) = self.live_summary.lock() {
+                *g = next_state.clone();
+            }
+            self.emit_event("live:summary_updated", &next_state);
+        }
+        Ok(next_state)
+    }
+
+    fn execute_participant_turn(&self, input: ParticipantInput) -> Result<Vec<ChatEntry>, String> {
+        let _turn_guard = self
+            .live_turn_lock
+            .lock()
+            .map_err(|_| "Mutex poisoned".to_string())?;
+        self.execute_participant_turn_locked(input)
+    }
+
+    fn execute_participant_turn_locked(
+        &self,
+        input: ParticipantInput,
+    ) -> Result<Vec<ChatEntry>, String> {
+        let is_proactive = matches!(input, ParticipantInput::Proactive);
+        let folder = self.active_folder();
+        let segs = self.live_segments();
+        let seen = self
+            .live_agent_seen
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(0)
+            .min(segs.len());
+        let all_lines: Vec<LiveTranscriptLine> = segs
+            .iter()
+            .map(|s| LiveTranscriptLine {
+                start_s: s.start,
+                speaker: s.speaker.clone(),
+                text: s.text.clone(),
+                track: s.track.clone(),
+            })
+            .collect();
+        let (earlier_lines, new_lines) = if seen == 0 {
+            (&[][..], all_lines.as_slice())
+        } else if seen >= all_lines.len() {
+            (all_lines.as_slice(), &[][..])
+        } else {
+            (&all_lines[..seen], &all_lines[seen..])
+        };
+
+        let notes: Vec<String> = self
+            .live_notes
+            .lock()
+            .map(|mut g| std::mem::take(&mut *g))
+            .unwrap_or_default();
+
+        let (cfg, profile, frequency, autonomy, owner_name, kb_exclude) = {
             let s = self.settings.read().unwrap();
             (
                 LlmConfig::from(&s.llm),
                 s.assist.profile.clone(),
+                s.assist.frequency.clone(),
                 s.assist.autonomy.clone(),
+                s.asr.owner_name.clone(),
                 s.assist.kb_exclude.clone(),
             )
         };
@@ -271,29 +743,22 @@ impl RecorderManager {
             Vec::new()
         };
 
-        let att_paths: Vec<PathBuf> = attachments
-            .into_iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .collect();
-
-        let (user_entry, assistant_entry) = llm_ask_live_interactive(
+        let (user_entry, assistant_entries) = run_participant_turn(
             folder.as_deref(),
             &mem_history,
-            &lines,
+            earlier_lines,
+            new_lines,
+            &notes,
             &cfg,
             &profile,
+            &frequency,
             &autonomy,
+            &owner_name,
             &kb_exclude,
-            &message,
-            &att_paths,
+            input,
             |ev| match ev {
                 AssistantStreamEvent::TextDelta { delta } => {
-                    self.emit_event(
-                        "live:chat_chunk",
-                        &serde_json::json!({ "delta": delta }),
-                    );
+                    self.emit_event("live:chat_chunk", &serde_json::json!({ "delta": delta }));
                 }
                 AssistantStreamEvent::ToolUse { id, name, summary } => {
                     self.emit_event(
@@ -335,14 +800,24 @@ impl RecorderManager {
         )
         .map_err(|e| e.to_string())?;
 
+        if let Ok(mut g) = self.live_agent_seen.lock() {
+            *g = (*g).max(segs.len());
+        }
+
         if folder.is_none() {
             if let Ok(mut mem) = self.live_chat_mem.lock() {
-                mem.push(user_entry);
-                mem.push(assistant_entry.clone());
+                if let Some(u) = user_entry {
+                    mem.push(u);
+                }
+                for a in &assistant_entries {
+                    mem.push(a.clone());
+                }
             }
         }
-        self.emit_event("live:chat_updated", &true);
-        Ok(assistant_entry)
+        if !assistant_entries.is_empty() || !is_proactive {
+            self.emit_event("live:chat_updated", &true);
+        }
+        Ok(assistant_entries)
     }
 
     fn active_folder(&self) -> Option<PathBuf> {
@@ -412,10 +887,25 @@ impl RecorderManager {
         *guard = Some(session);
         drop(guard);
 
-        // Очищаем живые реплики прошлой сессии; пре-митинг сообщения из памяти переносим
-        // в `assistant/chat.jsonl` новой записи (если она не временная), чтобы чат не терялся.
+        // Очищаем живые реплики, сводку и курсоры прошлой сессии; пре-митинг сообщения из памяти
+        // переносим в `assistant/chat.jsonl` новой записи (если она не временная).
         if let Ok(mut g) = self.live_segments.lock() {
             g.clear();
+        }
+        if let Ok(mut g) = self.live_summary.lock() {
+            *g = LiveSummaryState::default();
+        }
+        if let Ok(mut g) = self.live_notes.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_agent_seen.lock() {
+            *g = 0;
+        }
+        if let Ok(mut g) = self.live_summary_seen.lock() {
+            *g = 0;
+        }
+        if let Ok(mut g) = self.live_last_seg_at.lock() {
+            *g = None;
         }
         if let Ok(mut g) = self.live_chat_mem.lock() {
             if let Some(ref dir) = session_folder {
@@ -461,6 +951,8 @@ impl RecorderManager {
             }
         }
         let segments_slot = Arc::clone(&self.live_segments);
+        let notes_slot = Arc::clone(&self.live_notes);
+        let last_seg_at_slot = Arc::clone(&self.live_last_seg_at);
         let app_slot = Arc::clone(&self.app);
         let hotwords_raw = crate::system::read_hotwords(&self.paths);
         let replacements = crate::system::read_replacements(&self.paths);
@@ -531,10 +1023,8 @@ impl RecorderManager {
                         meet_ml::translit::apply_rules_to_raw_segments(&mut raws, &translit_rules);
                     }
                     let speaker = if let Some(ref mut vt) = voice_tracker {
-                        let (name, rel) = vt.identify_sys_chunk(&sys_chunk);
-                        if let Some(pair) = rel {
-                            relabels.push(pair);
-                        }
+                        let (name, rels) = vt.identify_sys_chunk(&sys_chunk);
+                        relabels.extend(rels);
                         name
                     } else {
                         "Собеседник".into()
@@ -602,8 +1092,16 @@ impl RecorderManager {
                     }
                 }
 
-                // Применяем переименования задним числом (если онлайн-кластер опознан по базе голосов)
+                // Применяем переименования задним числом (если онлайн-кластер опознан по базе голосов
+                // или два кластера слились в один) — и к накопленной ленте, и к свежим репликам тика.
                 if !relabels.is_empty() {
+                    for (old_lbl, new_name) in &relabels {
+                        for seg in &mut fresh {
+                            if seg.speaker == *old_lbl {
+                                seg.speaker = new_name.clone();
+                            }
+                        }
+                    }
                     if let Ok(mut list) = segments_slot.lock() {
                         for (old_lbl, new_name) in &relabels {
                             for seg in list.iter_mut() {
@@ -611,6 +1109,11 @@ impl RecorderManager {
                                     seg.speaker = new_name.clone();
                                 }
                             }
+                        }
+                    }
+                    if let Ok(mut notes) = notes_slot.lock() {
+                        for (old_lbl, new_name) in &relabels {
+                            notes.push(format!("Meet уточнил говорящих: {old_lbl} → {new_name}"));
                         }
                     }
                     if let Ok(g) = app_slot.lock() {
@@ -635,6 +1138,9 @@ impl RecorderManager {
                 });
                 if let Ok(mut list) = segments_slot.lock() {
                     list.extend(fresh.iter().cloned());
+                }
+                if let Ok(mut ts) = last_seg_at_slot.lock() {
+                    *ts = Some(Instant::now());
                 }
                 if let Ok(g) = app_slot.lock() {
                     if let Some(ref app) = *g {
@@ -807,11 +1313,11 @@ impl RecorderManager {
         let snap = self.snapshot();
         let recording = snap.active;
         let temporary = snap.temporary;
-        let auto_record = self
+        let (auto_record, aurora) = self
             .settings
             .read()
-            .map(|s| s.auto_record.enabled)
-            .unwrap_or(true);
+            .map(|s| (s.auto_record.enabled, s.ui.aurora.clone()))
+            .unwrap_or_else(|_| (true, "blue".into()));
         let tip = if recording && temporary {
             "Meet — идёт временная запись"
         } else if recording {
@@ -824,12 +1330,16 @@ impl RecorderManager {
         thread::spawn(move || {
             if let Some(tray) = app.tray_by_id("main-tray") {
                 let _ = tray.set_tooltip(Some(tip));
-                let icon_bytes: &[u8] = if recording {
-                    include_bytes!("../icons/tray-recording-64.png")
+                let icon = if recording {
+                    tauri::image::Image::from_bytes(include_bytes!(
+                        "../icons/tray-recording-64.png"
+                    ))
+                    .ok()
+                    .map(|img| img.to_owned())
                 } else {
-                    include_bytes!("../icons/tray-idle-64.png")
+                    crate::icons::tinted_tray_idle_icon(&aurora)
                 };
-                if let Ok(img) = tauri::image::Image::from_bytes(icon_bytes) {
+                if let Some(img) = icon {
                     let _ = tray.set_icon(Some(img));
                 }
                 if let Ok(menu) = crate::build_tray_menu(&app, recording, temporary, auto_record) {

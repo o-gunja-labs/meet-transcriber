@@ -89,7 +89,7 @@ export function AppRail({
               size="icon"
               variant={recording.active ? "destructive" : "default"}
               aria-label={recording.active ? "Остановить запись" : "Начать запись"}
-              className={`relative h-9 w-9 rounded-xl shadow-xs ${
+              className={`meet-glass-cta relative h-9 w-9 rounded-xl ${
                 recording.active ? "animate-pulse" : ""
               }`}
               onClick={onToggleRecord}
@@ -130,9 +130,9 @@ export function AppRail({
                     variant={active ? "secondary" : "ghost"}
                     aria-label={item.label}
                     aria-current={active ? "page" : undefined}
-                    className={`h-9 w-9 rounded-xl transition-colors ${
+                    className={`h-9 w-9 rounded-xl transition-all ${
                       active
-                        ? "border border-border/70 bg-surface text-foreground shadow-2xs"
+                        ? "meet-glass-pill border text-foreground"
                         : "text-muted hover:text-foreground"
                     }`}
                     onClick={() => setSection(item.id)}
@@ -252,9 +252,9 @@ export function AppRail({
               variant={settingsActive ? "secondary" : "ghost"}
               aria-label="Настройки"
               aria-current={settingsActive ? "page" : undefined}
-              className={`h-9 w-9 rounded-xl transition-colors ${
+              className={`h-9 w-9 rounded-xl transition-all ${
                 settingsActive
-                  ? "border border-border/70 bg-surface text-foreground shadow-2xs"
+                  ? "meet-glass-pill border text-foreground"
                   : "text-muted hover:text-foreground"
               }`}
               onClick={() => setSection("settings")}

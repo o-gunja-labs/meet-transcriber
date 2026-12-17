@@ -427,13 +427,14 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
             <div className="min-w-0">
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Минимальная длительность автозаписи, с</span>
-                <InfoTip text="Короткие случайные срабатывания короче этого времени автоматически удаляются после завершения." />
+                <InfoTip text="Если автозапись оказалась короче этого порога (после вычета времени ожидания), файл сохраняется на диске, но авторасшифровка и хуки не запускаются." />
               </div>
               <div className="text-[11px] text-muted">
-                Случайные короткие созвоны не сохраняются
+                Короткие случайные срабатывания не тратят ресурсы на расшифровку
               </div>
             </div>
             <input
+              key={settings.auto_record.min_call_seconds}
               type="number"
               min={0}
               max={600}

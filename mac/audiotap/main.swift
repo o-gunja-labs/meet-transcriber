@@ -276,7 +276,7 @@ func readObjects(_ object: AudioObjectID, _ selector: AudioObjectPropertySelecto
 }
 
 @available(macOS 14.0, *)
-func audioProcesses() -> [[String: Any]]? {
+func audioProcesses(includeInputDevices: Bool = true) -> [[String: Any]]? {
     let system = AudioObjectID(kAudioObjectSystemObject)
     guard let objects = readObjects(system, kAudioHardwarePropertyProcessObjectList) else {
         return nil
@@ -286,12 +286,15 @@ func audioProcesses() -> [[String: Any]]? {
         guard let pid = readPID(object) else { continue }
         let input = (readUInt32(object, kAudioProcessPropertyIsRunningInput) ?? 0) != 0
         let output = (readUInt32(object, kAudioProcessPropertyIsRunningOutput) ?? 0) != 0
-        // Какие устройства ввода процесс слушает: резидент так отличает звонок
-        // со встроенного микрофона от звонка с микрофона Bluetooth-наушников.
-        let inputDevices = (readObjects(object, kAudioProcessPropertyDevices,
-                                        scope: kAudioObjectPropertyScopeInput) ?? [])
-            .map { readString($0, kAudioDevicePropertyDeviceUID) }
-            .filter { !$0.isEmpty }
+        // В режиме `--watch-mic-users` не обращаемся к HAL-устройствам ввода:
+        // чтение свойств Bluetooth-устройств регистрирует процесс-наблюдатель
+        // в BluetoothHALPlugIn и может тормозить переключение A2DP ↔ HFP во время звонка.
+        let inputDevices: [String] = includeInputDevices
+            ? (readObjects(object, kAudioProcessPropertyDevices,
+                           scope: kAudioObjectPropertyScopeInput) ?? [])
+                .map { readString($0, kAudioDevicePropertyDeviceUID) }
+                .filter { !$0.isEmpty }
+            : []
         found.append([
             "pid": Int(pid),
             "name": processName(pid),
@@ -445,13 +448,13 @@ var watchHolder: DeviceWatch?
 /// Уведомления HAL — на его собственном потоке, а не на главном цикле
 /// событий (у программы командной строки он не крутится).
 func notifyOnHALThread() {
-    var runLoop: CFRunLoop? = nil
+    var runLoop: UnsafeMutableRawPointer? = nil
     var address = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyRunLoop,
         mScope: kAudioObjectPropertyScopeGlobal,
         mElement: kAudioObjectPropertyElementMain)
     _ = AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
-                                   UInt32(MemoryLayout<CFRunLoop?>.size), &runLoop)
+                                   UInt32(MemoryLayout<UnsafeMutableRawPointer?>.size), &runLoop)
 }
 
 func watchDevices() -> Never {
@@ -472,33 +475,27 @@ func watchDevices() -> Never {
 // MARK: - --watch-mic-users
 
 /// Слежение за программами со звуком: строка в формате --mic-users сразу и на
-/// каждую смену состава. О смене IsRunningInput и IsRunningOutput процесса
-/// CoreAudio не уведомляет, поэтому поводы перечитать — список процессов,
-/// IsRunning каждого процесса и DeviceIsRunningSomewhere устройств ввода и
-/// вывода по умолчанию; страховка — перечитывание раз в recheckEvery секунд
-/// (без новых процессов). Все обратные вызовы CoreAudio и печать — на одной
-/// последовательной очереди.
+/// каждую смену состава. Намеренно НЕ подписывается на свойства аудиоустройств
+/// (`DeviceIsRunningSomewhere` и т.п.): подписка на Bluetooth-устройство
+/// регистрирует наблюдателя в `BluetoothHALPlugIn`, из-за чего при входе в звонок
+/// (переключение A2DP → HFP) `coreaudiod` ждёт `PauseAllContexts` и может уронить
+/// звук в Dion/Zoom. Вместо этого слушаем только `ProcessObjectList` + `IsRunning`
+/// процессов (с дебаунсом) и перечитываем флаги раз в `recheckEvery` секунд.
 @available(macOS 14.0, *)
 final class MicUsersWatch {
     private let queue = DispatchQueue(label: "meet-audiotap.mic-users")
     private let system = AudioObjectID(kAudioObjectSystemObject)
-    private let recheckEvery = 15.0
+    private let recheckEvery = 3.0
     /// Процессы CoreAudio и их подписки на IsRunning.
     private var processListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
-    /// Устройство по умолчанию (ввода, вывода) и подписка на его
-    /// DeviceIsRunningSomewhere — по селектору устройства по умолчанию.
-    private var runningDevices: [AudioObjectPropertySelector:
-        (device: AudioObjectID, block: AudioObjectPropertyListenerBlock)] = [:]
     private var timer: DispatchSourceTimer?
+    private var debounceWork: DispatchWorkItem?
     private var lastState: NSDictionary?
 
     func start() {
         queue.async {
             self.listen(kAudioHardwarePropertyProcessObjectList)
-            self.listen(kAudioHardwarePropertyDefaultInputDevice)
-            self.listen(kAudioHardwarePropertyDefaultOutputDevice)
             self.followProcesses()
-            self.followDevices()
             self.report()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now() + self.recheckEvery, repeating: self.recheckEvery)
@@ -514,17 +511,24 @@ final class MicUsersWatch {
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
         let status = AudioObjectAddPropertyListenerBlock(system, &address, queue) { [weak self] _, _ in
-            self?.changed()
+            self?.scheduleChanged(refreshProcesses: true)
         }
         if status != noErr {
             printError("CoreAudio: подписка на программы со звуком не удалась (\(status))")
         }
     }
 
-    private func changed() {
-        followProcesses()
-        followDevices()
-        report()
+    private func scheduleChanged(refreshProcesses: Bool) {
+        debounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            if refreshProcesses {
+                self.followProcesses()
+            }
+            self.report()
+        }
+        debounceWork = work
+        queue.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     /// Подписаться на IsRunning новых процессов CoreAudio, отписаться от ушедших.
@@ -542,31 +546,11 @@ final class MicUsersWatch {
             processListeners[object] = nil
         }
         for object in current where processListeners[object] == nil {
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.report() }
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scheduleChanged(refreshProcesses: false)
+            }
             if AudioObjectAddPropertyListenerBlock(object, &address, queue, block) == noErr {
                 processListeners[object] = block
-            }
-        }
-    }
-
-    /// Слушать DeviceIsRunningSomewhere устройств ввода и вывода по умолчанию:
-    /// звонок включает микрофон и динамики. Сменилось устройство — переподписаться.
-    private func followDevices() {
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain)
-        for selector in [kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultOutputDevice] {
-            let device = readUInt32(system, selector) ?? AudioObjectID(kAudioObjectUnknown)
-            if let old = runningDevices[selector] {
-                if old.device == device { continue }
-                _ = AudioObjectRemovePropertyListenerBlock(old.device, &address, queue, old.block)
-                runningDevices[selector] = nil
-            }
-            guard device != kAudioObjectUnknown else { continue }
-            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.report() }
-            if AudioObjectAddPropertyListenerBlock(device, &address, queue, block) == noErr {
-                runningDevices[selector] = (device: device, block: block)
             }
         }
     }
@@ -574,7 +558,7 @@ final class MicUsersWatch {
     /// Строка о программах со звуком; такая же, как прошлая, — не печатается.
     private func report() {
         var state: [String: Any]
-        if let processes = audioProcesses() {
+        if let processes = audioProcesses(includeInputDevices: false) {
             state = ["supported": true, "processes": processes]
         } else {
             state = ["supported": false, "note": "CoreAudio не ответил", "processes": [Any]()]
@@ -1088,9 +1072,13 @@ final class ProcessTap {
     let channels: Int
     /// Процесс Meet, чьё дерево не писать (0 — писать всё, кроме помощника).
     let excludePid: Int
-    /// Очередь звука: на ней приходят буферы, зовётся sink и меняется список
-    /// исключённых процессов.
-    let queue = DispatchQueue(label: "meet-audiotap.tap")
+    /// Очередь IOProc: только быстрая конвертация PCM без блокирующих записей в pipe и без HAL IPC.
+    /// Иначе при переключении Bluetooth A2DP ↔ HFP `coreaudiod` зависает в `PauseAllContexts` (Error 0x3C).
+    let ioQueue = DispatchQueue(label: "meet-audiotap.tap.io", qos: .userInteractive)
+    /// Очередь вывода: асинхронный `sink` (stdout pipe / статистика) и таймер тишины.
+    let queue = DispatchQueue(label: "meet-audiotap.tap.out")
+    /// Отдельная очередь управления: подписка на список процессов и обновление исключений с дебаунсом.
+    private let controlQueue = DispatchQueue(label: "meet-audiotap.tap.control")
     private let sink: ([Int16]) -> Void
     private var tapID = AudioObjectID(kAudioObjectUnknown)
     private var aggregateID = AudioObjectID(kAudioObjectUnknown)
@@ -1098,6 +1086,7 @@ final class ProcessTap {
     private var description: CATapDescription?
     private var excluded: [AudioObjectID] = []
     private var processListener: AudioObjectPropertyListenerBlock?
+    private var processesDebounce: DispatchWorkItem?
     private var resampler: LinearResampler?
     private var samples: [Int16] = []
     private var resampled: [Int16] = []
@@ -1143,7 +1132,7 @@ final class ProcessTap {
             if Int(format.mSampleRate.rounded()) != rate {
                 resampler = LinearResampler(from: format.mSampleRate, to: Double(rate), channels: channels)
             }
-            try require(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, queue) {
+            try require(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, ioQueue) {
                 [weak self] _, input, _, _, _ in self?.received(input)
             }, "AudioDeviceCreateIOProcIDWithBlock")
             try require(AudioDeviceStart(aggregateID, procID), "AudioDeviceStart")
@@ -1170,34 +1159,53 @@ final class ProcessTap {
         return format
     }
 
-    /// Буфер aggregate-устройства (очередь `queue`) → s16le → sink.
+    /// Буфер aggregate-устройства (очередь `ioQueue`) → s16le → асинхронный `sink` на `queue`.
+    /// Никогда не блокируем `ioQueue` системными вызовами `write()`, чтобы `HALC_IOContext_PauseIO`
+    /// завершался мгновенно даже при переключении Bluetooth-гарнитуры A2DP ↔ HFP.
     private func received(_ input: UnsafePointer<AudioBufferList>) {
         let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         samples.removeAll(keepingCapacity: true)
         appendPCM16(list, channels: channels, into: &samples)
         if samples.isEmpty { return }
-        guard var converter = resampler else {
-            sink(samples)
-            return
+        let chunk: [Int16]
+        if var converter = resampler {
+            resampled.removeAll(keepingCapacity: true)
+            converter.run(samples, into: &resampled)
+            resampler = converter
+            if resampled.isEmpty { return }
+            chunk = resampled
+        } else {
+            chunk = samples
         }
-        resampled.removeAll(keepingCapacity: true)
-        converter.run(samples, into: &resampled)
-        resampler = converter
-        if !resampled.isEmpty { sink(resampled) }
+        queue.async { [weak self] in
+            self?.sink(chunk)
+        }
     }
 
     /// Процесс Meet, начавший звук после старта (плеер записи), тоже мимо
-    /// перехвата: список процессов CoreAudio сменился — обновить исключения.
+    /// перехвата: список процессов CoreAudio сменился — обновить исключения
+    /// на отдельной `controlQueue` с дебаунсом, не пересекаясь с `ioQueue`.
     private func listenForProcesses() {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in self?.processesChanged() }
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleProcessesChanged()
+        }
         if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
-                                               queue, block) == noErr {
+                                               controlQueue, block) == noErr {
             processListener = block
         }
+    }
+
+    private func scheduleProcessesChanged() {
+        processesDebounce?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.processesChanged()
+        }
+        processesDebounce = work
+        controlQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
     }
 
     private func processesChanged() {
@@ -1223,14 +1231,18 @@ final class ProcessTap {
 
     /// Остановить и убрать всё созданное: у каждого create — парный destroy.
     func stop() {
-        if let block = processListener {
-            var address = AudioObjectPropertyAddress(
-                mSelector: kAudioHardwarePropertyProcessObjectList,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain)
-            _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
-                                                       &address, queue, block)
-            processListener = nil
+        controlQueue.sync {
+            processesDebounce?.cancel()
+            processesDebounce = nil
+            if let block = processListener {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyProcessObjectList,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
+                                                           &address, controlQueue, block)
+                processListener = nil
+            }
         }
         if let proc = procID {
             _ = AudioDeviceStop(aggregateID, proc)

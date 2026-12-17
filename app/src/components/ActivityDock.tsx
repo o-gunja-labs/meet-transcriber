@@ -149,7 +149,7 @@ export function ActivityDock() {
             <button
               type="button"
               onClick={() => setCollapsed(false)}
-              className="meet-dock-in flex items-center gap-2 rounded-full border border-border/80 bg-surface/95 px-3 py-1.5 text-xs font-medium text-foreground shadow-lg backdrop-blur-md transition-all duration-150 hover:bg-surface active:scale-[0.97]"
+              className="meet-dock-in meet-glass-panel flex items-center gap-2 rounded-full border px-3 py-1.5 text-xs font-medium text-foreground transition-all duration-150 hover:brightness-105 active:scale-[0.97]"
             >
               <Spinner size="sm" />
               <span className="max-w-[180px] truncate">
@@ -179,7 +179,7 @@ export function ActivityDock() {
     <div
       role="status"
       aria-live="polite"
-      className={`meet-dock-in fixed right-5 z-40 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border border-border/80 bg-surface/96 shadow-xl backdrop-blur-md ${bottomClass}`}
+      className={`meet-dock-in meet-glass-panel fixed right-5 z-40 w-80 max-w-[calc(100vw-2rem)] overflow-hidden rounded-2xl border ${bottomClass}`}
     >
       <div className="flex items-center justify-between gap-2 border-b border-separator/60 px-3.5 py-2">
         <div className="flex items-center gap-2 text-xs font-semibold text-foreground">

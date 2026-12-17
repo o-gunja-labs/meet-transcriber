@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { AudioLines, ChevronRight, Circle, Upload } from "lucide-react";
+import { MeetRingMark } from "../../components/MeetRingMark";
 import { Button } from "../../components/ui/button";
 import { categoryLabel, formatDateTime, formatShortDuration } from "../../lib/format";
 import { trackActivity } from "../../lib/activityStore";
@@ -137,10 +138,14 @@ export function LibraryHome({
         }}
         className="meet-panel-enter relative flex h-full flex-1 flex-col items-center justify-center overflow-y-auto bg-background px-8 py-12"
       >
-        <div className="flex w-full max-w-md flex-col items-center rounded-2xl border border-border/75 bg-surface px-7 py-8 text-center shadow-2xs">
-          <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-surface-secondary text-accent">
-            <AudioLines className="h-5 w-5" />
-          </div>
+        <div className="meet-glass-hero flex w-full max-w-md flex-col items-center rounded-2xl border px-7 py-8 text-center">
+          <MeetRingMark
+            variant="ring"
+            size={48}
+            recording={recording.active}
+            glow
+            alt="Meet"
+          />
           <h2 className="mt-4 text-lg font-semibold tracking-tight text-foreground">
             Записей пока нет
           </h2>
@@ -219,16 +224,26 @@ export function LibraryHome({
         </header>
 
         {/* Карточка быстрого старта новой встречи */}
-        <section className="rounded-2xl border border-border/75 bg-surface p-6 shadow-2xs">
-          <div className="space-y-1.5">
-            <h3 className="text-base font-semibold tracking-tight text-foreground">
-              Новая встреча
-            </h3>
-            <p className="text-xs leading-relaxed text-muted">
-              {autoRecord.enabled
-                ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать вручную или загрузить готовый аудиофайл."
-                : "Начните запись вручную или загрузите готовый аудиофайл."}
-            </p>
+        <section className="meet-glass-hero rounded-2xl border p-6">
+          <div className="flex items-start gap-4">
+            <MeetRingMark
+              variant="ring"
+              size={44}
+              recording={recording.active}
+              glow
+              className="mt-0.5"
+              alt="Meet"
+            />
+            <div className="min-w-0 flex-1 space-y-1.5">
+              <h3 className="text-base font-semibold tracking-tight text-foreground">
+                Новая встреча
+              </h3>
+              <p className="text-xs leading-relaxed text-muted">
+                {autoRecord.enabled
+                  ? "Meet начнёт запись сам, когда начнётся звонок. Можно начать вручную или загрузить готовый аудиофайл."
+                  : "Начните запись вручную или загрузите готовый аудиофайл."}
+              </p>
+            </div>
           </div>
 
           <div className="mt-5 flex flex-wrap items-center gap-2.5">
@@ -236,7 +251,7 @@ export function LibraryHome({
               size="default"
               variant="default"
               disabled={recording.active}
-              className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
+              className="meet-glass-cta h-9 gap-2 rounded-xl px-4 text-xs font-medium"
               onClick={onStartRecord}
             >
               <Circle className="h-2.5 w-2.5 fill-current" />

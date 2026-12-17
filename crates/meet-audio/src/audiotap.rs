@@ -8,9 +8,9 @@ use std::path::PathBuf;
 pub struct MacAudioProcess {
     pub pid: u32,
     pub name: String,
-    #[serde(default)]
+    #[serde(default, alias = "input")]
     pub running_input: bool,
-    #[serde(default)]
+    #[serde(default, alias = "output")]
     pub running_output: bool,
     #[serde(default)]
     pub input_devices: Vec<String>,
@@ -350,5 +350,16 @@ mod tests {
         let mut cursor = Cursor::new(payload);
         let err = read_handshake_line(&mut cursor, 32).unwrap_err();
         assert!(err.contains("превысило лимит"));
+    }
+
+    #[test]
+    fn mac_mic_users_snapshot_parses_audiotap_input_output_aliases() {
+        let raw = r#"{"meet_audiotap":1,"supported":true,"processes":[{"pid":42,"name":"Dion","bundle":"ru.dion","input":true,"output":true,"input_devices":[]}]}"#;
+        let snap: MacMicUsersSnapshot = serde_json::from_str(raw).unwrap();
+        assert!(snap.supported);
+        assert_eq!(snap.processes.len(), 1);
+        assert_eq!(snap.processes[0].name, "Dion");
+        assert!(snap.processes[0].running_input);
+        assert!(snap.processes[0].running_output);
     }
 }

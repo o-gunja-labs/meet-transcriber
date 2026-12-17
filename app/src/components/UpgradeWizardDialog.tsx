@@ -11,12 +11,12 @@ import {
   HardDrive,
   Mic,
   ShieldCheck,
-  Sparkles,
   Terminal,
   Trash2,
   X,
 } from "lucide-react";
 import { Button } from "./ui/button";
+import { MeetRingMark } from "./MeetRingMark";
 import { Checkbox } from "./ui/checkbox";
 import { Spinner } from "./ui/spinner";
 import { Switch } from "./ui/switch";
@@ -211,13 +211,13 @@ export function UpgradeWizardDialog({
       }}
     >
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="meet-fade-in fixed inset-0 z-50 bg-black/55 backdrop-blur-[3px]" />
-        <DialogPrimitive.Content className="meet-dialog-in fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-2rem)] max-w-[620px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-3xl border border-border/80 bg-surface shadow-2xl outline-none">
+        <DialogPrimitive.Overlay className="meet-fade-in fixed inset-0 z-50 bg-black/55 backdrop-blur-sm" />
+        <DialogPrimitive.Content className="meet-dialog-in meet-glass-panel fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[calc(100vw-2rem)] max-w-[620px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-3xl border outline-none">
           {/* Верхняя панель с шагами */}
           <div className="flex shrink-0 items-center justify-between gap-3 border-b border-separator/70 bg-surface-secondary/35 px-6 py-4">
             <div className="min-w-0">
-              <DialogPrimitive.Title className="flex items-center gap-2 text-sm font-semibold tracking-tight text-foreground">
-                <Sparkles className="h-4 w-4 text-accent" />
+              <DialogPrimitive.Title className="flex items-center gap-2.5 text-sm font-semibold tracking-tight text-foreground">
+                <MeetRingMark variant="ring" size={22} alt="Meet" />
                 Мастер перехода на Meet {version}
               </DialogPrimitive.Title>
               <DialogPrimitive.Description className="mt-0.5 text-[11.5px] text-muted">

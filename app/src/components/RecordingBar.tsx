@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { Button } from "./ui/button";
+import { MeetRingMark } from "./MeetRingMark";
 import { ConfirmDialog } from "./ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { AlertTriangle, BookmarkCheck, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
@@ -43,12 +44,9 @@ export function RecordingBar({ onStopped }: Props) {
   };
 
   return (
-    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.06] px-4 py-2 backdrop-blur-xs">
-      <div className="flex min-w-0 flex-1 items-center gap-3">
-        <span className="relative flex h-2.5 w-2.5 shrink-0">
-          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-500 opacity-75" />
-          <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-rose-500" />
-        </span>
+    <div className="meet-glass-dock flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-4 py-2">
+      <div className="flex min-w-0 flex-1 items-center gap-2.5">
+        <MeetRingMark variant="ring" size={20} recording alt="Идёт запись" />
 
         <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-rose-600 dark:text-rose-400">
           {formatDuration(rec.elapsed_s)}

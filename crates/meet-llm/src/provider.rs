@@ -502,7 +502,7 @@ where
     })
 }
 
-fn normalize_provider_alias(raw: &str) -> String {
+pub(crate) fn normalize_provider_alias(raw: &str) -> String {
     match raw.trim().to_lowercase().as_str() {
         "claude-code" => "claude".to_string(),
         "openai-compatible" => "openai".to_string(),
@@ -1599,6 +1599,16 @@ where
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
+    if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_e = match e.to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" => Some(e.to_ascii_lowercase()),
+            "xhigh" | "max" => Some("high".to_string()),
+            _ => None,
+        };
+        if let Some(eff) = norm_e {
+            cmd.args(["--effort", &eff]);
+        }
+    }
     if use_stream {
         run_claude_stream_json(cmd, req.prompt.trim(), on_event)
     } else {
@@ -1873,6 +1883,16 @@ fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
     }
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
+    }
+    if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_e = match e.to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" => Some(e.to_ascii_lowercase()),
+            "xhigh" | "max" => Some("high".to_string()),
+            _ => None,
+        };
+        if let Some(eff) = norm_e {
+            cmd.args(["-c", &format!("model_reasoning_effort={eff}")]);
+        }
     }
     cmd.arg("-");
     run_cli_with_stdin("codex", cmd, &combine_prompt(req))

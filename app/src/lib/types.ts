@@ -80,6 +80,7 @@ export interface Analysis {
   chapters: Chapter[];
   insights: Insight[];
   title: string | null;
+  category?: string | null;
 }
 
 export interface ChatEntry {
@@ -89,6 +90,51 @@ export interface ChatEntry {
   at: number | null;
   seq: number | null;
   after_meeting: boolean;
+  buttons?: string[];
+  pin?: boolean;
+  proactive?: boolean;
+  reaction?: "up" | "down" | "explain" | string;
+  explains?: string;
+}
+
+export interface LiveSummaryItem {
+  id: string;
+  text: string;
+}
+
+export interface LiveSummaryTask {
+  id: string;
+  who?: string | null;
+  what: string;
+  due?: string | null;
+}
+
+export interface LiveSummaryState {
+  topic: string;
+  points: LiveSummaryItem[];
+  decisions: LiveSummaryItem[];
+  tasks: LiveSummaryTask[];
+  open_questions: LiveSummaryItem[];
+}
+
+export interface HarnessCommand {
+  name: string;
+  hint: string;
+  description: string;
+  source: "meet" | "cli" | "skill" | string;
+  plugin?: string | null;
+  path?: string | null;
+}
+
+export interface HarnessMcpServer {
+  name: string;
+  status: string;
+}
+
+export interface HarnessCommandsPayload {
+  provider: string;
+  commands: HarnessCommand[];
+  mcp_servers: HarnessMcpServer[];
 }
 
 export interface ToolEventPayload {
@@ -469,7 +515,7 @@ export interface UpdateProgress {
 }
 
 export interface UpdateInstallResult {
-  downloaded_path: string;
+  installed_path: string;
   sha256_verified: boolean;
   restarting: boolean;
   message: string;

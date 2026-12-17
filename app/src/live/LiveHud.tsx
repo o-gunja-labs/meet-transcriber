@@ -5,10 +5,15 @@ import {
   BellOff,
   BookmarkCheck,
   Check,
+  CheckCircle2,
+  CircleHelp,
   Clock,
   Copy,
   ExternalLink,
   FileText,
+  HelpCircle,
+  Lightbulb,
+  ListChecks,
   Maximize2,
   Mic,
   Minimize2,
@@ -21,12 +26,15 @@ import {
   SlidersHorizontal,
   Sparkles,
   Square,
+  ThumbsDown,
+  ThumbsUp,
   Trash2,
   X,
 } from "lucide-react";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../components/ChatToolBlocks";
 import { MarkdownView } from "../components/MarkdownView";
 import { Button } from "../components/ui/button";
+import { MeetRingMark } from "../components/MeetRingMark";
 import { ConfirmDialog } from "../components/ui/confirm-dialog";
 import {
   DropdownMenu,
@@ -39,60 +47,28 @@ import { Spinner } from "../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../components/ui/tooltip";
 import { formatDuration, speakerBadgeClass } from "../lib/format";
 import { api } from "../lib/ipc";
+import {
+  FALLBACK_MEET_COMMANDS,
+  MEET_PROMPT_EXPANSIONS,
+  matchSlashSuggestions,
+  type SlashSuggestion,
+} from "../lib/slash";
 import type {
   ChatEntry,
   ConsentRequestPayload,
+  HarnessCommand,
   LiveSegment,
+  LiveSummaryState,
   LiveToolCall,
   RecordingSnapshot,
   Settings,
   ToolEventPayload,
 } from "../lib/types";
 
-interface SlashCmd {
-  name: string;
-  desc: string;
-  prompt?: string;
-  action?: "clear";
-}
-
-const SLASH_COMMANDS: SlashCmd[] = [
-  {
-    name: "/summary",
-    desc: "Краткие промежуточные итоги обсуждения",
-    prompt: "Кратко подведи промежуточные итоги того, что уже обсудили.",
-  },
-  {
-    name: "/tasks",
-    desc: "Список задач и договорённостей со звонка",
-    prompt: "Выпиши все задачи и договорённости, которые прозвучали на этом созвоне.",
-  },
-  {
-    name: "/decisions",
-    desc: "Какие решения уже приняты",
-    prompt: "Какие решения уже приняты на этом звонке?",
-  },
-  {
-    name: "/risks",
-    desc: "Риски и открытые вопросы прямо сейчас",
-    prompt: "Какие риски или открытые вопросы сейчас звучат?",
-  },
-  {
-    name: "/brief",
-    desc: "Что я пропустил за последние 5 минут",
-    prompt: "Кратко перескажи, что обсуждали за последние 5 минут и что от меня ждут.",
-  },
-  {
-    name: "/clear",
-    desc: "Очистить переписку этой сессии",
-    action: "clear",
-  },
-];
-
 const QUICK_CHIPS = [
-  { label: "Суть сейчас", prompt: SLASH_COMMANDS[0].prompt! },
-  { label: "Задачи", prompt: SLASH_COMMANDS[1].prompt! },
-  { label: "Решения", prompt: SLASH_COMMANDS[2].prompt! },
+  { label: "Суть сейчас", prompt: MEET_PROMPT_EXPANSIONS.summary },
+  { label: "Задачи", prompt: MEET_PROMPT_EXPANSIONS.tasks },
+  { label: "Решения", prompt: MEET_PROMPT_EXPANSIONS.decisions },
   { label: "Что уточнить?", prompt: "Какой важный вопрос стоит задать прямо сейчас?" },
 ];
 
@@ -128,14 +104,17 @@ export function LiveHud() {
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [harnessCommands, setHarnessCommands] = useState<HarnessCommand[]>(FALLBACK_MEET_COMMANDS);
+  const [harnessProvider, setHarnessProvider] = useState<string>("");
   const [slashIdx, setSlashIdx] = useState(0);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [thinking, setThinking] = useState(false);
+  const [proactiveThinking, setProactiveThinking] = useState(false);
   const [streamingText, setStreamingText] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [consents, setConsents] = useState<ConsentRequestPayload[]>([]);
-  const [liveSummary, setLiveSummary] = useState<string | null>(null);
+  const [liveSummary, setLiveSummary] = useState<LiveSummaryState | null>(null);
   const [summaryBusy, setSummaryBusy] = useState(false);
-  const lastAutoSummaryCountRef = useRef(0);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedFeed, setCopiedFeed] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
@@ -169,6 +148,14 @@ export function LiveHud() {
     api.getRecordingStatus().then(setRec).catch(() => {});
     api.getLiveSegments().then(setSegments).catch(() => {});
     api.getLiveChat().then(setChat).catch(() => {});
+    api.getLiveSummary().then(setLiveSummary).catch(() => {});
+    api
+      .listHarnessCommands(null)
+      .then((res) => {
+        if (res?.commands?.length) setHarnessCommands(res.commands);
+        if (res?.provider) setHarnessProvider(res.provider);
+      })
+      .catch(() => {});
 
     const unsubs: (() => void)[] = [];
     let cancelled = false;
@@ -194,10 +181,16 @@ export function LiveHud() {
           setStreamingText("");
           setLiveTools([]);
           setConsents([]);
-          lastAutoSummaryCountRef.current = 0;
+          setProactiveThinking(false);
         });
         const u5 = await listen("live:chat_updated", () => {
           api.getLiveChat().then(setChat).catch(() => {});
+        });
+        const u5sum = await listen<LiveSummaryState>("live:summary_updated", (e) => {
+          if (e.payload) setLiveSummary(e.payload);
+        });
+        const u5pro = await listen<boolean>("live:proactive_thinking", (e) => {
+          setProactiveThinking(Boolean(e.payload));
         });
         const u6 = await listen<{ delta: string }>("live:chat_chunk", (e) => {
           if (e.payload?.delta) {
@@ -250,11 +243,18 @@ export function LiveHud() {
         const u7 = await listen<Settings>("settings:updated", (e) => {
           setSettings(e.payload);
           applyTheme(e.payload);
+          api
+            .listHarnessCommands(null)
+            .then((res) => {
+              if (res?.commands?.length) setHarnessCommands(res.commands);
+              if (res?.provider) setHarnessProvider(res.provider);
+            })
+            .catch(() => {});
         });
         if (cancelled) {
-          u1(); u2(); u3(); u3rel(); u4(); u5(); u6(); u6tool(); u6consent(); u7();
+          u1(); u2(); u3(); u3rel(); u4(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
         } else {
-          unsubs.push(u1, u2, u3, u3rel, u4, u5, u6, u6tool, u6consent, u7);
+          unsubs.push(u1, u2, u3, u3rel, u4, u5, u5sum, u5pro, u6, u6tool, u6consent, u7);
         }
       } catch {
         // вне Tauri
@@ -302,16 +302,28 @@ export function LiveHud() {
     feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [segments.length]);
 
-  const slashSuggestions = useMemo(() => {
-    const t = input.trimStart();
-    if (!t.startsWith("/") || t.includes(" ")) return [];
-    const q = t.toLowerCase();
-    return SLASH_COMMANDS.filter((c) => c.name.startsWith(q));
-  }, [input]);
+  const slashSuggestions = useMemo(
+    () => matchSlashSuggestions(harnessCommands, input),
+    [harnessCommands, input],
+  );
 
   useEffect(() => {
     setSlashIdx(0);
   }, [slashSuggestions.length, input]);
+
+  const applySlashSuggestion = (item: SlashSuggestion) => {
+    if (item.rawName === "clear") {
+      setInput("");
+      setClearChatOpen(true);
+      return;
+    }
+    if (item.sendOnSelect) {
+      send(item.completionText);
+    } else {
+      setInput(item.completionText);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  };
 
   const switchMode = async (next: "pill" | "chat" | "wide") => {
     setMode(next);
@@ -416,14 +428,9 @@ export function LiveHud() {
     if (summaryBusy) return;
     setSummaryBusy(true);
     setErr(null);
-    lastAutoSummaryCountRef.current = segments.length;
     try {
-      const entry = await api.askLiveAssistant(
-        "Сделай структурированную промежуточную сводку встречи: 1) Главная тема и суть; 2) Принятые решения; 3) Задачи и открытые вопросы. Кратко, списком.",
-      );
-      if (entry.text) setLiveSummary(entry.text);
-      const latest = await api.getLiveChat();
-      setChat(latest);
+      const next = await api.refreshLiveSummary();
+      setLiveSummary(next);
     } catch (e) {
       setErr(String(e));
     } finally {
@@ -431,43 +438,75 @@ export function LiveHud() {
     }
   };
 
-  // Автоматическое обновление живой сводки по настройке `assist.frequency`
-  useEffect(() => {
-    if (!rec?.active || dnd || summaryBusy || thinking) return;
-    const freq = settings?.assist.frequency ?? "normal";
-    const step = freq === "more" ? 5 : freq === "less" ? 18 : 10;
-    const delta = segments.length - lastAutoSummaryCountRef.current;
-    if (segments.length >= step && delta >= step) {
-      lastAutoSummaryCountRef.current = segments.length;
-      setSummaryBusy(true);
-      api
-        .askLiveAssistant(
-          "Кратко обнови промежуточную сводку текущего созвона: суть, решения, задачи. До 6 строк.",
-        )
-        .then((entry) => {
-          if (entry.text) setLiveSummary(entry.text);
-          return api.getLiveChat();
-        })
-        .then((latest) => setChat(latest))
-        .catch(() => {})
-        .finally(() => setSummaryBusy(false));
+  const toggleDnd = () => {
+    setDnd((prev) => {
+      const next = !prev;
+      api.setLiveDnd(next).catch(() => {});
+      return next;
+    });
+  };
+
+  const clickAgentButton = async (label: string) => {
+    if (thinking) return;
+    setErr(null);
+    setStreamingText("");
+    setLiveTools([]);
+    setConsents([]);
+    setThinking(true);
+    try {
+      await api.clickLiveButton(label);
+      const latest = await api.getLiveChat();
+      setChat(latest);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setThinking(false);
+      setStreamingText("");
+      setLiveTools([]);
+      setConsents([]);
     }
-  }, [segments.length, rec?.active, dnd, summaryBusy, thinking, settings?.assist.frequency]);
+  };
+
+  const reactToMessage = async (
+    messageId: string,
+    kind: "up" | "down" | "explain",
+  ) => {
+    setErr(null);
+    if (kind === "explain") {
+      setThinking(true);
+      setStreamingText("");
+    }
+    try {
+      await api.reactLiveMessage(messageId, kind);
+      const latest = await api.getLiveChat();
+      setChat(latest);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      if (kind === "explain") {
+        setThinking(false);
+        setStreamingText("");
+      }
+    }
+  };
 
   const send = async (override?: string) => {
     const raw = (override ?? input).trim();
     const activeAttachments = override ? [] : attachments;
     if ((!raw && activeAttachments.length === 0) || thinking) return;
 
-    const matchCmd = SLASH_COMMANDS.find((c) => c.name === raw.toLowerCase());
-    if (matchCmd?.action === "clear") {
+    const lower = raw.toLowerCase();
+    if (lower === "/clear") {
       setInput("");
       setClearChatOpen(true);
       return;
     }
 
+    const meetExpansion = lower.startsWith("/")
+      ? MEET_PROMPT_EXPANSIONS[lower.slice(1)]
+      : undefined;
     const prompt =
-      matchCmd?.prompt ?? (raw || "Посмотри приложенные файлы в контексте звонка.");
+      meetExpansion ?? (raw || "Посмотри приложенные файлы в контексте звонка.");
 
     setInput("");
     if (!override) setAttachments([]);
@@ -506,16 +545,106 @@ export function LiveHud() {
     return null;
   }, [chat]);
 
+  const summaryHasContent = Boolean(
+    liveSummary &&
+      (liveSummary.topic.trim() ||
+        liveSummary.points.length > 0 ||
+        liveSummary.decisions.length > 0 ||
+        liveSummary.tasks.length > 0 ||
+        liveSummary.open_questions.length > 0),
+  );
+
   const renderSummaryBody = () => (
     <div className="meet-panel-enter flex-1 overflow-y-auto px-4 py-4">
-      {summaryBusy && !liveSummary ? (
+      {summaryBusy && !summaryHasContent ? (
         <div className="flex items-center justify-center gap-2 py-12 text-xs text-muted">
           <Spinner size="sm" />
           Собираю промежуточную сводку…
         </div>
-      ) : liveSummary ? (
-        <div className="rounded-xl border border-border/60 bg-surface p-3.5">
-          <MarkdownView content={liveSummary} />
+      ) : summaryHasContent && liveSummary ? (
+        <div className="space-y-3">
+          {liveSummary.topic.trim() && (
+            <div className="rounded-xl border border-border/60 bg-surface px-3.5 py-2.5">
+              <p className="text-[10px] font-medium uppercase tracking-wide text-muted">
+                Тема
+              </p>
+              <p className="mt-0.5 text-xs font-semibold text-foreground">
+                {liveSummary.topic}
+              </p>
+            </div>
+          )}
+
+          {liveSummary.points.length > 0 && (
+            <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                <Lightbulb className="h-3.5 w-3.5 text-accent" />
+                Главное
+              </div>
+              <ul className="space-y-1.5 text-xs leading-relaxed text-foreground/90">
+                {liveSummary.points.map((p) => (
+                  <li key={p.id} className="flex items-start gap-2">
+                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-accent/70" />
+                    <span>{p.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {liveSummary.decisions.length > 0 && (
+            <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                Решения
+              </div>
+              <ul className="space-y-1.5 text-xs leading-relaxed text-foreground/90">
+                {liveSummary.decisions.map((d) => (
+                  <li key={d.id} className="flex items-start gap-2">
+                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500/80" />
+                    <span>{d.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {liveSummary.tasks.length > 0 && (
+            <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                <ListChecks className="h-3.5 w-3.5 text-amber-500" />
+                Задачи
+              </div>
+              <ul className="space-y-2 text-xs leading-relaxed text-foreground/90">
+                {liveSummary.tasks.map((t) => (
+                  <li key={t.id} className="rounded-lg bg-surface-secondary/50 px-2.5 py-1.5">
+                    <p>{t.what}</p>
+                    {(t.who || t.due) && (
+                      <p className="mt-0.5 text-[11px] text-muted">
+                        {[t.who, t.due].filter(Boolean).join(", ")}
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {liveSummary.open_questions.length > 0 && (
+            <div className="rounded-xl border border-border/60 bg-surface p-3.5">
+              <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold text-foreground">
+                <CircleHelp className="h-3.5 w-3.5 text-muted" />
+                Открытые вопросы
+              </div>
+              <ul className="space-y-1.5 text-xs leading-relaxed text-foreground/90">
+                {liveSummary.open_questions.map((q) => (
+                  <li key={q.id} className="flex items-start gap-2">
+                    <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-muted" />
+                    <span>{q.text}</span>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
         </div>
       ) : (
         <div className="flex flex-col items-center justify-center gap-2 py-12 text-center">
@@ -524,7 +653,7 @@ export function LiveHud() {
             Промежуточная сводка по ходу встречи
           </p>
           <p className="max-w-xs text-[11px] text-muted">
-            Нажмите «Обновить», чтобы получить суть обсуждения, принятые решения и открытые вопросы.
+            Обновляется автоматически по ходу разговора или по кнопке «Обновить», не засоряя чат.
           </p>
           <Button
             size="sm"
@@ -540,24 +669,16 @@ export function LiveHud() {
     </div>
   );
 
-  // Компактный режим пилюли (чистая капсула без внешнего квадрата и обрезки тени)
+  // Компактный режим пилюли (чистая стеклянная капсула без внешнего квадрата и обрезки тени)
   if (mode === "pill") {
     return (
       <div className="h-full w-full p-1.5 select-none">
         <div
           data-tauri-drag-region
-          className="flex h-full w-full items-center justify-between gap-2 rounded-full border border-border/80 bg-surface/96 px-3.5 shadow-sm backdrop-blur-md"
+          className="meet-glass-panel flex h-full w-full items-center justify-between gap-2 rounded-full border px-3"
         >
           <div className="flex min-w-0 flex-1 items-center gap-2">
-            <span
-              className={`h-2.5 w-2.5 shrink-0 rounded-full ${
-                isRecording
-                  ? dnd
-                    ? "bg-rose-500"
-                    : "animate-pulse bg-rose-500"
-                  : "bg-emerald-500"
-              }`}
-            />
+            <MeetRingMark variant="ring" size={20} recording={isRecording} alt="Meet" />
             <span className="shrink-0 font-mono text-xs font-semibold tabular-nums">
               {isRecording ? formatDuration(rec?.elapsed_s ?? 0) : "Meet HUD"}
             </span>
@@ -626,23 +747,15 @@ export function LiveHud() {
 
   return (
     <div className="h-full w-full p-0.5">
-      <div className="flex h-full w-full flex-col overflow-hidden rounded-2xl border border-border/85 bg-background/98 text-foreground shadow-sm">
+      <div className="meet-glass-panel flex h-full w-full flex-col overflow-hidden rounded-2xl border text-foreground">
         {/* Шапка HUD (перетаскивание + двойной клик для разворота на весь экран) */}
         <header
           data-tauri-drag-region
           onDoubleClick={() => api.toggleHudMaximize().catch(() => {})}
-          className="@container flex shrink-0 items-center justify-between gap-1.5 border-b border-separator/70 bg-surface-secondary/55 px-3 py-2 select-none"
+          className="@container flex shrink-0 items-center justify-between gap-1.5 border-b border-separator/70 bg-surface-secondary/45 px-3 py-2 select-none"
         >
           <div className="flex min-w-0 items-center gap-1.5">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                isRecording
-                  ? dnd
-                    ? "bg-rose-500"
-                    : "animate-pulse bg-rose-500"
-                  : "bg-emerald-500"
-              }`}
-            />
+            <MeetRingMark variant="ring" size={18} recording={isRecording} alt="Meet" />
             <span
               className={`shrink-0 whitespace-nowrap text-xs font-semibold ${
                 isRecording ? "font-mono tabular-nums" : ""
@@ -681,12 +794,14 @@ export function LiveHud() {
 
             <span className="hidden shrink-0 whitespace-nowrap rounded-md bg-surface px-1.5 py-0.5 text-[10px] text-muted @[360px]:inline-flex">
               {thinking
-                ? "Думает…"
-                : isRecording
-                  ? rec?.temporary
-                    ? "Временная"
-                    : "Слушает"
-                  : "Готов"}
+                ? "Отвечает…"
+                : proactiveThinking
+                  ? "Анализирует…"
+                  : isRecording
+                    ? rec?.temporary
+                      ? "Временная"
+                      : "Слушает"
+                    : "Готов"}
             </span>
           </div>
 
@@ -740,7 +855,7 @@ export function LiveHud() {
                   size="icon-sm"
                   variant={dnd ? "secondary" : "ghost"}
                   aria-label={dnd ? "Выключить режим «Не отвлекать»" : "Не отвлекать"}
-                  onClick={() => setDnd((v) => !v)}
+                  onClick={toggleDnd}
                   className="h-6.5 w-6.5 rounded-lg text-muted hover:text-foreground"
                 >
                   {dnd ? (
@@ -1257,12 +1372,94 @@ export function LiveHud() {
                             </div>
                           );
                         }
+                        const msgButtons = Array.isArray(m.buttons) ? m.buttons : [];
+                        const isPinnedMsg = Boolean(m.pin);
                         return (
-                          <div key={m.id} className="group space-y-1">
+                          <div
+                            key={m.id}
+                            className={`group space-y-1.5 ${
+                              isPinnedMsg
+                                ? "rounded-xl border border-accent/40 bg-accent/8 px-3 py-2"
+                                : ""
+                            }`}
+                          >
+                            {isPinnedMsg && (
+                              <div className="flex items-center gap-1 text-[10px] font-medium text-accent">
+                                <Pin className="h-3 w-3" />
+                                <span>Вопрос к вам</span>
+                              </div>
+                            )}
                             <div className="text-xs leading-relaxed text-foreground/95">
                               <MarkdownView content={m.text ?? ""} />
                             </div>
-                            <div className="flex justify-start opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                            {msgButtons.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                {msgButtons.map((btn) => (
+                                  <button
+                                    key={btn}
+                                    type="button"
+                                    disabled={thinking}
+                                    onClick={() => clickAgentButton(btn)}
+                                    className="rounded-lg border border-border/75 bg-surface px-2.5 py-1 text-[11px] font-medium text-foreground/90 transition-colors hover:border-accent/50 hover:bg-surface-secondary disabled:opacity-50"
+                                  >
+                                    {btn}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100">
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Полезно"
+                                    onClick={() => reactToMessage(m.id, "up")}
+                                    className={`inline-flex items-center rounded-md p-1 transition-colors ${
+                                      m.reaction === "up"
+                                        ? "bg-emerald-500/15 text-emerald-500"
+                                        : "text-muted hover:bg-surface-secondary hover:text-foreground"
+                                    }`}
+                                  >
+                                    <ThumbsUp className="h-3 w-3" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">Полезно</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Не по теме"
+                                    onClick={() => reactToMessage(m.id, "down")}
+                                    className={`inline-flex items-center rounded-md p-1 transition-colors ${
+                                      m.reaction === "down"
+                                        ? "bg-rose-500/15 text-rose-500"
+                                        : "text-muted hover:bg-surface-secondary hover:text-foreground"
+                                    }`}
+                                  >
+                                    <ThumbsDown className="h-3 w-3" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">Не по теме</TooltipContent>
+                              </Tooltip>
+                              <Tooltip>
+                                <TooltipTrigger asChild>
+                                  <button
+                                    type="button"
+                                    aria-label="Поясни"
+                                    disabled={thinking}
+                                    onClick={() => reactToMessage(m.id, "explain")}
+                                    className={`inline-flex items-center rounded-md p-1 transition-colors ${
+                                      m.reaction === "explain"
+                                        ? "bg-accent/15 text-accent"
+                                        : "text-muted hover:bg-surface-secondary hover:text-foreground"
+                                    }`}
+                                  >
+                                    <HelpCircle className="h-3 w-3" />
+                                  </button>
+                                </TooltipTrigger>
+                                <TooltipContent side="bottom">Поясни, на что опирался</TooltipContent>
+                              </Tooltip>
                               <button
                                 type="button"
                                 onClick={() => {
@@ -1278,7 +1475,7 @@ export function LiveHud() {
                                     1200,
                                   );
                                 }}
-                                className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
+                                className="ml-1 inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] text-muted hover:bg-surface-secondary hover:text-foreground"
                               >
                                 {copiedId === m.id ? (
                                   <>
@@ -1338,29 +1535,51 @@ export function LiveHud() {
                   {/* Композер с вложениями и интерактивным слэш-меню */}
                   <div className="relative border-t border-separator/70 bg-surface/75 px-3 py-2.5">
                     {slashSuggestions.length > 0 && (
-                      <div className="meet-popover absolute bottom-full left-3 right-3 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 p-1 shadow-xl backdrop-blur-md">
-                        {slashSuggestions.map((cmd, i) => (
-                          <button
-                            key={cmd.name}
-                            type="button"
-                            onMouseDown={(e) => {
-                              e.preventDefault();
-                              send(cmd.name);
-                            }}
-                            className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
-                              i === slashIdx
-                                ? "bg-surface-secondary text-foreground"
-                                : "text-foreground/85 hover:bg-surface-secondary/70"
-                            }`}
-                          >
-                            <span className="font-mono font-medium text-accent">
-                              {cmd.name}
-                            </span>
-                            <span className="truncate text-[11px] text-muted">
-                              {cmd.desc}
-                            </span>
-                          </button>
-                        ))}
+                      <div className="meet-popover absolute bottom-full left-3 right-3 z-20 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 shadow-xl backdrop-blur-md">
+                        <div className="flex items-center justify-between border-b border-separator/60 px-2.5 py-1 text-[10px] text-muted">
+                          <span>
+                            Команды и навыки{harnessProvider ? ` (${harnessProvider})` : ""}
+                          </span>
+                          <span className="tabular-nums">{slashSuggestions.length}</span>
+                        </div>
+                        <div className="max-h-60 overflow-y-auto p-1">
+                          {slashSuggestions.map((cmd, i) => (
+                            <button
+                              key={cmd.key}
+                              type="button"
+                              onMouseDown={(e) => {
+                                e.preventDefault();
+                                applySlashSuggestion(cmd);
+                              }}
+                              className={`flex w-full flex-col gap-0.5 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                                i === slashIdx
+                                  ? "bg-surface-secondary text-foreground"
+                                  : "text-foreground/85 hover:bg-surface-secondary/70"
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-1.5">
+                                  <span className="shrink-0 font-mono font-medium text-accent">
+                                    {cmd.name}
+                                  </span>
+                                  {cmd.hint && (
+                                    <span className="truncate font-mono text-[10px] text-muted">
+                                      {cmd.hint}
+                                    </span>
+                                  )}
+                                </div>
+                                {cmd.tag && (
+                                  <span className="shrink-0 rounded bg-surface-tertiary/80 px-1.5 py-px text-[9.5px] text-muted">
+                                    {cmd.tag}
+                                  </span>
+                                )}
+                              </div>
+                              <span className="truncate text-[11px] leading-snug text-muted">
+                                {cmd.description}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
                     )}
 
@@ -1406,6 +1625,7 @@ export function LiveHud() {
                         <TooltipContent side="top">Приложить файл к вопросу</TooltipContent>
                       </Tooltip>
                       <textarea
+                        ref={inputRef}
                         rows={1}
                         value={input}
                         onChange={(e) => setInput(e.target.value)}
@@ -1428,7 +1648,7 @@ export function LiveHud() {
                             }
                             if (e.key === "Tab") {
                               e.preventDefault();
-                              setInput(slashSuggestions[slashIdx].name);
+                              setInput(slashSuggestions[slashIdx].completionText);
                               return;
                             }
                             if (e.key === "Escape") {
@@ -1438,7 +1658,7 @@ export function LiveHud() {
                             }
                             if (e.key === "Enter" && !e.shiftKey) {
                               e.preventDefault();
-                              send(slashSuggestions[slashIdx].name);
+                              applySlashSuggestion(slashSuggestions[slashIdx]);
                               return;
                             }
                           }
@@ -1447,7 +1667,7 @@ export function LiveHud() {
                             send();
                           }
                         }}
-                        placeholder="Спросить (/ — команды)"
+                        placeholder="Спросить (/ — команды и навыки)"
                         className="max-h-24 min-h-[34px] flex-1 resize-none rounded-xl border border-border/60 bg-surface-secondary/70 px-3 py-2 text-xs leading-4 outline-none placeholder:truncate placeholder:text-muted focus:border-accent/60 focus:ring-2 focus:ring-accent/25"
                       />
                       {chat.length > 0 && (

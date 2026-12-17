@@ -7,7 +7,7 @@ import {
   Sparkles,
   X,
 } from "lucide-react";
-import meetLogoUrl from "../assets/meet-logo.png";
+import { MeetRingMark } from "./MeetRingMark";
 import { Button } from "./ui/button";
 
 interface Props {
@@ -69,21 +69,21 @@ export function WhatsNewDialog({
               "0 28px 80px -16px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22)",
           }}
         >
-          {/* Перламутровое свечение стекла в палитре логотипа Meet */}
+          {/* Акцентное свечение «жидкого стекла» в цвете текущей палитры */}
           <div
             aria-hidden="true"
             className="pointer-events-none absolute -top-24 left-1/2 h-64 w-[400px] -translate-x-1/2 rounded-full opacity-55 blur-3xl dark:opacity-38"
             style={{
               background:
-                "radial-gradient(circle at 42% 50%, rgba(168, 132, 255, 0.36), rgba(96, 165, 250, 0.24) 52%, transparent 76%)",
+                "radial-gradient(circle at 46% 50%, color-mix(in oklab, var(--accent) 42%, transparent), color-mix(in oklab, var(--accent) 16%, transparent) 55%, transparent 78%)",
             }}
           />
           <div
             aria-hidden="true"
-            className="pointer-events-none absolute -bottom-24 -right-16 h-56 w-72 rounded-full opacity-35 blur-3xl dark:opacity-20"
+            className="pointer-events-none absolute -bottom-24 -right-16 h-56 w-72 rounded-full opacity-35 blur-3xl dark:opacity-22"
             style={{
               background:
-                "radial-gradient(circle, rgba(96, 165, 250, 0.34), transparent 72%)",
+                "radial-gradient(circle, color-mix(in oklab, var(--accent) 34%, transparent), transparent 72%)",
             }}
           />
 
@@ -99,15 +99,7 @@ export function WhatsNewDialog({
           {/* Hero-верх */}
           <div className="relative z-10 shrink-0 px-7 pb-5 pt-7 text-center">
             <div className="relative mx-auto mb-3.5 flex h-[80px] w-[80px] items-center justify-center">
-              <div
-                aria-hidden="true"
-                className="absolute inset-1 rounded-full bg-violet-400/25 blur-xl dark:bg-violet-400/32"
-              />
-              <img
-                src={meetLogoUrl}
-                alt="Meet"
-                className="relative h-[76px] w-[76px] select-none object-contain drop-shadow-[0_14px_28px_rgba(15,12,35,0.44)]"
-              />
+              <MeetRingMark variant="squircle" size={76} glow alt="Meet" />
             </div>
 
             <div className="mb-2 flex items-center justify-center gap-2">

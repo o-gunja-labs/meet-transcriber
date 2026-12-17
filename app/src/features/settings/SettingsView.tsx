@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { Button } from "../../components/ui/button";
+import { MeetRingMark } from "../../components/MeetRingMark";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { InfoTip } from "../../components/ui/info-tip";
 import { Switch } from "../../components/ui/switch";
@@ -388,27 +389,54 @@ export function SettingsView({
                   </div>
                 </SettingRow>
 
-                <SettingRow label="Цвет акцента">
-                  <div className="flex items-center gap-2">
-                    {PALETTES.map((p) => (
-                      <Tooltip key={p.id}>
-                        <TooltipTrigger asChild>
-                          <button
-                            type="button"
-                            aria-label={p.label}
-                            onClick={() => onPatch({ ui: { aurora: p.id } })}
-                            className={`flex h-6 w-6 items-center justify-center rounded-full transition-transform ${
-                              settings.ui.aurora === p.id
-                                ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-surface-secondary"
-                                : "opacity-75 hover:opacity-100"
-                            }`}
-                          >
-                            <span className={`h-4 w-4 rounded-full ${p.dot}`} />
-                          </button>
-                        </TooltipTrigger>
-                        <TooltipContent side="bottom">{p.label}</TooltipContent>
-                      </Tooltip>
-                    ))}
+                <SettingRow
+                  label="Цвет акцента"
+                  hint="Перекрашивает интерфейс, иконку приложения и значок в трее"
+                >
+                  <div className="flex flex-wrap items-center justify-end gap-2.5">
+                    <Tooltip>
+                      <TooltipTrigger asChild>
+                        <div className="meet-glass-pill flex shrink-0 items-center gap-1.5 rounded-xl border px-2 py-1">
+                          <MeetRingMark
+                            variant="squircle"
+                            size={24}
+                            aurora={settings.ui.aurora}
+                            alt="Иконка Meet"
+                          />
+                          <MeetRingMark
+                            variant="ring"
+                            size={18}
+                            aurora={settings.ui.aurora}
+                            alt="Значок трея"
+                          />
+                        </div>
+                      </TooltipTrigger>
+                      <TooltipContent side="top">
+                        Предпросмотр иконки приложения и значка в трее
+                      </TooltipContent>
+                    </Tooltip>
+
+                    <div className="flex items-center gap-2">
+                      {PALETTES.map((p) => (
+                        <Tooltip key={p.id}>
+                          <TooltipTrigger asChild>
+                            <button
+                              type="button"
+                              aria-label={p.label}
+                              onClick={() => onPatch({ ui: { aurora: p.id } })}
+                              className={`flex h-6 w-6 items-center justify-center rounded-full transition-transform ${
+                                settings.ui.aurora === p.id
+                                  ? "scale-110 ring-2 ring-foreground ring-offset-2 ring-offset-surface-secondary"
+                                  : "opacity-75 hover:opacity-100"
+                              }`}
+                            >
+                              <span className={`h-4 w-4 rounded-full ${p.dot}`} />
+                            </button>
+                          </TooltipTrigger>
+                          <TooltipContent side="bottom">{p.label}</TooltipContent>
+                        </Tooltip>
+                      ))}
+                    </div>
                   </div>
                 </SettingRow>
 
@@ -574,9 +602,10 @@ export function SettingsView({
                 </SettingRow>
                 <SettingRow
                   label="Шаблон папки"
-                  hint="Переменные: {date}, {time}, {title}"
+                  hint="Переменные: {date}, {year}, {month}, {day}, {time}, {title}, {id}"
                 >
                   <input
+                    key={settings.export.folder_template}
                     defaultValue={settings.export.folder_template}
                     onBlur={(e) =>
                       onPatch({

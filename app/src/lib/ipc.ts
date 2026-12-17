@@ -13,6 +13,7 @@ import type {
   ExportResult,
   FinishedRecording,
   GroupDef,
+  HarnessCommandsPayload,
   HookRunReport,
   ImproveEdit,
   JobInfo,
@@ -23,6 +24,7 @@ import type {
   LibraryQuery,
   LibraryStats,
   LiveSegment,
+  LiveSummaryState,
   ModelOption,
   ModelStatus,
   OwnerVoiceStatus,
@@ -180,12 +182,23 @@ export const api = {
   hideTrayPanel: () => invoke<void>("hide_tray_panel"),
   getLiveSegments: () => invoke<LiveSegment[]>("get_live_segments"),
   getLiveChat: () => invoke<ChatEntry[]>("get_live_chat"),
+  getLiveSummary: () => invoke<LiveSummaryState>("get_live_summary"),
+  listHarnessCommands: (recordingId?: string | null) =>
+    invoke<HarnessCommandsPayload>("list_harness_commands", {
+      recordingId: recordingId ?? null,
+    }),
+  setLiveDnd: (dnd: boolean) => invoke<void>("set_live_dnd", { dnd }),
   clearLiveChat: () => invoke<void>("clear_live_chat"),
   askLiveAssistant: (message: string, attachments?: string[]) =>
     invoke<ChatEntry>("ask_live_assistant", {
       message,
       attachments: attachments && attachments.length > 0 ? attachments : null,
     }),
+  clickLiveButton: (label: string) =>
+    invoke<ChatEntry>("click_live_button", { label }),
+  reactLiveMessage: (messageId: string, kind: "up" | "down" | "explain") =>
+    invoke<ChatEntry | null>("react_live_message", { messageId, kind }),
+  refreshLiveSummary: () => invoke<LiveSummaryState>("refresh_live_summary"),
   pickFolder: (title?: string) =>
     invoke<string | null>("pick_folder", { title: title ?? null }),
   openPath: (path: string) => invoke<void>("open_path", { path }),

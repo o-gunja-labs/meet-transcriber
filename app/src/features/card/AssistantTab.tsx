@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ClipboardEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type ClipboardEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, Check, Copy, FileText, Paperclip, Quote, Trash2, X } from "lucide-react";
@@ -9,10 +9,17 @@ import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
+import {
+  FALLBACK_MEET_COMMANDS,
+  MEET_PROMPT_EXPANSIONS,
+  matchSlashSuggestions,
+  type SlashSuggestion,
+} from "../../lib/slash";
 import { useUiStore } from "../../lib/store";
 import type {
   ChatEntry,
   ConsentRequestPayload,
+  HarnessCommand,
   LiveToolCall,
   ToolEventPayload,
 } from "../../lib/types";
@@ -41,6 +48,10 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   const showToast = useUiStore((s) => s.showToast);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
+  const [harnessCommands, setHarnessCommands] = useState<HarnessCommand[]>(FALLBACK_MEET_COMMANDS);
+  const [harnessProvider, setHarnessProvider] = useState<string>("");
+  const [slashIdx, setSlashIdx] = useState(0);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
   const [errorText, setErrorText] = useState<string | null>(null);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -57,6 +68,39 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   const visibleMessages = chat.filter(
     (m) => m.kind === "tool" || (m.text && m.text.trim().length > 0),
   );
+
+  useEffect(() => {
+    api
+      .listHarnessCommands(recordingId)
+      .then((res) => {
+        if (res?.commands?.length) setHarnessCommands(res.commands);
+        if (res?.provider) setHarnessProvider(res.provider);
+      })
+      .catch(() => {});
+  }, [recordingId]);
+
+  const slashSuggestions = useMemo(
+    () => matchSlashSuggestions(harnessCommands, input),
+    [harnessCommands, input],
+  );
+
+  useEffect(() => {
+    setSlashIdx(0);
+  }, [slashSuggestions.length, input]);
+
+  const applySlashSuggestion = (item: SlashSuggestion) => {
+    if (item.rawName === "clear") {
+      setInput("");
+      setClearConfirmOpen(true);
+      return;
+    }
+    if (item.sendOnSelect) {
+      send(item.completionText);
+    } else {
+      setInput(item.completionText);
+      requestAnimationFrame(() => inputRef.current?.focus());
+    }
+  };
 
   // Живой стриминг ответа, событий инструментов и запросов подтверждения
   useEffect(() => {
@@ -237,10 +281,19 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   };
 
   const send = (textOverride?: string) => {
-    const text = (textOverride ?? input).trim();
+    const raw = (textOverride ?? input).trim();
     const activeAttachments = textOverride ? [] : attachments;
-    if ((!text && activeAttachments.length === 0) || askMut.isPending) return;
-    const messageText = text || "Разбери приложенные файлы в контексте встречи.";
+    if ((!raw && activeAttachments.length === 0) || askMut.isPending) return;
+    const lower = raw.toLowerCase();
+    if (lower === "/clear") {
+      setInput("");
+      setClearConfirmOpen(true);
+      return;
+    }
+    const expanded = lower.startsWith("/")
+      ? MEET_PROMPT_EXPANSIONS[lower.slice(1)]
+      : undefined;
+    const messageText = expanded ?? (raw || "Разбери приложенные файлы в контексте встречи.");
     const activeQuote = quote;
     setErrorText(null);
     setInput("");
@@ -490,19 +543,97 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             </div>
           )}
 
-          <div className="rounded-2xl border border-border/80 bg-surface shadow-2xs transition-colors focus-within:border-accent/55 focus-within:ring-2 focus-within:ring-accent/15">
+          <div className="relative rounded-2xl border border-border/80 bg-surface shadow-2xs transition-colors focus-within:border-accent/55 focus-within:ring-2 focus-within:ring-accent/15">
+            {slashSuggestions.length > 0 && (
+              <div className="meet-popover absolute bottom-full left-0 right-0 z-20 mb-1.5 overflow-hidden rounded-xl border border-border/80 bg-surface/98 shadow-xl backdrop-blur-md">
+                <div className="flex items-center justify-between border-b border-separator/60 px-3 py-1 text-[10px] text-muted">
+                  <span>
+                    Команды и навыки{harnessProvider ? ` (${harnessProvider})` : ""}
+                  </span>
+                  <span className="tabular-nums">{slashSuggestions.length}</span>
+                </div>
+                <div className="max-h-60 overflow-y-auto p-1">
+                  {slashSuggestions.map((cmd, i) => (
+                    <button
+                      key={cmd.key}
+                      type="button"
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applySlashSuggestion(cmd);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        i === slashIdx
+                          ? "bg-surface-secondary text-foreground"
+                          : "text-foreground/85 hover:bg-surface-secondary/70"
+                      }`}
+                    >
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-mono font-medium text-accent">
+                          {cmd.name}
+                        </span>
+                        {cmd.hint && (
+                          <span className="shrink-0 font-mono text-[10px] text-muted">
+                            {cmd.hint}
+                          </span>
+                        )}
+                        {cmd.tag && (
+                          <span className="shrink-0 rounded bg-surface-tertiary/80 px-1.5 py-px text-[9.5px] text-muted">
+                            {cmd.tag}
+                          </span>
+                        )}
+                      </div>
+                      <span className="truncate text-[11px] text-muted">
+                        {cmd.description}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
             <textarea
+              ref={inputRef}
               rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
               onPaste={handlePaste}
               onKeyDown={(e) => {
+                if (slashSuggestions.length > 0) {
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSlashIdx((i) => (i + 1) % slashSuggestions.length);
+                    return;
+                  }
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSlashIdx(
+                      (i) =>
+                        (i - 1 + slashSuggestions.length) %
+                        slashSuggestions.length,
+                    );
+                    return;
+                  }
+                  if (e.key === "Tab") {
+                    e.preventDefault();
+                    setInput(slashSuggestions[slashIdx].completionText);
+                    return;
+                  }
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setInput("");
+                    return;
+                  }
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    applySlashSuggestion(slashSuggestions[slashIdx]);
+                    return;
+                  }
+                }
                 if (e.key === "Enter" && !e.shiftKey) {
                   e.preventDefault();
                   send();
                 }
               }}
-              placeholder="Спросите о встрече или вставьте скриншот (Cmd+V)…"
+              placeholder="Спросите о встрече (/ — команды и навыки) или вставьте скриншот (Cmd+V)…"
               className="block max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3 text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted/75"
             />
             <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">
