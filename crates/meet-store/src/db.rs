@@ -1,7 +1,7 @@
 //! SQLite + FTS5 кэш-индекс поверх папок записей.
 
 use crate::reader::ScannedRecording;
-use meet_core::{ActionItem, AvailableTracks, BriefingMeeting, LibraryQuery, RecordingSummary};
+use meet_core::{AvailableTracks, BriefingMeeting, LibraryQuery, RecordingSummary};
 use rusqlite::{params, Connection, Result as SqlResult};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -48,24 +48,6 @@ CREATE TABLE IF NOT EXISTS recording_speakers (
 
 CREATE INDEX IF NOT EXISTS idx_recording_speakers_lower
     ON recording_speakers(speaker_lower, recording_id);
-
-CREATE TABLE IF NOT EXISTS action_items (
-    id TEXT PRIMARY KEY,
-    recording_id TEXT NOT NULL,
-    recording_title TEXT NOT NULL,
-    recording_started_at TEXT NOT NULL,
-    group_id TEXT,
-    who TEXT NOT NULL,
-    who_lower TEXT NOT NULL,
-    what TEXT NOT NULL,
-    due TEXT,
-    at_s REAL,
-    default_status TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_action_items_rec ON action_items(recording_id);
-CREATE INDEX IF NOT EXISTS idx_action_items_started ON action_items(recording_started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_action_items_who ON action_items(who_lower);
 
 CREATE TABLE IF NOT EXISTS meta_flags (
     key TEXT PRIMARY KEY,
@@ -140,12 +122,10 @@ impl IndexDb {
             let mut del_rec = tx.prepare("DELETE FROM recordings WHERE id = ?1")?;
             let mut del_fts = tx.prepare("DELETE FROM recordings_fts WHERE id = ?1")?;
             let mut del_spk = tx.prepare("DELETE FROM recording_speakers WHERE recording_id = ?1")?;
-            let mut del_tasks = tx.prepare("DELETE FROM action_items WHERE recording_id = ?1")?;
             for id in removed_ids {
                 del_rec.execute(params![id])?;
                 del_fts.execute(params![id])?;
                 del_spk.execute(params![id])?;
-                del_tasks.execute(params![id])?;
             }
 
             let mut ins_rec = tx.prepare(
@@ -163,12 +143,6 @@ impl IndexDb {
             let mut ins_spk = tx.prepare(
                 "INSERT OR IGNORE INTO recording_speakers (recording_id, speaker_lower)
                  VALUES (?1, ?2)",
-            )?;
-            let mut ins_task = tx.prepare(
-                "INSERT OR REPLACE INTO action_items (
-                    id, recording_id, recording_title, recording_started_at, group_id,
-                    who, who_lower, what, due, at_s, default_status
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             )?;
 
             for item in upserts {
@@ -217,24 +191,6 @@ impl IndexDb {
                     if !norm.is_empty() {
                         ins_spk.execute(params![s.id, norm])?;
                     }
-                }
-
-                del_tasks.execute(params![s.id])?;
-                for t in &item.action_items {
-                    let who_lower = normalize_speaker_key(&t.who);
-                    ins_task.execute(params![
-                        t.id,
-                        t.recording_id,
-                        t.recording_title,
-                        t.recording_started_at,
-                        t.group_id,
-                        t.who,
-                        who_lower,
-                        t.what,
-                        t.due,
-                        t.at_s,
-                        t.status,
-                    ])?;
                 }
             }
         }
@@ -353,73 +309,6 @@ impl IndexDb {
             categories,
             speakers,
         })
-    }
-
-    pub fn needs_action_items_backfill(&self) -> SqlResult<bool> {
-        let done: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM meta_flags WHERE key = 'action_items_backfilled_v1')",
-            [],
-            |r| r.get(0),
-        )?;
-        if done {
-            return Ok(false);
-        }
-        let has_summaries: bool = self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM recordings WHERE has_summary = 1 OR has_analysis = 1)",
-            [],
-            |r| r.get(0),
-        )?;
-        Ok(has_summaries)
-    }
-
-    pub fn mark_action_items_backfilled(&self) -> SqlResult<()> {
-        self.conn.execute(
-            "INSERT OR REPLACE INTO meta_flags (key, value) VALUES ('action_items_backfilled_v1', '1')",
-            [],
-        )?;
-        Ok(())
-    }
-
-    pub fn recordings_needing_task_scan(&self) -> SqlResult<Vec<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id FROM recordings WHERE has_summary = 1 OR has_analysis = 1 ORDER BY started_at DESC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))?
-            .filter_map(Result::ok)
-            .collect();
-        Ok(rows)
-    }
-
-    pub fn list_indexed_action_items(&self) -> SqlResult<Vec<ActionItem>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, recording_id, recording_title, recording_started_at, group_id,
-                    who, what, due, at_s, default_status
-             FROM action_items
-             ORDER BY recording_started_at DESC, id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let started_at: String = r.get(3)?;
-            Ok(ActionItem {
-                id: r.get(0)?,
-                recording_id: r.get(1)?,
-                recording_title: r.get(2)?,
-                recording_started_at: started_at.clone(),
-                group_id: r.get(4)?,
-                who: r.get(5)?,
-                what: r.get(6)?,
-                due: r.get(7)?,
-                at_s: r.get(8)?,
-                status: r.get(9)?,
-                is_manual: false,
-                created_at: started_at,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
     }
 
     /// Последние `limit` встреч с участием указанного спикера (для «Брифинга по голосу»).
@@ -637,7 +526,6 @@ mod tests {
             },
             transcript_text: transcript_text.into(),
             summary_text: summary_text.into(),
-            action_items: vec![],
             mtime_key: 1,
         }
     }

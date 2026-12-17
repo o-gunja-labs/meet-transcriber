@@ -1,8 +1,6 @@
 /// <reference types="vite/client" />
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type {
-  ActionItem,
-  ActionItemsFilter,
   AgendaItem,
   Analysis,
   AudioDevices,
@@ -324,26 +322,6 @@ export const api = {
   ptyResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { sessionId, cols, rows }),
   ptyKill: (sessionId: string) => invoke<void>("pty_kill", { sessionId }),
-  listActionItems: (filter?: ActionItemsFilter | null) =>
-    invoke<ActionItem[]>("list_action_items", { filter: filter ?? null }),
-  setActionItemStatus: (id: string, status: "open" | "done" | "dismissed") =>
-    invoke<void>("set_action_item_status", { id, status }),
-  addManualActionItem: (
-    who: string,
-    what: string,
-    due?: string | null,
-    recordingId?: string | null,
-    groupId?: string | null,
-  ) =>
-    invoke<ActionItem>("add_manual_action_item", {
-      who,
-      what,
-      due: due ?? null,
-      recordingId: recordingId ?? null,
-      groupId: groupId ?? null,
-    }),
-  deleteManualActionItem: (id: string) =>
-    invoke<boolean>("delete_manual_action_item", { id }),
   getLiveBriefings: () => invoke<SpeakerBriefing[]>("get_live_briefings"),
   getSpeakerBriefing: (name: string) =>
     invoke<SpeakerBriefing | null>("get_speaker_briefing", { name }),

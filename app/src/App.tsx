@@ -45,9 +45,6 @@ const ActiveRecordingView = lazy(() =>
 const SettingsView = lazy(() =>
   import("./features/settings/SettingsView").then((m) => ({ default: m.SettingsView })),
 );
-const TasksView = lazy(() =>
-  import("./features/tasks/TasksView").then((m) => ({ default: m.TasksView })),
-);
 const VoicesView = lazy(() =>
   import("./features/voices/VoicesView").then((m) => ({ default: m.VoicesView })),
 );
@@ -158,13 +155,6 @@ export function App() {
     queryFn: api.listModels,
     enabled: Boolean(bootstrap),
     staleTime: 60_000,
-  });
-
-  const openTasksQ = useQuery({
-    queryKey: ["action-items", "open-count"],
-    queryFn: () => api.listActionItems({ status: "open" }),
-    enabled: Boolean(bootstrap),
-    staleTime: 20_000,
   });
 
   const cleanLegacyMut = useMutation({
@@ -372,15 +362,11 @@ export function App() {
         const u4 = await listen<string>("library:updated", (e) => {
           qc.invalidateQueries({ queryKey: ["recordings"] });
           qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
-          qc.invalidateQueries({ queryKey: ["action-items"] });
           if (e.payload) {
             qc.invalidateQueries({ queryKey: ["recording-detail", e.payload] });
             qc.invalidateQueries({ queryKey: ["recording-slides", e.payload] });
             qc.invalidateQueries({ queryKey: ["recording-agenda", e.payload] });
           }
-        });
-        const uTasks = await listen<string>("tasks:updated", () => {
-          qc.invalidateQueries({ queryKey: ["action-items"] });
         });
         const u5 = await listen<RecordingSnapshot>("recording:state", (e) => {
           useRecordingStore.getState().setRecording(e.payload);
@@ -417,13 +403,12 @@ export function App() {
           uNav();
           uNavRec();
           u4();
-          uTasks();
           u5();
           u6();
           u7();
           u8();
         } else {
-          cleanups.push(u1, u2, u3, u3err, uNav, uNavRec, u4, uTasks, u5, u6, u7, u8);
+          cleanups.push(u1, u2, u3, u3err, uNav, uNavRec, u4, u5, u6, u7, u8);
         }
       } catch {
         // В браузерном preview вне Tauri событий нет
@@ -541,9 +526,6 @@ export function App() {
         e.preventDefault();
         setSection("recordings");
       } else if (e.code === "Digit2") {
-        e.preventDefault();
-        setSection("tasks");
-      } else if (e.code === "Digit3") {
         e.preventDefault();
         setSection("voices");
       } else if (e.code === "Comma") {
@@ -665,7 +647,6 @@ export function App() {
         <AppRail
           isMac={isMac}
           syncing={syncMut.isPending}
-          openTasksCount={openTasksQ.data?.length ?? 0}
           hasUnreadWhatsNew={whatsNewSeen !== bootstrap.version}
           availableUpdateVersion={availableUpdateVersion}
           onSync={() => syncMut.mutate()}
@@ -823,14 +804,6 @@ export function App() {
                   )}
                 </ErrorBoundary>
               </div>
-            )}
-
-            {section === "tasks" && (
-              <ErrorBoundary scope="tasks">
-                <Suspense fallback={LazySectionFallback}>
-                  <TasksView ownerName={bootstrap.settings.asr.owner_name} />
-                </Suspense>
-              </ErrorBoundary>
             )}
 
             {section === "voices" && (

@@ -636,30 +636,6 @@ export interface KbRelocateResult {
   errors: string[];
 }
 
-export interface ActionItem {
-  id: string;
-  recording_id: string;
-  recording_title: string;
-  recording_started_at: string;
-  group_id: string | null;
-  who: string;
-  what: string;
-  due: string | null;
-  at_s: number | null;
-  status: "open" | "done" | "dismissed" | string;
-  is_manual: boolean;
-  created_at: string;
-}
-
-export interface ActionItemsFilter {
-  status?: "open" | "done" | "dismissed" | "all" | null;
-  scope?: "all" | "mine" | "others" | null;
-  who?: string | null;
-  group_id?: string | null;
-  q?: string | null;
-  owner_name?: string | null;
-}
-
 export interface BriefingMeeting {
   id: string;
   title: string;
@@ -671,7 +647,6 @@ export interface SpeakerBriefing {
   speaker: string;
   role: string | null;
   recent_meetings: BriefingMeeting[];
-  open_tasks: ActionItem[];
   detected_at_s: number;
 }
 

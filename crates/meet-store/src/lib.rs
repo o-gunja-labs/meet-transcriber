@@ -4,7 +4,6 @@ pub mod db;
 pub mod kb_export;
 pub mod reader;
 pub mod speakers;
-pub mod tasks;
 pub mod voices;
 
 pub use kb_export::{ExportResult, KbRelocateItem, KbRelocatePreview, KbRelocateResult};
@@ -13,8 +12,8 @@ pub use speakers::{SpeakerPanelData, SpeakerStats, VoiceSuggestion};
 use crate::db::IndexDb;
 use meet_core::paths::write_atomic;
 use meet_core::{
-    ActionItem, ActionItemsFilter, AgendaItem, AppPaths, CategoryRef, LibraryQuery, LibraryStats,
-    RecordingDetail, RecordingSummary, Settings, SlideCapture, SpeakerBriefing, VoiceProfile,
+    AgendaItem, AppPaths, CategoryRef, LibraryQuery, LibraryStats, RecordingDetail,
+    RecordingSummary, Settings, SlideCapture, SpeakerBriefing, VoiceProfile,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -130,32 +129,9 @@ impl Store {
             .cloned()
             .collect();
 
-        // Одноразовый backfill задач для уже проиндексированных встреч после обновления БД
-        let backfill_ids = {
-            let db = self.db.lock().unwrap();
-            if db.needs_action_items_backfill()? {
-                db.recordings_needing_task_scan()?
-            } else {
-                Vec::new()
-            }
-        };
-        if !backfill_ids.is_empty() {
-            let already_queued: HashSet<String> =
-                to_upsert.iter().map(|s| s.summary.id.clone()).collect();
-            for id in backfill_ids {
-                if !already_queued.contains(&id) && seen.contains(&id) {
-                    let path = recordings_dir.join(&id);
-                    if let Some(scanned) = reader::scan_recording(&path) {
-                        to_upsert.push(scanned);
-                    }
-                }
-            }
-        }
-
         let stats = {
             let mut db = self.db.lock().unwrap();
             db.apply_diff(&to_upsert, &removed)?;
-            let _ = db.mark_action_items_backfilled();
             db.summary_stats()?
         };
 
@@ -481,137 +457,10 @@ impl Store {
         Ok(())
     }
 
-    // ── Сквозной трекер обещаний и задач ──────────────────────────────────
-
-    /// Получить все задачи и обещания из встреч + ручные с наложенными статусами.
-    pub fn list_action_items(&self, filter: &ActionItemsFilter) -> StoreResult<Vec<ActionItem>> {
-        let indexed = {
-            let db = self.db.lock().unwrap();
-            db.list_indexed_action_items()?
-        };
-        let state = tasks::load_tasks_state(&self.recordings_dir());
-        let mut combined: Vec<ActionItem> = Vec::with_capacity(indexed.len() + state.manual_items.len());
-        for mut item in indexed {
-            if let Some(st) = state.statuses.get(&item.id) {
-                item.status = st.clone();
-            }
-            combined.push(item);
-        }
-        for mut m in state.manual_items {
-            if let Some(st) = state.statuses.get(&m.id) {
-                m.status = st.clone();
-            }
-            combined.push(m);
-        }
-        // Сортируем: сначала свежие по дате встречи/создания
-        combined.sort_by(|a, b| {
-            b.recording_started_at
-                .cmp(&a.recording_started_at)
-                .then_with(|| b.created_at.cmp(&a.created_at))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        Ok(tasks::filter_action_items(combined, filter))
-    }
-
-    /// Обновить статус задачи (`open` | `done` | `dismissed`) — сохраняется в `.meet-tasks-state.json`.
-    pub fn set_action_item_status(&self, id: &str, status: &str) -> StoreResult<()> {
-        let norm = match status.trim().to_ascii_lowercase().as_str() {
-            "done" => "done",
-            "dismissed" => "dismissed",
-            _ => "open",
-        };
-        let rec_dir = self.recordings_dir();
-        let mut state = tasks::load_tasks_state(&rec_dir);
-        state.statuses.insert(id.to_string(), norm.to_string());
-        for m in &mut state.manual_items {
-            if m.id == id {
-                m.status = norm.to_string();
-            }
-        }
-        tasks::save_tasks_state(&rec_dir, &state)?;
-        Ok(())
-    }
-
-    /// Добавить ручную задачу (с привязкой к встрече или общую).
-    pub fn add_manual_action_item(
-        &self,
-        who: String,
-        what: String,
-        due: Option<String>,
-        recording_id: Option<String>,
-        group_id: Option<String>,
-    ) -> StoreResult<ActionItem> {
-        let what_trim = what.trim().to_string();
-        if what_trim.is_empty() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Текст задачи не может быть пустым",
-            )));
-        }
-        let who_trim = {
-            let w = who.trim();
-            if w.is_empty() {
-                "Вы".to_string()
-            } else {
-                w.to_string()
-            }
-        };
-        let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
-        let (rec_id, rec_title, rec_started, resolved_group) = if let Some(ref rid) = recording_id {
-            if let Ok(detail) = self.get_recording_detail(rid) {
-                (
-                    detail.summary.id,
-                    detail.summary.title,
-                    detail.summary.started_at,
-                    group_id.or(detail.summary.group_id),
-                )
-            } else {
-                (rid.clone(), rid.clone(), now.clone(), group_id)
-            }
-        } else {
-            (String::new(), "Личная задача".to_string(), now.clone(), group_id)
-        };
-
-        let item = ActionItem {
-            id: format!("m_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-            recording_id: rec_id,
-            recording_title: rec_title,
-            recording_started_at: rec_started,
-            group_id: resolved_group,
-            who: who_trim,
-            what: what_trim,
-            due: due.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            at_s: None,
-            status: "open".to_string(),
-            is_manual: true,
-            created_at: now,
-        };
-
-        let rec_dir = self.recordings_dir();
-        let mut state = tasks::load_tasks_state(&rec_dir);
-        state.manual_items.push(item.clone());
-        tasks::save_tasks_state(&rec_dir, &state)?;
-        Ok(item)
-    }
-
-    /// Удалить ручную задачу.
-    pub fn delete_manual_action_item(&self, id: &str) -> StoreResult<bool> {
-        let rec_dir = self.recordings_dir();
-        let mut state = tasks::load_tasks_state(&rec_dir);
-        let before = state.manual_items.len();
-        state.manual_items.retain(|m| m.id != id);
-        state.statuses.remove(id);
-        let removed = state.manual_items.len() != before;
-        if removed {
-            tasks::save_tasks_state(&rec_dir, &state)?;
-        }
-        Ok(removed)
-    }
-
     // ── Брифинг по голосу ─────────────────────────────────────────────────
 
     /// Собрать мгновенный брифинг по участнику из SQLite и базы голосов:
-    /// роль + последние 3 встречи с ним + открытые задачи по нему или из этих встреч.
+    /// роль + последние 3 встречи с ним.
     pub fn build_speaker_briefing(
         &self,
         speaker_name: &str,
@@ -633,27 +482,7 @@ impl Store {
             db.speaker_recent_meetings(trimmed, 3)?
         };
 
-        let recent_ids: HashSet<String> = recent_meetings.iter().map(|m| m.id.clone()).collect();
-
-        // Берём открытые задачи, назначенные на этого человека или из его последних встреч
-        let all_open = self.list_action_items(&ActionItemsFilter {
-            status: Some("open".to_string()),
-            ..Default::default()
-        })?;
-
-        let mut open_tasks: Vec<ActionItem> = all_open
-            .into_iter()
-            .filter(|t| {
-                tasks::matches_speaker_assignee(&t.who, trimmed)
-                    || (!t.recording_id.is_empty() && recent_ids.contains(&t.recording_id))
-            })
-            .take(6)
-            .collect();
-
-        // Сначала задачи, назначенные напрямую на участника
-        open_tasks.sort_by_key(|t| !tasks::matches_speaker_assignee(&t.who, trimmed));
-
-        if recent_meetings.is_empty() && open_tasks.is_empty() && role.is_none() {
+        if recent_meetings.is_empty() && role.is_none() {
             return Ok(None);
         }
 
@@ -661,7 +490,6 @@ impl Store {
             speaker: trimmed.to_string(),
             role,
             recent_meetings,
-            open_tasks,
             detected_at_s,
         }))
     }
@@ -758,7 +586,7 @@ mod tests {
     }
 
     #[test]
-    fn action_items_and_speaker_briefing_work_end_to_end() {
+    fn speaker_briefing_works_end_to_end() {
         let tmp = tempdir().unwrap();
         let recs = tmp.path().join("recordings");
         let voices_dir = tmp.path().join("voices");
@@ -778,7 +606,7 @@ mod tests {
         .unwrap();
         fs::write(
             rec_dir.join("summary.md"),
-            "## Главное\nРазобрали ускорение распознавания и сборку инсталлятора.\n\n## Задачи\n\n| Кто | Что сделать | Срок | Таймкод |\n| --- | --- | --- | --- |\n| Егор | Проверить сборку на Windows | Завтра | [00:10] |\n| Вы | Обновить README | Пятница | [00:20] |\n",
+            "## Главное\nРазобрали ускорение распознавания и сборку инсталлятора.\n",
         )
         .unwrap();
         fs::write(
@@ -790,60 +618,10 @@ mod tests {
         let store = Store::open_custom(recs, voices_dir, None).unwrap();
         store.sync().unwrap();
 
-        let open = store
-            .list_action_items(&ActionItemsFilter {
-                status: Some("open".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(open.len(), 2);
-
-        // Фильтр «Мои»
-        let mine = store
-            .list_action_items(&ActionItemsFilter {
-                status: Some("open".into()),
-                scope: Some("mine".into()),
-                owner_name: Some("Андрей".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(mine.len(), 1);
-        assert_eq!(mine[0].who, "Вы");
-
-        // Отметка выполнения переживает повторный sync
-        let egor_task_id = open.iter().find(|t| t.who == "Егор").unwrap().id.clone();
-        store.set_action_item_status(&egor_task_id, "done").unwrap();
-        store.sync().unwrap();
-
-        let still_open = store
-            .list_action_items(&ActionItemsFilter {
-                status: Some("open".into()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(still_open.len(), 1);
-
-        // Ручная задача
-        let manual = store
-            .add_manual_action_item(
-                "Егор".into(),
-                "Прислать логи с тестового стенда".into(),
-                Some("До вечера".into()),
-                Some("2026-12-16_11-00".into()),
-                None,
-            )
-            .unwrap();
-        assert!(manual.is_manual);
-
-        // Брифинг по голосу для Егора
         let briefing = store.build_speaker_briefing("Егор", 12.5).unwrap().unwrap();
         assert_eq!(briefing.speaker, "Егор");
         assert_eq!(briefing.role.as_deref(), Some("Ведущий инженер"));
         assert_eq!(briefing.recent_meetings.len(), 1);
         assert_eq!(briefing.recent_meetings[0].title, "Ревью пайплайна");
-        assert!(briefing
-            .open_tasks
-            .iter()
-            .any(|t| t.what.contains("Прислать логи")));
     }
 }

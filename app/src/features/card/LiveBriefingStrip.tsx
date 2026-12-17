@@ -4,7 +4,6 @@ import {
   ChevronRight,
   Clock,
   History,
-  ListChecks,
   Sparkles,
   UserCheck,
 } from "lucide-react";
@@ -125,30 +124,6 @@ export function LiveBriefingStrip({
                   )}
                 </div>
               ))}
-            </div>
-          )}
-
-          {current.open_tasks.length > 0 && (
-            <div className="space-y-1">
-              <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-muted">
-                <ListChecks className="h-3 w-3" />
-                Открытые задачи ({current.open_tasks.length})
-              </div>
-              <ul className="space-y-1">
-                {current.open_tasks.slice(0, compact ? 2 : 3).map((t) => (
-                  <li
-                    key={t.id}
-                    className="flex items-start justify-between gap-2 rounded-lg bg-surface/65 px-2 py-1 text-[11px]"
-                  >
-                    <span className="min-w-0 flex-1 text-foreground/90">{t.what}</span>
-                    {t.due && (
-                      <span className="shrink-0 rounded bg-amber-500/12 px-1.5 py-0.5 text-[10px] text-amber-600 dark:text-amber-400">
-                        {t.due}
-                      </span>
-                    )}
-                  </li>
-                ))}
-              </ul>
             </div>
           )}
 

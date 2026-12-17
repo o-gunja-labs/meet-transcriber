@@ -2,7 +2,6 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   AudioLines,
-  ListChecks,
   Megaphone,
   Mic,
   RefreshCw,
@@ -22,7 +21,6 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 interface Props {
   isMac: boolean;
   syncing: boolean;
-  openTasksCount?: number;
   hasUnreadWhatsNew?: boolean;
   availableUpdateVersion?: string | null;
   onSync: () => void;
@@ -46,17 +44,10 @@ const TOP_NAV_ITEMS: {
     icon: AudioLines,
   },
   {
-    id: "tasks",
-    label: "Задачи",
-    shortcutMac: "⌘2",
-    shortcutWin: "Ctrl+2",
-    icon: ListChecks,
-  },
-  {
     id: "voices",
     label: "Голоса",
-    shortcutMac: "⌘3",
-    shortcutWin: "Ctrl+3",
+    shortcutMac: "⌘2",
+    shortcutWin: "Ctrl+2",
     icon: Users,
   },
 ];
@@ -68,7 +59,6 @@ const TOP_NAV_ITEMS: {
 export function AppRail({
   isMac,
   syncing,
-  openTasksCount = 0,
   hasUnreadWhatsNew,
   availableUpdateVersion,
   onSync,
@@ -151,14 +141,6 @@ export function AppRail({
                     onClick={() => setSection(item.id)}
                   >
                     <Icon className="h-[18px] w-[18px]" />
-                    {item.id === "tasks" && openTasksCount > 0 && (
-                      <span
-                        aria-hidden="true"
-                        className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] font-bold leading-none text-white"
-                      >
-                        {openTasksCount > 99 ? "99+" : openTasksCount}
-                      </span>
-                    )}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="right">

@@ -1,7 +1,7 @@
 //! Чтение самодостаточных папок записей Meet 0.6.x / 1.0 с диска.
 
 use meet_core::{
-    ActionItem, AgendaItem, Analysis, AvailableTracks, ChatEntry, RecordingDetail, RecordingMeta,
+    AgendaItem, Analysis, AvailableTracks, ChatEntry, RecordingDetail, RecordingMeta,
     RecordingSummary, SlideCapture, Transcript, WordTiming,
 };
 use serde_json::Value;
@@ -21,7 +21,6 @@ pub struct ScannedRecording {
     pub summary: RecordingSummary,
     pub transcript_text: String,
     pub summary_text: String,
-    pub action_items: Vec<ActionItem>,
     pub mtime_key: i64,
 }
 
@@ -421,33 +420,11 @@ pub fn scan_recording(dir: &Path) -> Option<ScannedRecording> {
     };
 
     let summary_text = summary_md.unwrap_or_default();
-    let mut action_items = crate::tasks::extract_action_items(
-        &summary.id,
-        &summary.title,
-        &summary.started_at,
-        summary.group_id.as_deref(),
-        (!summary_text.is_empty()).then_some(summary_text.as_str()),
-        None,
-        transcript.as_ref(),
-    );
-    if action_items.is_empty() && has_analysis {
-        let analysis = read_analysis(dir);
-        action_items = crate::tasks::extract_action_items(
-            &summary.id,
-            &summary.title,
-            &summary.started_at,
-            summary.group_id.as_deref(),
-            None,
-            analysis.as_ref(),
-            transcript.as_ref(),
-        );
-    }
 
     Some(ScannedRecording {
         summary,
         transcript_text,
         summary_text,
-        action_items,
         mtime_key,
     })
 }

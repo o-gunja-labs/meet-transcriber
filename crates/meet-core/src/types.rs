@@ -327,53 +327,6 @@ pub struct LibraryStats {
     pub indexed_in_ms: u64,
 }
 
-/// Задача или обещание, извлечённое из итогов встречи или добавленное вручную.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ActionItem {
-    pub id: String,
-    pub recording_id: String,
-    pub recording_title: String,
-    pub recording_started_at: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<String>,
-    pub who: String,
-    pub what: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub due: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub at_s: Option<f64>,
-    /// `"open"` | `"done"` | `"dismissed"`
-    #[serde(default = "default_action_status")]
-    pub status: String,
-    #[serde(default)]
-    pub is_manual: bool,
-    #[serde(default)]
-    pub created_at: String,
-}
-
-fn default_action_status() -> String {
-    "open".to_string()
-}
-
-/// Фильтр списка задач и обещаний.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ActionItemsFilter {
-    /// `"open"` | `"done"` | `"dismissed"` | `"all"`
-    #[serde(default)]
-    pub status: Option<String>,
-    /// `"all"` | `"mine"` | `"others"`
-    #[serde(default)]
-    pub scope: Option<String>,
-    #[serde(default)]
-    pub who: Option<String>,
-    #[serde(default)]
-    pub group_id: Option<String>,
-    #[serde(default)]
-    pub q: Option<String>,
-    #[serde(default)]
-    pub owner_name: Option<String>,
-}
-
 /// Краткая ссылка на прошлую встречу в брифинге по голосу.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BriefingMeeting {
@@ -391,7 +344,6 @@ pub struct SpeakerBriefing {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
     pub recent_meetings: Vec<BriefingMeeting>,
-    pub open_tasks: Vec<ActionItem>,
     pub detected_at_s: f64,
 }
 

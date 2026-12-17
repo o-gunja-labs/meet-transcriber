@@ -2344,9 +2344,6 @@ fn maybe_trigger_speaker_briefing(
     if let Some(last) = briefing.recent_meetings.first() {
         note.push_str(&format!(" — последняя встреча «{}»", last.title));
     }
-    if !briefing.open_tasks.is_empty() {
-        note.push_str(&format!(", открытых задач: {}", briefing.open_tasks.len()));
-    }
     if let Ok(mut notes) = notes_slot.lock() {
         notes.push(note);
     }

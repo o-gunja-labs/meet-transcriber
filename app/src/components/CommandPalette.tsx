@@ -4,7 +4,6 @@ import { useQuery } from "@tanstack/react-query";
 import {
   FileText,
   Home,
-  ListChecks,
   Mic,
   Moon,
   RefreshCw,
@@ -105,16 +104,9 @@ export function CommandPalette({
         },
       },
       {
-        id: "act-tasks",
-        label: "Открыть задачи и обещания",
-        shortcut: `${mod}2`,
-        icon: ListChecks,
-        run: () => setSection("tasks"),
-      },
-      {
         id: "act-voices",
         label: "Открыть базу голосов",
-        shortcut: `${mod}3`,
+        shortcut: `${mod}2`,
         icon: Users,
         run: () => setSection("voices"),
       },

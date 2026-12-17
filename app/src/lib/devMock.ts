@@ -1,6 +1,4 @@
 import type {
-  ActionItem,
-  ActionItemsFilter,
   AgendaItem,
   AudioDevices,
   AudioPermissions,
@@ -1317,66 +1315,6 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
     case "pty_resize":
     case "pty_kill":
       return undefined as T;
-    case "list_action_items": {
-      const f = (args?.filter ?? {}) as ActionItemsFilter;
-      const status = f.status ?? "open";
-      const scope = f.scope ?? "all";
-      const q = (f.q ?? "").trim().toLowerCase();
-      const whoFilter = (f.who ?? "").trim().toLowerCase();
-      const groupFilter = (f.group_id ?? "").trim();
-      const out = mockActionItems.filter((item) => {
-        if (status !== "all" && item.status !== status) return false;
-        const isMine =
-          item.who.toLowerCase().includes("вы") ||
-          item.who.toLowerCase().includes("андрей сивуха");
-        if (scope === "mine" && !isMine) return false;
-        if (scope === "others" && isMine) return false;
-        if (whoFilter && !item.who.toLowerCase().includes(whoFilter)) return false;
-        if (groupFilter && item.group_id !== groupFilter) return false;
-        if (
-          q &&
-          !`${item.what} ${item.who} ${item.recording_title} ${item.due ?? ""}`
-            .toLowerCase()
-            .includes(q)
-        ) {
-          return false;
-        }
-        return true;
-      });
-      return out as T;
-    }
-    case "set_action_item_status": {
-      const id = String(args?.id ?? "");
-      const status = String(args?.status ?? "open");
-      mockActionItems = mockActionItems.map((it) =>
-        it.id === id ? { ...it, status } : it,
-      );
-      return undefined as T;
-    }
-    case "add_manual_action_item": {
-      const item: ActionItem = {
-        id: `m_${Date.now().toString(36)}`,
-        recording_id: String(args?.recordingId ?? ""),
-        recording_title: args?.recordingId ? "Архитектурный синк" : "Личная задача",
-        recording_started_at: new Date().toISOString(),
-        group_id: (args?.groupId as string | null) ?? null,
-        who: String(args?.who ?? "Вы").trim() || "Вы",
-        what: String(args?.what ?? "").trim(),
-        due: (args?.due as string | null) ?? null,
-        at_s: null,
-        status: "open",
-        is_manual: true,
-        created_at: new Date().toISOString(),
-      };
-      mockActionItems = [item, ...mockActionItems];
-      return item as T;
-    }
-    case "delete_manual_action_item": {
-      const id = String(args?.id ?? "");
-      const before = mockActionItems.length;
-      mockActionItems = mockActionItems.filter((it) => it.id !== id);
-      return (mockActionItems.length !== before) as T;
-    }
     case "get_live_briefings":
       return mockLiveBriefings as T;
     case "get_speaker_briefing": {
@@ -1445,65 +1383,6 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
   }
 }
 
-let mockActionItems: ActionItem[] = [
-  {
-    id: "t_101",
-    recording_id: "2026-12-16_12-00",
-    recording_title: "Ежедневный стендап и обсуждение трассировок",
-    recording_started_at: isoDaysAgo(0, 10, 0),
-    group_id: "work",
-    who: "Вы",
-    what: "Разобрать проблемы трансляции в SQL по Иннотеху и передать баги в разработку",
-    due: "Сегодня",
-    at_s: 366,
-    status: "open",
-    is_manual: false,
-    created_at: isoDaysAgo(0, 10, 0),
-  },
-  {
-    id: "t_102",
-    recording_id: "2026-12-16_12-00",
-    recording_title: "Ежедневный стендап и обсуждение трассировок",
-    recording_started_at: isoDaysAgo(0, 10, 0),
-    group_id: "work",
-    who: "Андрей Алейников",
-    what: "Проверить сборку Meet 1.0 на Windows 26H2 на живом звонке в Дионе",
-    due: "До пятницы",
-    at_s: 422,
-    status: "open",
-    is_manual: false,
-    created_at: isoDaysAgo(0, 10, 0),
-  },
-  {
-    id: "t_103",
-    recording_id: "2026-12-15_16-30",
-    recording_title: "Ревью архитектуры хранилища и ClickHouse",
-    recording_started_at: isoDaysAgo(1, 16, 30),
-    group_id: "work",
-    who: "Егор",
-    what: "Замерить время агрегаций после переноса витрины в ClickHouse",
-    due: "Завтра",
-    at_s: 815,
-    status: "open",
-    is_manual: false,
-    created_at: isoDaysAgo(1, 16, 30),
-  },
-  {
-    id: "t_104",
-    recording_id: "2026-12-15_16-30",
-    recording_title: "Ревью архитектуры хранилища и ClickHouse",
-    recording_started_at: isoDaysAgo(1, 16, 30),
-    group_id: "work",
-    who: "Вы",
-    what: "Добавить настройку слова-обращения и вернуть режим YOLO в живом ассистенте",
-    due: null,
-    at_s: 210,
-    status: "done",
-    is_manual: false,
-    created_at: isoDaysAgo(1, 16, 30),
-  },
-];
-
 const mockLiveBriefings: SpeakerBriefing[] = [
   {
     speaker: "Андрей Алейников",
@@ -1523,7 +1402,6 @@ const mockLiveBriefings: SpeakerBriefing[] = [
         snippet: "Согласовали перенос тяжёлых агрегаций на витрину ClickHouse.",
       },
     ],
-    open_tasks: [mockActionItems[1]],
   },
 ];
 
