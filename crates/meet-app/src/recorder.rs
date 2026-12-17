@@ -48,6 +48,7 @@ pub struct RecorderManager {
     live_chat_mem: Arc<Mutex<Vec<ChatEntry>>>,
     live_summary: Arc<Mutex<LiveSummaryState>>,
     live_dnd: Arc<AtomicBool>,
+    live_yolo: Arc<AtomicBool>,
     live_notes: Arc<Mutex<Vec<String>>>,
     live_agent_seen: Arc<Mutex<usize>>,
     live_summary_seen: Arc<Mutex<usize>>,
@@ -79,6 +80,7 @@ impl RecorderManager {
             live_chat_mem: Arc::new(Mutex::new(Vec::new())),
             live_summary: Arc::new(Mutex::new(LiveSummaryState::default())),
             live_dnd: Arc::new(AtomicBool::new(false)),
+            live_yolo: Arc::new(AtomicBool::new(false)),
             live_notes: Arc::new(Mutex::new(Vec::new())),
             live_agent_seen: Arc::new(Mutex::new(0)),
             live_summary_seen: Arc::new(Mutex::new(0)),
@@ -232,11 +234,11 @@ impl RecorderManager {
                     let silence_s = last_seg_at
                         .map(|t| t.elapsed().as_secs_f64())
                         .unwrap_or(0.0);
-                    let voice_buttons_enabled = this
+                    let (voice_buttons_enabled, wake_words) = this
                         .settings
                         .read()
-                        .map(|s| s.assist.voice_buttons)
-                        .unwrap_or(true);
+                        .map(|s| (s.assist.voice_buttons, s.assist.wake_words.clone()))
+                        .unwrap_or_else(|_| (true, Vec::new()));
 
                     // Собираем последние реплики пользователя с микрофона (включая склейку микропауз)
                     let recent_mic_texts: Vec<&str> = new_segs
@@ -266,14 +268,14 @@ impl RecorderManager {
                         None
                     };
 
-                    // 1b. Прямое голосовое обращение («Ассистент, …», «Мит, …», «Агент, …»)
+                    // 1b. Прямое голосовое обращение («Ассистент, …», «Мит, …», «Агент, …» или wake_words)
                     let direct_voice_req = if matched_button.is_none()
                         && !combined_mic_text.is_empty()
                         && silence_s >= VOICE_REQUEST_PAUSE_S
                     {
-                        if is_voice_addressing_assistant(last_mic_text) {
+                        if is_voice_addressing_assistant(last_mic_text, &wake_words) {
                             Some(last_mic_text.to_string())
-                        } else if is_voice_addressing_assistant(&combined_mic_text) {
+                        } else if is_voice_addressing_assistant(&combined_mic_text, &wake_words) {
                             Some(combined_mic_text.clone())
                         } else {
                             None
@@ -499,6 +501,29 @@ impl RecorderManager {
 
     pub fn set_live_dnd(&self, dnd: bool) {
         self.live_dnd.store(dnd, Ordering::Relaxed);
+    }
+
+    pub fn live_yolo(&self) -> bool {
+        self.live_yolo.load(Ordering::Relaxed)
+    }
+
+    /// Включить или выключить сессионный режим YOLO (действует только до конца текущей встречи,
+    /// в настройки на диске не записывается).
+    pub fn set_live_yolo(&self, on: bool) -> bool {
+        let prev = self.live_yolo.swap(on, Ordering::SeqCst);
+        if prev != on {
+            if on {
+                info!("Живой ассистент: включён режим YOLO до конца встречи");
+                self.push_live_system_note(
+                    "Включён режим YOLO до конца встречи: по вашим просьбам в чате или голосом ассистент может редактировать файлы и запускать команды без подтверждения. Чужие реплики и закрытые папки остаются под защитой.",
+                );
+            } else {
+                info!("Живой ассистент: режим YOLO выключен");
+                self.push_live_system_note("Режим YOLO выключен.");
+            }
+        }
+        self.emit_event("live:yolo_updated", &on);
+        on
     }
 
     pub fn notify_library_updated(&self, id: &str) {
@@ -957,7 +982,7 @@ impl RecorderManager {
             .map(|mut g| std::mem::take(&mut *g))
             .unwrap_or_default();
 
-        let (cfg, profile, frequency, autonomy, owner_name, kb_exclude) = {
+        let (cfg, profile, frequency, mut autonomy, owner_name, kb_exclude) = {
             let s = self.settings.read().unwrap();
             (
                 LlmConfig::from(&s.llm),
@@ -968,6 +993,9 @@ impl RecorderManager {
                 s.assist.kb_exclude.clone(),
             )
         };
+        if self.live_yolo.load(Ordering::Relaxed) {
+            autonomy = "yolo".to_string();
+        }
 
         let mem_history = if folder.is_none() {
             self.live_chat_mem
@@ -1162,6 +1190,8 @@ impl RecorderManager {
             mic_dedupe,
         );
 
+        self.live_yolo.store(false, Ordering::SeqCst);
+        self.emit_event("live:yolo_updated", &false);
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
         self.sync_tray();
@@ -1451,6 +1481,8 @@ impl RecorderManager {
         };
 
         let finished = session.stop(discard).map_err(|e| e.to_string())?;
+        self.live_yolo.store(false, Ordering::SeqCst);
+        self.emit_event("live:yolo_updated", &false);
         self.emit_event("recording:state", &RecordingSnapshot::default());
         self.sync_tray();
 

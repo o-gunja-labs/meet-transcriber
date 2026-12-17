@@ -26,6 +26,7 @@ import {
   Trash2,
   Volume2,
   X,
+  Zap,
 } from "lucide-react";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
@@ -77,6 +78,8 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
   const [busyStop, setBusyStop] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
   const [clearChatOpen, setClearChatOpen] = useState(false);
+  const [yolo, setYolo] = useState(false);
+  const [yoloConfirmOpen, setYoloConfirmOpen] = useState(false);
 
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [chat, setChat] = useState<ChatEntry[]>([]);
@@ -111,6 +114,7 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
     api.getLiveSegments().then(setSegments).catch(() => {});
     api.getLiveChat().then(setChat).catch(() => {});
     api.getLiveSummary().then(setLiveSummary).catch(() => {});
+    api.getLiveYolo().then(setYolo).catch(() => {});
     api
       .listHarnessCommands(null)
       .then((res) => {
@@ -143,6 +147,10 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
           setLiveTools([]);
           setConsents([]);
           setProactiveThinking(false);
+          setYolo(false);
+        });
+        const uYolo = await listen<boolean>("live:yolo_updated", (e) => {
+          setYolo(Boolean(e.payload));
         });
         const uChat = await listen("live:chat_updated", () => {
           setStreamingText("");
@@ -205,7 +213,7 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             prev.some((c) => c.request_id === p.request_id) ? prev : [...prev, p],
           );
         });
-        const list = [uSeg, uRel, uReset, uChat, uSummary, uPro, uChunk, uTool, uConsent];
+        const list = [uSeg, uRel, uReset, uYolo, uChat, uSummary, uPro, uChunk, uTool, uConsent];
         if (cancelled) {
           list.forEach((fn) => fn());
         } else {
@@ -958,6 +966,35 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             <TooltipTrigger asChild>
               <Button
                 size="sm"
+                variant={yolo ? "destructive" : "ghost"}
+                onClick={() => {
+                  if (yolo) {
+                    api.setLiveYolo(false).then(setYolo).catch(() => {});
+                  } else {
+                    setYoloConfirmOpen(true);
+                  }
+                }}
+                className={`h-7 gap-1 rounded-lg px-2 text-[11px] font-medium ${
+                  yolo
+                    ? "bg-rose-500/18 text-rose-600 ring-1 ring-rose-500/40 hover:bg-rose-500/25 dark:text-rose-300"
+                    : "text-muted hover:text-foreground"
+                }`}
+              >
+                <Zap className={`h-3.5 w-3.5 ${yolo ? "fill-current" : ""}`} />
+                <span>YOLO</span>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="bottom" className="max-w-xs">
+              {yolo
+                ? "Режим YOLO включён до конца встречи: правка файлов и команды по вашим просьбам без подтверждения. Нажмите, чтобы выключить."
+                : "Включить режим YOLO до конца встречи (правка файлов и прототипов без карточек подтверждения)"}
+            </TooltipContent>
+          </Tooltip>
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="sm"
                 variant={dnd ? "secondary" : "ghost"}
                 onClick={handleToggleDnd}
                 className="h-7 gap-1 rounded-lg px-2 text-[11px]"
@@ -1220,6 +1257,20 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
           setClearChatOpen(false);
           await api.clearLiveChat().catch(() => {});
           setChat([]);
+        }}
+      />
+
+      <ConfirmDialog
+        open={yoloConfirmOpen}
+        onOpenChange={setYoloConfirmOpen}
+        title="Включить YOLO до конца встречи?"
+        description="По вашим просьбам в чате или голосом ассистент сможет редактировать файлы, править прототипы, запускать команды и использовать MCP без карточек подтверждения. Чужие реплики и закрытые папки останутся под защитой. После окончания встречи режим выключится автоматически."
+        confirmLabel="Включить YOLO"
+        destructive
+        onConfirm={async () => {
+          setYoloConfirmOpen(false);
+          const next = await api.setLiveYolo(true).catch(() => false);
+          setYolo(next);
         }}
       />
     </div>

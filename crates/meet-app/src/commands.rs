@@ -910,6 +910,16 @@ pub fn set_live_dnd(state: State<'_, AppState>, dnd: bool) {
 }
 
 #[tauri::command]
+pub fn get_live_yolo(state: State<'_, AppState>) -> bool {
+    state.recorder.live_yolo()
+}
+
+#[tauri::command]
+pub fn set_live_yolo(state: State<'_, AppState>, on: bool) -> bool {
+    state.recorder.set_live_yolo(on)
+}
+
+#[tauri::command]
 pub fn clear_live_chat(state: State<'_, AppState>) -> Result<(), String> {
     state.recorder.clear_live_chat()
 }

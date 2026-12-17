@@ -16,6 +16,8 @@ interface Props {
 
 export function AiSettings({ settings, onPatch }: Props) {
   const [newExclude, setNewExclude] = useState("");
+  const [newWakeWord, setNewWakeWord] = useState("");
+  const wakeWords = settings.assist.wake_words ?? [];
 
   const { data: providers = [], refetch, isFetching } = useQuery({
     queryKey: ["llm-providers"],
@@ -40,6 +42,20 @@ export function AiSettings({ settings, onPatch }: Props) {
       assist: { kb_exclude: [...settings.assist.kb_exclude, clean] },
     });
     setNewExclude("");
+  };
+
+  const addWakeWord = () => {
+    const clean = newWakeWord.trim();
+    if (
+      !clean ||
+      wakeWords.some((w) => w.toLowerCase() === clean.toLowerCase())
+    ) {
+      return;
+    }
+    onPatch({
+      assist: { wake_words: [...wakeWords, clean] },
+    });
+    setNewWakeWord("");
   };
 
   return (
@@ -432,6 +448,63 @@ export function AiSettings({ settings, onPatch }: Props) {
               checked={settings.assist.voice_buttons ?? true}
               onCheckedChange={(v) => onPatch({ assist: { voice_buttons: v } })}
             />
+          </div>
+
+          <div className="space-y-2 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Слова-обращения к ассистенту</span>
+                <InfoTip text="Добавьте своё имя или фразу, по которой ассистент будет откликаться на ваш голос во время встречи (например, «Джарвис» или «Окей Боб»). Встроенные обращения «Ассистент», «Мит», «Агент» и «Помощник» работают всегда." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Реагирует только на ваш микрофон в начале фразы, чужие реплики игнорируются
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {["Ассистент", "Мит", "Агент", "Помощник"].map((builtin) => (
+                <span
+                  key={builtin}
+                  className="inline-flex items-center rounded-lg bg-surface-secondary/75 px-2 py-1 text-[11px] text-muted"
+                >
+                  {builtin}
+                </span>
+              ))}
+              {wakeWords.map((w) => (
+                <span
+                  key={w}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent/12 px-2 py-1 text-[11px] font-medium text-accent ring-1 ring-accent/25"
+                >
+                  {w}
+                  <button
+                    type="button"
+                    aria-label={`Удалить обращение ${w}`}
+                    onClick={() =>
+                      onPatch({
+                        assist: {
+                          wake_words: wakeWords.filter((x) => x !== w),
+                        },
+                      })
+                    }
+                    className="text-accent/70 hover:text-danger"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <div className="flex gap-1.5">
+              <input
+                value={newWakeWord}
+                onChange={(e) => setNewWakeWord(e.target.value)}
+                onKeyDown={(e) => e.key === "Enter" && addWakeWord()}
+                placeholder="Например Джарвис, Пятница или Окей Боб"
+                className="flex-1 rounded-lg bg-surface px-2.5 py-1 text-xs outline-none ring-1 ring-border/50"
+              />
+              <Button size="sm" variant="secondary" onClick={addWakeWord}>
+                <Plus className="h-3.5 w-3.5" />
+                Добавить
+              </Button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-4 py-3">

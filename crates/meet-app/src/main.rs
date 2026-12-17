@@ -277,6 +277,8 @@ fn main() {
             commands::get_live_summary,
             commands::list_harness_commands,
             commands::set_live_dnd,
+            commands::get_live_yolo,
+            commands::set_live_yolo,
             commands::clear_live_chat,
             commands::ask_live_assistant,
             commands::click_live_button,

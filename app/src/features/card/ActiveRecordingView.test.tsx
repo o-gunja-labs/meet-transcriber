@@ -93,6 +93,8 @@ vi.mock("../../lib/ipc", () => ({
     clickLiveButton: vi.fn(async () => MOCK_CHAT[1]),
     reactLiveMessage: vi.fn(async () => null),
     setLiveDnd: vi.fn(async () => {}),
+    getLiveYolo: vi.fn(async () => false),
+    setLiveYolo: vi.fn(async (on: boolean) => on),
     clearLiveChat: vi.fn(async () => {}),
     refreshLiveSummary: vi.fn(async () => ({
       topic: "Релиз 1.0",
@@ -172,6 +174,22 @@ describe("ActiveRecordingView", () => {
     await waitFor(() => {
       expect(api.stopRecording).toHaveBeenCalledWith(false);
       expect(onStopped).toHaveBeenCalledWith("2026-12-17_14-00");
+    });
+  });
+
+  it("enables session YOLO mode after explicit confirmation", async () => {
+    render(
+      <TooltipProvider>
+        <ActiveRecordingView autoStopMinutes={15} onStopped={() => {}} />
+      </TooltipProvider>,
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /YOLO/i }));
+    expect(screen.getByText("Включить YOLO до конца встречи?")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Включить YOLO" }));
+
+    await waitFor(() => {
+      expect(api.setLiveYolo).toHaveBeenCalledWith(true);
     });
   });
 });

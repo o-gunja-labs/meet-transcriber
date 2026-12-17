@@ -262,6 +262,7 @@ export interface Settings {
     kb_map: boolean;
     kb_exclude: string[];
     voice_buttons?: boolean;
+    wake_words?: string[];
   };
   export: {
     meetings_dir: string | null;

@@ -189,6 +189,8 @@ export const api = {
       recordingId: recordingId ?? null,
     }),
   setLiveDnd: (dnd: boolean) => invoke<void>("set_live_dnd", { dnd }),
+  getLiveYolo: () => invoke<boolean>("get_live_yolo"),
+  setLiveYolo: (on: boolean) => invoke<boolean>("set_live_yolo", { on }),
   clearLiveChat: () => invoke<void>("clear_live_chat"),
   askLiveAssistant: (message: string, attachments?: string[]) =>
     invoke<ChatEntry>("ask_live_assistant", {

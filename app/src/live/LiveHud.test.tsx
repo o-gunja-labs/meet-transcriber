@@ -19,6 +19,8 @@ const mockApi = vi.hoisted(() => ({
   getLiveSummary: vi.fn(),
   listHarnessCommands: vi.fn(),
   setLiveDnd: vi.fn(),
+  getLiveYolo: vi.fn(),
+  setLiveYolo: vi.fn(),
   askLiveAssistant: vi.fn(),
   clickLiveButton: vi.fn(),
   reactLiveMessage: vi.fn(),
@@ -94,6 +96,8 @@ describe("LiveHud E2E interactions", () => {
       mcp_servers: [{ name: "vb-jira-tasks", status: "configured" }],
     });
     mockApi.setLiveDnd.mockResolvedValue(undefined);
+    mockApi.getLiveYolo.mockResolvedValue(false);
+    mockApi.setLiveYolo.mockImplementation(async (on: boolean) => on);
     mockApi.clickLiveButton.mockResolvedValue({ id: "m2", kind: "assistant", text: "Проверил SMDEV-123" });
     mockApi.reactLiveMessage.mockResolvedValue(null);
     mockApi.refreshLiveSummary.mockResolvedValue({

@@ -10,11 +10,15 @@ pub enum AutonomyMode {
     Readonly,
     Confirm,
     Auto,
+    /// Сессионный режим YOLO (до конца встречи): чтение, запись, команды и MCP без карточек,
+    /// кроме путей из `kb_exclude`.
+    Yolo,
 }
 
 impl AutonomyMode {
     pub fn parse(s: &str) -> Self {
         match s.trim().to_lowercase().as_str() {
+            "yolo" => Self::Yolo,
             "auto" => Self::Auto,
             "confirm" => Self::Confirm,
             _ => Self::Readonly,
@@ -105,6 +109,7 @@ impl ConsentGate {
                     reason: format!("Требуется подтверждение для «{target}»"),
                 },
             },
+            AutonomyMode::Yolo => ConsentDecision::Allow,
         }
     }
 }

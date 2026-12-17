@@ -30,6 +30,7 @@ import {
   ThumbsUp,
   Trash2,
   X,
+  Zap,
 } from "lucide-react";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../components/ChatToolBlocks";
 import { MarkdownView } from "../components/MarkdownView";
@@ -101,6 +102,8 @@ export function LiveHud() {
   const [wideRightTab, setWideRightTab] = useState<"chat" | "summary">("chat");
   const [pinned, setPinned] = useState(true);
   const [dnd, setDnd] = useState(false);
+  const [yolo, setYolo] = useState(false);
+  const [yoloConfirmOpen, setYoloConfirmOpen] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -149,6 +152,7 @@ export function LiveHud() {
     api.getLiveSegments().then(setSegments).catch(() => {});
     api.getLiveChat().then(setChat).catch(() => {});
     api.getLiveSummary().then(setLiveSummary).catch(() => {});
+    api.getLiveYolo().then(setYolo).catch(() => {});
     api
       .listHarnessCommands(null)
       .then((res) => {
@@ -184,6 +188,10 @@ export function LiveHud() {
           setLiveTools([]);
           setConsents([]);
           setProactiveThinking(false);
+          setYolo(false);
+        });
+        const u4yolo = await listen<boolean>("live:yolo_updated", (e) => {
+          setYolo(Boolean(e.payload));
         });
         const u5 = await listen("live:chat_updated", () => {
           setStreamingText("");
@@ -258,9 +266,9 @@ export function LiveHud() {
             .catch(() => {});
         });
         if (cancelled) {
-          u1(); u2(); u3(); u3rel(); u4(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
+          u1(); u2(); u3(); u3rel(); u4(); u4yolo(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
         } else {
-          unsubs.push(u1, u2, u3, u3rel, u4, u5, u5sum, u5pro, u6, u6tool, u6consent, u7);
+          unsubs.push(u1, u2, u3, u3rel, u4, u4yolo, u5, u5sum, u5pro, u6, u6tool, u6consent, u7);
         }
       } catch {
         // вне Tauri
@@ -852,6 +860,36 @@ export function LiveHud() {
               </TooltipTrigger>
               <TooltipContent side="bottom">
                 {pinned ? "Закреплено поверх всех окон" : "Закрепить поверх всех окон"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
+                  variant={yolo ? "destructive" : "ghost"}
+                  aria-label={yolo ? "Выключить режим YOLO" : "Включить режим YOLO"}
+                  onClick={() => {
+                    if (yolo) {
+                      api.setLiveYolo(false).then(setYolo).catch(() => {});
+                    } else {
+                      setYoloConfirmOpen(true);
+                    }
+                  }}
+                  className={`h-6.5 gap-1 rounded-lg px-1.5 text-[10.5px] font-medium ${
+                    yolo
+                      ? "bg-rose-500/18 text-rose-600 ring-1 ring-rose-500/40 hover:bg-rose-500/25 dark:text-rose-300"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  <Zap className={`h-3 w-3 ${yolo ? "fill-current" : ""}`} />
+                  <span>YOLO</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-xs">
+                {yolo
+                  ? "YOLO включён до конца встречи (нажмите, чтобы выключить)"
+                  : "Включить YOLO до конца встречи: правка файлов и команды без подтверждения"}
               </TooltipContent>
             </Tooltip>
 
@@ -1746,6 +1784,20 @@ export function LiveHud() {
         destructive
         onConfirm={() => {
           api.clearLiveChat().then(() => setChat([])).catch(() => {});
+        }}
+      />
+
+      <ConfirmDialog
+        open={yoloConfirmOpen}
+        onOpenChange={setYoloConfirmOpen}
+        title="Включить YOLO до конца встречи?"
+        description="По вашим просьбам в чате или голосом ассистент сможет редактировать файлы, править прототипы, запускать команды и использовать MCP без карточек подтверждения. Чужие реплики и закрытые папки останутся под защитой."
+        confirmLabel="Включить YOLO"
+        destructive
+        onConfirm={async () => {
+          setYoloConfirmOpen(false);
+          const next = await api.setLiveYolo(true).catch(() => false);
+          setYolo(next);
         }}
       />
     </div>

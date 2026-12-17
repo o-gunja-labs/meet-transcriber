@@ -1062,6 +1062,7 @@ where
                                     false
                                 } else {
                                     match autonomy_mode {
+                                        crate::consent::AutonomyMode::Yolo => true,
                                         crate::consent::AutonomyMode::Auto => {
                                             if !is_delete {
                                                 true
@@ -1562,6 +1563,9 @@ where
             cmd.current_dir(cwd);
         }
         match crate::consent::AutonomyMode::parse(&req.autonomy) {
+            crate::consent::AutonomyMode::Yolo => {
+                cmd.arg("--dangerously-skip-permissions");
+            }
             crate::consent::AutonomyMode::Auto => {
                 cmd.args(["--permission-mode", "auto"]);
             }
@@ -1873,11 +1877,17 @@ fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
                 cmd.args(["--add-dir", &dir.to_string_lossy()]);
             }
         }
-        let sandbox = match crate::consent::AutonomyMode::parse(&req.autonomy) {
-            crate::consent::AutonomyMode::Auto => "workspace-write",
-            _ => "read-only",
-        };
-        cmd.args(["--sandbox", sandbox]);
+        match crate::consent::AutonomyMode::parse(&req.autonomy) {
+            crate::consent::AutonomyMode::Yolo => {
+                cmd.arg("--dangerously-bypass-approvals-and-sandbox");
+            }
+            crate::consent::AutonomyMode::Auto => {
+                cmd.args(["--sandbox", "workspace-write"]);
+            }
+            _ => {
+                cmd.args(["--sandbox", "read-only"]);
+            }
+        }
     } else {
         cmd.args(["--sandbox", "read-only"]);
     }

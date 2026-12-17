@@ -251,6 +251,8 @@ pub struct AssistSettings {
     pub kb_exclude: Vec<String>,
     /// Голосовое подтверждение кнопок под сообщениями живого ассистента («Да, проверь», «Глянь»).
     pub voice_buttons: bool,
+    /// Пользовательские слова или фразы для голосового вызова ассистента (например, «Джарвис», «Пятница»).
+    pub wake_words: Vec<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -264,6 +266,7 @@ impl Default for AssistSettings {
             kb_map: true,
             kb_exclude: Vec::new(),
             voice_buttons: true,
+            wake_words: Vec::new(),
             extra: Map::new(),
         }
     }

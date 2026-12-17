@@ -272,6 +272,7 @@ let settings: Settings = {
     kb_map: true,
     kb_exclude: ["Personal", "Passwords"],
     voice_buttons: true,
+    wake_words: [],
   },
   export: {
     meetings_dir: "/Users/ndrsvh/Vaults/Work/20 Meetings",
@@ -1284,6 +1285,13 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
     case "extend_recording_silence":
       mockRecordingState = { ...mockRecordingState, silent_for_s: 0 };
       return undefined as T;
+    case "get_live_yolo":
+      return Boolean((window as unknown as { __meetYolo?: boolean }).__meetYolo) as T;
+    case "set_live_yolo": {
+      const next = Boolean(args?.on);
+      (window as unknown as { __meetYolo?: boolean }).__meetYolo = next;
+      return next as T;
+    }
     case "create_backup":
       return {
         path: "/Users/ndrsvh/Library/Application Support/meet/backups/meet-backup-2026-12-16_15-30-00.tar.bz2",
