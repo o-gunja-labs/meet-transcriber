@@ -3,19 +3,26 @@
 
 use crate::commands::{wait_for_consent, ConsentMap};
 use crate::jobs::JobManager;
+use crate::screen::{
+    capture_screen_to_file, compute_dhash_64, hamming_distance, save_slides_manifest,
+    SLIDE_DHASH_THRESHOLD,
+};
 use meet_audio::{
     CallWatcherRunner, FinishedRecording, RecordingConfig, RecordingSession, RecordingSnapshot,
     WatcherAction, WatcherConfig, WatcherSnapshot, LIVE_SAMPLE_RATE,
 };
-use meet_core::{AppPaths, ChatEntry, Settings};
+use meet_core::paths::write_atomic;
+use meet_core::{AgendaItem, AppPaths, ChatEntry, Settings, SlideCapture, SpeakerBriefing};
 use meet_llm::{
-    append_chat_entry, clear_chat, is_voice_addressing_assistant, load_chat, match_voice_button,
+    append_chat_entry, apply_agenda_updates, check_live_agenda, clear_chat,
+    is_voice_addressing_assistant, is_voice_asking_to_see_screen, load_chat, match_voice_button,
     run_participant_turn, update_live_summary, AssistantStreamEvent, LiveSummaryState,
     LiveTranscriptLine, LlmConfig, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
 use meet_store::Store;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -55,6 +62,15 @@ pub struct RecorderManager {
     live_last_seg_at: Arc<Mutex<Option<Instant>>>,
     live_turn_lock: Arc<Mutex<()>>,
     live_summary_lock: Arc<Mutex<()>>,
+    live_slides: Arc<Mutex<Vec<SlideCapture>>>,
+    live_slides_temp_dir: Arc<Mutex<Option<PathBuf>>>,
+    live_last_slide_hash: Arc<Mutex<Option<u64>>>,
+    live_auto_slides: Arc<AtomicBool>,
+    live_briefings: Arc<Mutex<Vec<SpeakerBriefing>>>,
+    live_briefed_speakers: Arc<Mutex<HashSet<String>>>,
+    live_agenda: Arc<Mutex<Vec<AgendaItem>>>,
+    live_agenda_seen: Arc<Mutex<usize>>,
+    live_agenda_lock: Arc<Mutex<()>>,
     session_gen: Arc<AtomicU64>,
     pending_consents: ConsentMap,
 }
@@ -67,6 +83,10 @@ impl RecorderManager {
         jobs: JobManager,
         pending_consents: ConsentMap,
     ) -> Arc<Self> {
+        let initial_auto_slides = settings
+            .read()
+            .map(|s| s.recording.auto_slides)
+            .unwrap_or(false);
         let mgr = Arc::new(Self {
             paths,
             settings,
@@ -87,6 +107,15 @@ impl RecorderManager {
             live_last_seg_at: Arc::new(Mutex::new(None)),
             live_turn_lock: Arc::new(Mutex::new(())),
             live_summary_lock: Arc::new(Mutex::new(())),
+            live_slides: Arc::new(Mutex::new(Vec::new())),
+            live_slides_temp_dir: Arc::new(Mutex::new(None)),
+            live_last_slide_hash: Arc::new(Mutex::new(None)),
+            live_auto_slides: Arc::new(AtomicBool::new(initial_auto_slides)),
+            live_briefings: Arc::new(Mutex::new(Vec::new())),
+            live_briefed_speakers: Arc::new(Mutex::new(HashSet::new())),
+            live_agenda: Arc::new(Mutex::new(Vec::new())),
+            live_agenda_seen: Arc::new(Mutex::new(0)),
+            live_agenda_lock: Arc::new(Mutex::new(())),
             session_gen: Arc::new(AtomicU64::new(0)),
             pending_consents,
         });
@@ -171,11 +200,14 @@ impl RecorderManager {
             const MERGE_WINDOW_S: f64 = 12.0;
             const SUMMARY_INTERVAL_S: f64 = 60.0;
             const SUMMARY_MIN_NEW_SEGS: usize = 6;
+            const AGENDA_INTERVAL_S: f64 = 35.0;
+            const AGENDA_MIN_NEW_SEGS: usize = 4;
 
             let mut last_gen: u64 = 0;
             let mut last_turn_at = Instant::now() - Duration::from_secs(60);
             let mut last_say_at = Instant::now() - Duration::from_secs(60);
             let mut last_summary_at = Instant::now() - Duration::from_secs(120);
+            let mut last_agenda_at = Instant::now() - Duration::from_secs(60);
             let mut consecutive_fails: u32 = 0;
             let mut has_said_in_session = false;
             let mut fail_notified = false;
@@ -196,6 +228,7 @@ impl RecorderManager {
                     last_turn_at = Instant::now() - Duration::from_secs(60);
                     last_say_at = Instant::now() - Duration::from_secs(60);
                     last_summary_at = Instant::now() - Duration::from_secs(120);
+                    last_agenda_at = Instant::now() - Duration::from_secs(60);
                     consecutive_fails = 0;
                     has_said_in_session = false;
                     fail_notified = false;
@@ -291,8 +324,27 @@ impl RecorderManager {
                             via_voice: true,
                         })
                     } else if let Some(text) = direct_voice_req {
-                        info!("Живой ассистент: прямое голосовое обращение");
-                        Some(ParticipantInput::VoiceRequest { text })
+                        let mut attachments = Vec::new();
+                        if is_voice_asking_to_see_screen(&text) {
+                            let caption: String = text.chars().take(80).collect();
+                            match this.capture_live_slide(true, Some(caption)) {
+                                Ok((slide, path)) => {
+                                    info!(
+                                        slide = %slide.filename,
+                                        "Живое зрение: снимок экрана приложен к голосовому запросу"
+                                    );
+                                    attachments.push(path);
+                                }
+                                Err(e) => {
+                                    warn!(error = %e, "Не удалось снять экран по голосовому запросу");
+                                }
+                            }
+                        }
+                        info!(
+                            with_screen = !attachments.is_empty(),
+                            "Живой ассистент: прямое голосовое обращение"
+                        );
+                        Some(ParticipantInput::VoiceRequest { text, attachments })
                     } else {
                         let since_turn = last_turn_at.elapsed().as_secs_f64();
                         let since_say = last_say_at.elapsed().as_secs_f64();
@@ -352,6 +404,44 @@ impl RecorderManager {
                         warn!(error = %e, "Фоновое обновление живой сводки не удалось");
                     }
                 }
+
+                // 3. Автовычёркивание пунктов живой повестки раз в ~35 с при наличии открытых пунктов
+                let has_open_agenda = this
+                    .live_agenda
+                    .lock()
+                    .map(|g| g.iter().any(|a| !a.done))
+                    .unwrap_or(false);
+                if has_open_agenda {
+                    let agenda_seen = this.live_agenda_seen.lock().map(|g| *g).unwrap_or(0);
+                    if total_segs >= agenda_seen + AGENDA_MIN_NEW_SEGS
+                        && last_agenda_at.elapsed().as_secs_f64() >= AGENDA_INTERVAL_S
+                    {
+                        last_agenda_at = Instant::now();
+                        if let Err(e) = this.refresh_live_agenda() {
+                            warn!(error = %e, "Фоновая проверка живой повестки не удалась");
+                        }
+                    }
+                }
+            }
+        });
+
+        // Фоновый поток автозахвата слайдов экрана (раз в 10 с, если включён `auto_slides`).
+        let weak_slides = Arc::downgrade(&mgr);
+        thread::spawn(move || {
+            let mut last_tick = Instant::now();
+            loop {
+                thread::sleep(Duration::from_secs(2));
+                let Some(this) = weak_slides.upgrade() else {
+                    break;
+                };
+                if !this.is_recording() || !this.live_auto_slides.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if last_tick.elapsed() < Duration::from_secs(10) {
+                    continue;
+                }
+                last_tick = Instant::now();
+                let _ = this.maybe_capture_auto_slide();
             }
         });
 
@@ -499,8 +589,13 @@ impl RecorderManager {
             .unwrap_or_default()
     }
 
+    pub fn live_dnd(&self) -> bool {
+        self.live_dnd.load(Ordering::Relaxed)
+    }
+
     pub fn set_live_dnd(&self, dnd: bool) {
         self.live_dnd.store(dnd, Ordering::Relaxed);
+        self.emit_event("live:dnd_updated", &dnd);
     }
 
     pub fn live_yolo(&self) -> bool {
@@ -524,6 +619,296 @@ impl RecorderManager {
         }
         self.emit_event("live:yolo_updated", &on);
         on
+    }
+
+    // ── Зрение и автослайды экрана ────────────────────────────────────────
+
+    /// Текущая папка для хранения слайдов активной встречи (или временная папка).
+    pub fn active_slides_dir(&self) -> Option<PathBuf> {
+        if let Some(folder) = self.active_folder() {
+            return Some(folder.join("slides"));
+        }
+        if let Ok(mut g) = self.live_slides_temp_dir.lock() {
+            if let Some(ref d) = *g {
+                return Some(d.clone());
+            }
+            let tmp = std::env::temp_dir().join(format!(
+                "meet-live-slides-{}",
+                Uuid::new_v4().simple()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            *g = Some(tmp.clone());
+            return Some(tmp);
+        }
+        None
+    }
+
+    pub fn slides_dir_for(&self, id: &str) -> Option<PathBuf> {
+        let active_id = self.snapshot().id;
+        if active_id.as_deref() == Some(id) {
+            return self.active_slides_dir();
+        }
+        None
+    }
+
+    pub fn live_slides(&self) -> Vec<SlideCapture> {
+        self.live_slides
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn live_auto_slides(&self) -> bool {
+        self.live_auto_slides.load(Ordering::Relaxed)
+    }
+
+    pub fn set_live_auto_slides(&self, on: bool) -> bool {
+        self.live_auto_slides.store(on, Ordering::SeqCst);
+        self.emit_event("live:auto_slides_updated", &on);
+        on
+    }
+
+    /// Сделать снимок экрана (ручной или по голосовому запросу) и сохранить в ленту слайдов.
+    pub fn capture_live_slide(
+        &self,
+        manual: bool,
+        caption: Option<String>,
+    ) -> Result<(SlideCapture, PathBuf), String> {
+        let slides_dir = self
+            .active_slides_dir()
+            .ok_or_else(|| "Не удалось определить папку для слайдов".to_string())?;
+        let at_s = self.snapshot().elapsed_s.max(0.0);
+        let idx = self.live_slides.lock().map(|g| g.len() + 1).unwrap_or(1);
+        let sec_int = at_s.round() as u64;
+        let filename = format!("slide_{idx:03}_{sec_int}s.png");
+        let out_path = slides_dir.join(&filename);
+        capture_screen_to_file(&out_path)?;
+
+        if let Some(h) = compute_dhash_64(&out_path) {
+            if let Ok(mut last_h) = self.live_last_slide_hash.lock() {
+                *last_h = Some(h);
+            }
+        }
+
+        let slide = SlideCapture {
+            id: Uuid::new_v4().simple().to_string(),
+            filename,
+            at_s,
+            manual,
+            caption: caption
+                .map(|c| c.trim().to_string())
+                .filter(|c| !c.is_empty()),
+        };
+
+        let all_slides = {
+            let mut g = self.live_slides.lock().map_err(|_| "Mutex poisoned".to_string())?;
+            g.push(slide.clone());
+            g.clone()
+        };
+        let _ = save_slides_manifest(&slides_dir, &all_slides);
+        self.emit_event("live:slide_captured", &slide);
+        Ok((slide, out_path))
+    }
+
+    /// Автоматическая проверка смены слайда на экране по 64-битному dHash.
+    fn maybe_capture_auto_slide(&self) -> Result<Option<SlideCapture>, String> {
+        let slides_dir = match self.active_slides_dir() {
+            Some(d) => d,
+            None => return Ok(None),
+        };
+        let probe_path = slides_dir.join(".probe_screen.png");
+        if let Err(e) = capture_screen_to_file(&probe_path) {
+            warn!(error = %e, "Автослайд: не удалось снять экран");
+            return Err(e);
+        }
+        let Some(hash) = compute_dhash_64(&probe_path) else {
+            let _ = std::fs::remove_file(&probe_path);
+            return Ok(None);
+        };
+        let should_keep = {
+            let mut last_h = self
+                .live_last_slide_hash
+                .lock()
+                .map_err(|_| "Mutex poisoned".to_string())?;
+            match *last_h {
+                None => {
+                    *last_h = Some(hash);
+                    true
+                }
+                Some(prev) => {
+                    if hamming_distance(prev, hash) >= SLIDE_DHASH_THRESHOLD {
+                        *last_h = Some(hash);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
+        };
+        if !should_keep {
+            let _ = std::fs::remove_file(&probe_path);
+            return Ok(None);
+        }
+
+        let at_s = self.snapshot().elapsed_s.max(0.0);
+        let idx = self.live_slides.lock().map(|g| g.len() + 1).unwrap_or(1);
+        let sec_int = at_s.round() as u64;
+        let filename = format!("slide_{idx:03}_{sec_int}s.png");
+        let final_path = slides_dir.join(&filename);
+        if std::fs::rename(&probe_path, &final_path).is_err() {
+            let _ = std::fs::copy(&probe_path, &final_path);
+            let _ = std::fs::remove_file(&probe_path);
+        }
+
+        let slide = SlideCapture {
+            id: Uuid::new_v4().simple().to_string(),
+            filename,
+            at_s,
+            manual: false,
+            caption: None,
+        };
+        let all_slides = {
+            let mut g = self.live_slides.lock().map_err(|_| "Mutex poisoned".to_string())?;
+            g.push(slide.clone());
+            g.clone()
+        };
+        let _ = save_slides_manifest(&slides_dir, &all_slides);
+        self.emit_event("live:slide_captured", &slide);
+        info!(slide = %slide.filename, at_s = slide.at_s, "Автослайд: сохранён новый экран");
+        Ok(Some(slide))
+    }
+
+    // ── Брифинг по голосу ─────────────────────────────────────────────────
+
+    pub fn live_briefings(&self) -> Vec<SpeakerBriefing> {
+        self.live_briefings
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    // ── Живая повестка встречи ────────────────────────────────────────────
+
+    pub fn live_agenda(&self) -> Vec<AgendaItem> {
+        self.live_agenda
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn set_live_agenda(&self, items: Vec<AgendaItem>) -> Result<Vec<AgendaItem>, String> {
+        let normalized: Vec<AgendaItem> = items
+            .into_iter()
+            .filter_map(|mut item| {
+                let text = item.text.trim().to_string();
+                if text.is_empty() {
+                    return None;
+                }
+                item.text = text;
+                if item.id.trim().is_empty() {
+                    item.id = format!("a_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                }
+                Some(item)
+            })
+            .collect();
+        if let Ok(mut g) = self.live_agenda.lock() {
+            *g = normalized.clone();
+        }
+        self.persist_live_agenda(&normalized);
+        self.emit_event("live:agenda_updated", &normalized);
+        Ok(normalized)
+    }
+
+    pub fn toggle_live_agenda_item(&self, id: &str, done: bool) -> Result<Vec<AgendaItem>, String> {
+        let at_s = self.snapshot().elapsed_s.max(0.0);
+        let updated = {
+            let mut g = self
+                .live_agenda
+                .lock()
+                .map_err(|_| "Mutex poisoned".to_string())?;
+            for item in g.iter_mut() {
+                if item.id == id {
+                    item.done = done;
+                    if done && item.at_s.is_none() && self.is_recording() {
+                        item.at_s = Some(at_s);
+                    }
+                    if !done {
+                        item.at_s = None;
+                    }
+                }
+            }
+            g.clone()
+        };
+        self.persist_live_agenda(&updated);
+        self.emit_event("live:agenda_updated", &updated);
+        Ok(updated)
+    }
+
+    fn persist_live_agenda(&self, items: &[AgendaItem]) {
+        if let Some(dir) = self.active_folder() {
+            if let Ok(bytes) = serde_json::to_vec_pretty(items) {
+                let _ = write_atomic(&dir.join("agenda.json"), &bytes);
+            }
+        }
+    }
+
+    /// Автоматически проверить открытые пункты повестки по новым репликам встречи.
+    fn refresh_live_agenda(&self) -> Result<(), String> {
+        let Ok(_guard) = self.live_agenda_lock.try_lock() else {
+            return Ok(());
+        };
+        let agenda_snap = self.live_agenda();
+        if !agenda_snap.iter().any(|a| !a.done) {
+            return Ok(());
+        }
+        let seen = self.live_agenda_seen.lock().map(|g| *g).unwrap_or(0);
+        let segs = self.live_segments();
+        if segs.len() <= seen {
+            return Ok(());
+        }
+        let new_lines: Vec<LiveTranscriptLine> = segs[seen..]
+            .iter()
+            .map(|s| LiveTranscriptLine {
+                start_s: s.start,
+                speaker: s.speaker.clone(),
+                text: s.text.clone(),
+                track: s.track.clone(),
+            })
+            .collect();
+        let fallback_at_s = segs.last().map(|s| s.start).unwrap_or(0.0);
+        let cfg = {
+            let s = self.settings.read().unwrap();
+            LlmConfig::from(&s.llm)
+        };
+
+        let updates = check_live_agenda(&agenda_snap, &new_lines, &cfg).map_err(|e| e.to_string())?;
+        if let Ok(mut g) = self.live_agenda_seen.lock() {
+            *g = (*g).max(segs.len());
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+
+        let (closed_titles, updated_agenda) = {
+            let mut g = self
+                .live_agenda
+                .lock()
+                .map_err(|_| "Mutex poisoned".to_string())?;
+            let closed = apply_agenda_updates(&mut g, &updates, fallback_at_s);
+            (closed, g.clone())
+        };
+        if !closed_titles.is_empty() {
+            self.persist_live_agenda(&updated_agenda);
+            self.emit_event("live:agenda_updated", &updated_agenda);
+            if let Ok(mut notes) = self.live_notes.lock() {
+                notes.push(format!(
+                    "По повестке закрыты пункты: {}",
+                    closed_titles.join("; ")
+                ));
+            }
+            info!(closed = ?closed_titles, "Живая повестка: закрыты пункты");
+        }
+        Ok(())
     }
 
     pub fn notify_library_updated(&self, id: &str) {
@@ -1171,6 +1556,40 @@ impl RecorderManager {
         if let Ok(mut g) = self.live_last_seg_at.lock() {
             *g = None;
         }
+        if let Ok(mut g) = self.live_slides.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_slides_temp_dir.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.live_last_slide_hash.lock() {
+            *g = None;
+        }
+        if let Ok(mut g) = self.live_briefings.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_briefed_speakers.lock() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.live_agenda_seen.lock() {
+            *g = 0;
+        }
+        // Если пользователь набил повестку до старта записи — сразу сохраним её в папку встречи
+        if let Some(ref dir) = session_folder {
+            let pre_agenda = self.live_agenda();
+            if !pre_agenda.is_empty() {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&pre_agenda) {
+                    let _ = write_atomic(&dir.join("agenda.json"), &bytes);
+                }
+            }
+        }
+        let default_auto_slides = self
+            .settings
+            .read()
+            .map(|s| s.recording.auto_slides)
+            .unwrap_or(false);
+        self.live_auto_slides
+            .store(default_auto_slides, Ordering::SeqCst);
         if let Ok(mut g) = self.live_chat_mem.lock() {
             if let Some(ref dir) = session_folder {
                 for entry in g.iter() {
@@ -1192,6 +1611,8 @@ impl RecorderManager {
 
         self.live_yolo.store(false, Ordering::SeqCst);
         self.emit_event("live:yolo_updated", &false);
+        self.emit_event("live:auto_slides_updated", &default_auto_slides);
+        self.emit_event("live:briefing_updated", &Vec::<SpeakerBriefing>::new());
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
         self.sync_tray();
@@ -1220,6 +1641,10 @@ impl RecorderManager {
         let notes_slot = Arc::clone(&self.live_notes);
         let last_seg_at_slot = Arc::clone(&self.live_last_seg_at);
         let app_slot = Arc::clone(&self.app);
+        let store_slot = Arc::clone(&self.store);
+        let briefings_slot = Arc::clone(&self.live_briefings);
+        let briefed_slot = Arc::clone(&self.live_briefed_speakers);
+        let owner_for_brief = owner_name.clone();
         let hotwords_raw = crate::system::read_hotwords(&self.paths);
         let replacements = crate::system::read_replacements(&self.paths);
 
@@ -1295,6 +1720,16 @@ impl RecorderManager {
                     } else {
                         "Собеседник".into()
                     };
+                    maybe_trigger_speaker_briefing(
+                        &speaker,
+                        sys_offset,
+                        &owner_for_brief,
+                        &store_slot,
+                        &briefings_slot,
+                        &briefed_slot,
+                        &notes_slot,
+                        &app_slot,
+                    );
                     for raw in raws {
                         let mut text = raw.text;
                         if !replacements.is_empty() {
@@ -1392,6 +1827,19 @@ impl RecorderManager {
                             }
                         }
                     }
+                    let relabel_at_s = fresh.last().map(|s| s.start).unwrap_or(0.0);
+                    for (_, new_name) in &relabels {
+                        maybe_trigger_speaker_briefing(
+                            new_name,
+                            relabel_at_s,
+                            &owner_for_brief,
+                            &store_slot,
+                            &briefings_slot,
+                            &briefed_slot,
+                            &notes_slot,
+                            &app_slot,
+                        );
+                    }
                 }
 
                 if fresh.is_empty() {
@@ -1449,6 +1897,34 @@ impl RecorderManager {
             }
             mem.clear();
         }
+        // Переносим слайды из временной папки в постоянную папку записи
+        if let Ok(mut tmp_slot) = self.live_slides_temp_dir.lock() {
+            if let Some(tmp_dir) = tmp_slot.take() {
+                let target_slides = folder.join("slides");
+                if std::fs::create_dir_all(&target_slides).is_ok() {
+                    if let Ok(entries) = std::fs::read_dir(&tmp_dir) {
+                        for entry in entries.flatten() {
+                            let src = entry.path();
+                            if src.is_file() {
+                                if let Some(fname) = src.file_name() {
+                                    let dst = target_slides.join(fname);
+                                    if std::fs::rename(&src, &dst).is_err() {
+                                        let _ = std::fs::copy(&src, &dst);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+            }
+        }
+        let agenda = self.live_agenda();
+        if !agenda.is_empty() {
+            if let Ok(bytes) = serde_json::to_vec_pretty(&agenda) {
+                let _ = write_atomic(&folder.join("agenda.json"), &bytes);
+            }
+        }
         let snap = self.snapshot();
         self.emit_event("recording:state", &snap);
         self.emit_event("live:chat_updated", &true);
@@ -1481,8 +1957,25 @@ impl RecorderManager {
         };
 
         let finished = session.stop(discard).map_err(|e| e.to_string())?;
+        if !finished.discarded {
+            let agenda = self.live_agenda();
+            if !agenda.is_empty() {
+                if let Ok(bytes) = serde_json::to_vec_pretty(&agenda) {
+                    let _ = write_atomic(&finished.folder.join("agenda.json"), &bytes);
+                }
+            }
+        }
+        if let Ok(mut g) = self.live_agenda.lock() {
+            g.clear();
+        }
+        if let Ok(mut tmp_slot) = self.live_slides_temp_dir.lock() {
+            if let Some(tmp_dir) = tmp_slot.take() {
+                let _ = std::fs::remove_dir_all(tmp_dir);
+            }
+        }
         self.live_yolo.store(false, Ordering::SeqCst);
         self.emit_event("live:yolo_updated", &false);
+        self.emit_event("live:agenda_updated", &Vec::<AgendaItem>::new());
         self.emit_event("recording:state", &RecordingSnapshot::default());
         self.sync_tray();
 
@@ -1803,6 +2296,74 @@ fn find_adaptive_cut(samples: &[f32]) -> Option<usize> {
     }
 
     None
+}
+
+/// Мгновенный «Брифинг по голосу»: если в живой расшифровке впервые опознан знакомый спикер
+/// из базы голосов, собираем последние встречи и открытые задачи из SQLite (< 2 мс),
+/// отправляем в UI (`live:briefing_updated`) и кладём краткую выжимку в заметки живого ассистента.
+#[allow(clippy::too_many_arguments)]
+fn maybe_trigger_speaker_briefing(
+    speaker_name: &str,
+    detected_at_s: f64,
+    owner_name: &str,
+    store: &Arc<Store>,
+    briefings_slot: &Arc<Mutex<Vec<SpeakerBriefing>>>,
+    briefed_slot: &Arc<Mutex<HashSet<String>>>,
+    notes_slot: &Arc<Mutex<Vec<String>>>,
+    app_slot: &Arc<Mutex<Option<AppHandle>>>,
+) {
+    let trimmed = speaker_name.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("вы")
+        || (!owner_name.trim().is_empty() && trimmed.eq_ignore_ascii_case(owner_name.trim()))
+        || trimmed.starts_with("Собеседник")
+        || trimmed.starts_with("Спикер")
+        || trimmed.starts_with("Неизвестный")
+        || trimmed.starts_with("Speaker")
+    {
+        return;
+    }
+
+    let key = trimmed.to_lowercase();
+    let is_new = briefed_slot
+        .lock()
+        .map(|mut set| set.insert(key))
+        .unwrap_or(false);
+    if !is_new {
+        return;
+    }
+
+    let Ok(Some(briefing)) = store.build_speaker_briefing(trimmed, detected_at_s) else {
+        return;
+    };
+
+    let mut note = format!("Узнан по голосу: {}", briefing.speaker);
+    if let Some(ref role) = briefing.role {
+        note.push_str(&format!(" ({role})"));
+    }
+    if let Some(last) = briefing.recent_meetings.first() {
+        note.push_str(&format!(" — последняя встреча «{}»", last.title));
+    }
+    if !briefing.open_tasks.is_empty() {
+        note.push_str(&format!(", открытых задач: {}", briefing.open_tasks.len()));
+    }
+    if let Ok(mut notes) = notes_slot.lock() {
+        notes.push(note);
+    }
+
+    let all = {
+        let Ok(mut list) = briefings_slot.lock() else {
+            return;
+        };
+        list.push(briefing);
+        list.clone()
+    };
+
+    if let Ok(g) = app_slot.lock() {
+        if let Some(ref app) = *g {
+            let _ = app.emit("live:briefing_updated", &all);
+        }
+    }
 }
 
 #[cfg(test)]

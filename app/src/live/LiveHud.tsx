@@ -4,6 +4,7 @@ import {
   Bell,
   BellOff,
   BookmarkCheck,
+  Camera,
   Check,
   CheckCircle2,
   CircleHelp,
@@ -55,6 +56,7 @@ import {
   type SlashSuggestion,
 } from "../lib/slash";
 import type {
+  AgendaItem,
   ChatEntry,
   ConsentRequestPayload,
   HarnessCommand,
@@ -63,8 +65,11 @@ import type {
   LiveToolCall,
   RecordingSnapshot,
   Settings,
+  SpeakerBriefing,
   ToolEventPayload,
 } from "../lib/types";
+import { LiveAgendaPanel } from "../features/card/LiveAgendaPanel";
+import { LiveBriefingStrip } from "../features/card/LiveBriefingStrip";
 
 const QUICK_CHIPS = [
   { label: "Суть сейчас", prompt: MEET_PROMPT_EXPANSIONS.summary },
@@ -73,7 +78,7 @@ const QUICK_CHIPS = [
   { label: "Что уточнить?", prompt: "Какой важный вопрос стоит задать прямо сейчас?" },
 ];
 
-type HudTab = "chat" | "transcript" | "summary";
+type HudTab = "chat" | "transcript" | "summary" | "agenda";
 
 const HUD_FEED_WIDTH_KEY = "meet.hud.feed.width";
 
@@ -99,11 +104,14 @@ export function LiveHud() {
   const [chat, setChat] = useState<ChatEntry[]>([]);
   const [mode, setMode] = useState<"pill" | "chat" | "wide">("chat");
   const [tab, setTab] = useState<HudTab>("chat");
-  const [wideRightTab, setWideRightTab] = useState<"chat" | "summary">("chat");
+  const [wideRightTab, setWideRightTab] = useState<"chat" | "summary" | "agenda">("chat");
   const [pinned, setPinned] = useState(true);
   const [dnd, setDnd] = useState(false);
   const [yolo, setYolo] = useState(false);
   const [yoloConfirmOpen, setYoloConfirmOpen] = useState(false);
+  const [briefings, setBriefings] = useState<SpeakerBriefing[]>([]);
+  const [agenda, setAgenda] = useState<AgendaItem[]>([]);
+  const [capturingSlide, setCapturingSlide] = useState(false);
   const [prefsOpen, setPrefsOpen] = useState(false);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -143,7 +151,15 @@ export function LiveHud() {
       document.documentElement.dataset.motion = s.ui.motion ? "on" : "off";
     };
 
+    let latestSettings: Settings | null = null;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onMqChange = () => {
+      if (latestSettings) applyTheme(latestSettings);
+    };
+    mq.addEventListener?.("change", onMqChange);
+
     api.getSettings().then((s) => {
+      latestSettings = s;
       setSettings(s);
       applyTheme(s);
     }).catch(() => {});
@@ -153,6 +169,9 @@ export function LiveHud() {
     api.getLiveChat().then(setChat).catch(() => {});
     api.getLiveSummary().then(setLiveSummary).catch(() => {});
     api.getLiveYolo().then(setYolo).catch(() => {});
+    api.getLiveDnd().then(setDnd).catch(() => {});
+    api.getLiveBriefings().then(setBriefings).catch(() => {});
+    api.getLiveAgenda().then(setAgenda).catch(() => {});
     api
       .listHarnessCommands(null)
       .then((res) => {
@@ -189,9 +208,20 @@ export function LiveHud() {
           setConsents([]);
           setProactiveThinking(false);
           setYolo(false);
+          setBriefings([]);
+          api.getLiveAgenda().then(setAgenda).catch(() => {});
         });
         const u4yolo = await listen<boolean>("live:yolo_updated", (e) => {
           setYolo(Boolean(e.payload));
+        });
+        const u4dnd = await listen<boolean>("live:dnd_updated", (e) => {
+          setDnd(Boolean(e.payload));
+        });
+        const u4brief = await listen<SpeakerBriefing[]>("live:briefing_updated", (e) => {
+          if (Array.isArray(e.payload)) setBriefings(e.payload);
+        });
+        const u4agenda = await listen<AgendaItem[]>("live:agenda_updated", (e) => {
+          if (Array.isArray(e.payload)) setAgenda(e.payload);
         });
         const u5 = await listen("live:chat_updated", () => {
           setStreamingText("");
@@ -255,6 +285,7 @@ export function LiveHud() {
           },
         );
         const u7 = await listen<Settings>("settings:updated", (e) => {
+          latestSettings = e.payload;
           setSettings(e.payload);
           applyTheme(e.payload);
           api
@@ -266,9 +297,9 @@ export function LiveHud() {
             .catch(() => {});
         });
         if (cancelled) {
-          u1(); u2(); u3(); u3rel(); u4(); u4yolo(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
+          u1(); u2(); u3(); u3rel(); u4(); u4yolo(); u4dnd(); u4brief(); u4agenda(); u5(); u5sum(); u5pro(); u6(); u6tool(); u6consent(); u7();
         } else {
-          unsubs.push(u1, u2, u3, u3rel, u4, u4yolo, u5, u5sum, u5pro, u6, u6tool, u6consent, u7);
+          unsubs.push(u1, u2, u3, u3rel, u4, u4yolo, u4dnd, u4brief, u4agenda, u5, u5sum, u5pro, u6, u6tool, u6consent, u7);
         }
       } catch {
         // вне Tauri
@@ -277,6 +308,7 @@ export function LiveHud() {
 
     return () => {
       cancelled = true;
+      mq.removeEventListener?.("change", onMqChange);
       unsubs.forEach((f) => f());
     };
   }, []);
@@ -516,11 +548,16 @@ export function LiveHud() {
       return;
     }
 
-    const meetExpansion = lower.startsWith("/")
-      ? MEET_PROMPT_EXPANSIONS[lower.slice(1)]
-      : undefined;
-    const prompt =
-      meetExpansion ?? (raw || "Посмотри приложенные файлы в контексте звонка.");
+    let prompt = raw || "Посмотри приложенные файлы в контексте звонка.";
+    if (raw.startsWith("/")) {
+      const cmd = raw.slice(1).split(/\s+/)[0]?.toLowerCase() ?? "";
+      const rest = raw.slice(1 + cmd.length).trim();
+      if (MEET_PROMPT_EXPANSIONS[cmd]) {
+        prompt = rest
+          ? `${MEET_PROMPT_EXPANSIONS[cmd]}\nДополнение пользователя: ${rest}`
+          : MEET_PROMPT_EXPANSIONS[cmd];
+      }
+    }
 
     setInput("");
     if (!override) setAttachments([]);
@@ -1027,6 +1064,7 @@ export function LiveHud() {
                   ["chat", "Чат", chat.length],
                   ["transcript", "Расшифровка", segments.length],
                   ["summary", "Сводка", 0],
+                  ["agenda", "Повестка", agenda.length],
                 ] as const
               ).map(([id, label, count]) => (
                 <button
@@ -1172,6 +1210,21 @@ export function LiveHud() {
           </button>
         )}
 
+        {/* Брифинг по голосу */}
+        {briefings.length > 0 && (
+          <div className="shrink-0 border-b border-separator/50 px-2.5 py-1.5">
+            <LiveBriefingStrip
+              briefings={briefings}
+              compact
+              onAskAboutSpeaker={(prompt) => {
+                setTab("chat");
+                setWideRightTab("chat");
+                send(prompt).catch(() => {});
+              }}
+            />
+          </div>
+        )}
+
         {/* Основная область */}
         <div
           ref={splitContainerRef}
@@ -1180,6 +1233,24 @@ export function LiveHud() {
           <div className="flex h-full min-h-0 w-full flex-col overflow-hidden @[540px]:flex-row">
           {/* Вкладка «Сводка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "summary" && renderSummaryBody()}
+
+          {/* Вкладка «Повестка» (в одноколоночном режиме) */}
+          {mode !== "wide" && tab === "agenda" && (
+            <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+              <LiveAgendaPanel
+                items={agenda}
+                compact
+                onSaveItems={(next) => {
+                  setAgenda(next);
+                  api.setLiveAgenda(next).then(setAgenda).catch(() => {});
+                }}
+                onToggleItem={(id, done) => {
+                  setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
+                  api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
+                }}
+              />
+            </div>
+          )}
 
           {/* Вкладка «Расшифровка» (в одноколоночном режиме) */}
           {mode !== "wide" && tab === "transcript" && (
@@ -1333,6 +1404,7 @@ export function LiveHud() {
                       [
                         ["chat", "Чат", chat.length],
                         ["summary", "Сводка", 0],
+                        ["agenda", "Повестка", agenda.length],
                       ] as const
                     ).map(([id, label, count]) => (
                       <button
@@ -1371,6 +1443,19 @@ export function LiveHud() {
 
               {mode === "wide" && wideRightTab === "summary" ? (
                 renderSummaryBody()
+              ) : mode === "wide" && wideRightTab === "agenda" ? (
+                <LiveAgendaPanel
+                  items={agenda}
+                  compact
+                  onSaveItems={(next) => {
+                    setAgenda(next);
+                    api.setLiveAgenda(next).then(setAgenda).catch(() => {});
+                  }}
+                  onToggleItem={(id, done) => {
+                    setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
+                    api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
+                  }}
+                />
               ) : (
                 <>
                   <div className="flex-1 space-y-2.5 overflow-y-auto px-3.5 py-3">
@@ -1406,11 +1491,27 @@ export function LiveHud() {
                         if (m.kind === "tool") {
                           return <StoredToolEntry key={m.id} entry={m} compact />;
                         }
+                        if (m.kind === "system") {
+                          return (
+                            <div
+                              key={m.id}
+                              className="rounded-xl border border-border/55 bg-surface-secondary/50 px-2.5 py-1.5 text-[11px] leading-snug text-muted"
+                            >
+                              {m.text}
+                            </div>
+                          );
+                        }
                         const isUser = m.kind === "user";
                         if (isUser) {
                           return (
                             <div key={m.id} className="flex justify-end">
                               <div className="max-w-[85%] rounded-2xl border border-border/60 bg-surface-secondary/85 px-3 py-2 text-xs leading-relaxed text-foreground">
+                                {m.via === "voice" && (
+                                  <div className="mb-1 inline-flex items-center gap-1 rounded-md bg-accent/12 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                                    <Mic className="h-2.5 w-2.5" />
+                                    Голосом
+                                  </div>
+                                )}
                                 <p className="whitespace-pre-wrap">{m.text}</p>
                               </div>
                             </div>
@@ -1667,6 +1768,42 @@ export function LiveHud() {
                           </Button>
                         </TooltipTrigger>
                         <TooltipContent side="top">Приложить файл к вопросу</TooltipContent>
+                      </Tooltip>
+                      <Tooltip>
+                        <TooltipTrigger asChild>
+                          <Button
+                            size="icon"
+                            variant="ghost"
+                            disabled={capturingSlide}
+                            aria-label="Снять экран для ассистента"
+                            onClick={async () => {
+                              if (capturingSlide) return;
+                              setCapturingSlide(true);
+                              setErr(null);
+                              try {
+                                const res = await api.captureLiveSlide(null);
+                                if (res.path) {
+                                  setAttachments((prev) =>
+                                    prev.includes(res.path) ? prev : [...prev, res.path],
+                                  );
+                                }
+                                inputRef.current?.focus();
+                              } catch (e) {
+                                setErr(String(e));
+                              } finally {
+                                setCapturingSlide(false);
+                              }
+                            }}
+                            className="h-8 w-8 shrink-0 rounded-xl text-muted hover:text-accent"
+                          >
+                            <Camera
+                              className={`h-3.5 w-3.5 ${capturingSlide ? "animate-pulse text-accent" : ""}`}
+                            />
+                          </Button>
+                        </TooltipTrigger>
+                        <TooltipContent side="top">
+                          Снять экран и прикрепить к вопросу
+                        </TooltipContent>
                       </Tooltip>
                       <textarea
                         ref={inputRef}

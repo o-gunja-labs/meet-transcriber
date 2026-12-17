@@ -113,8 +113,8 @@ fn extract_folder_date_time(folder: &Path) -> (String, Option<String>) {
     let date = name
         .split('_')
         .next()
-        .filter(|s| s.len() >= 10)
-        .map(|s| s[..10].to_string())
+        .filter(|s| s.chars().count() >= 10)
+        .map(|s| s.chars().take(10).collect::<String>())
         .unwrap_or_default();
     let time = name.split('_').nth(1).and_then(|part| {
         let hhmm = part.get(0..5)?;
@@ -185,7 +185,20 @@ pub fn build_hook_argv(
             prompt.push_str(&expanded_extra);
         }
     }
-    let safe_prompt = wt_safe(&prompt);
+    let prog_lower = Path::new(&template[0])
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&template[0])
+        .to_ascii_lowercase();
+    let needs_wt_escape = matches!(
+        prog_lower.as_str(),
+        "wt" | "wt.exe" | "powershell" | "powershell.exe" | "pwsh" | "pwsh.exe"
+    );
+    let safe_prompt = if needs_wt_escape {
+        wt_safe(&prompt)
+    } else {
+        prompt
+    };
 
     template
         .iter()
@@ -252,10 +265,34 @@ pub fn fire_hook(
     let (date_str, _) = extract_folder_date_time(folder);
     let api_url = format!("http://127.0.0.1:{}", settings.developer.http_api_port);
 
-    let mut cmd = Command::new(&argv[0]);
-    if argv.len() > 1 {
-        cmd.args(&argv[1..]);
-    }
+    let mut cmd = {
+        #[cfg(target_os = "windows")]
+        {
+            let lower = argv[0].to_ascii_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                let mut c = Command::new("cmd");
+                c.arg("/C").arg(&argv[0]);
+                if argv.len() > 1 {
+                    c.args(&argv[1..]);
+                }
+                c
+            } else {
+                let mut c = Command::new(&argv[0]);
+                if argv.len() > 1 {
+                    c.args(&argv[1..]);
+                }
+                c
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let mut c = Command::new(&argv[0]);
+            if argv.len() > 1 {
+                c.args(&argv[1..]);
+            }
+            c
+        }
+    };
     cmd.env("MEET_EVENT", event.as_str())
         .env("MEET_RECORDING_ID", recording_id)
         .env("MEET_RECORDING_FOLDER", folder.to_string_lossy().as_ref())

@@ -56,7 +56,24 @@ export function TrayPanel() {
       document.documentElement.dataset.motion = s.ui.motion ? "on" : "off";
     };
 
+    let latestSettings: Settings | null = null;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onMqChange = () => {
+      if (latestSettings) applyTheme(latestSettings);
+    };
+    mq.addEventListener?.("change", onMqChange);
+
+    const syncOnFocus = () => {
+      api.getRecordingStatus().then((snap) => {
+        wasActiveRef.current = snap.active;
+        setRec(snap);
+      }).catch(() => {});
+    };
+    window.addEventListener("focus", syncOnFocus);
+    document.addEventListener("visibilitychange", syncOnFocus);
+
     api.getSettings().then((s) => {
+      latestSettings = s;
       setSettings(s);
       applyTheme(s);
     }).catch(() => {});
@@ -87,9 +104,13 @@ export function TrayPanel() {
             loadLatest();
           }
         });
-        const u2 = await listen<RecordingSnapshot>("recording:levels", (e) => setRec(e.payload));
+        const u2 = await listen<RecordingSnapshot>("recording:levels", (e) => {
+          if (document.visibilityState === "hidden") return;
+          setRec(e.payload);
+        });
         const u3 = await listen<WatcherSnapshot>("watcher:state", (e) => setWatcher(e.payload));
         const u4 = await listen<Settings>("settings:updated", (e) => {
+          latestSettings = e.payload;
           setSettings(e.payload);
           applyTheme(e.payload);
         });
@@ -111,6 +132,9 @@ export function TrayPanel() {
 
     return () => {
       cancelled = true;
+      mq.removeEventListener?.("change", onMqChange);
+      window.removeEventListener("focus", syncOnFocus);
+      document.removeEventListener("visibilitychange", syncOnFocus);
       cleanups.forEach((f) => f());
     };
   }, []);
@@ -328,7 +352,9 @@ export function TrayPanel() {
               </div>
               <button
                 type="button"
-                onClick={() => run(() => api.showMainWindow(), true)}
+                onClick={() =>
+                  run(() => api.openRecordingInMainWindow(latestRec.id), true)
+                }
                 className="group flex w-full items-center gap-2.5 rounded-xl border border-border/60 bg-surface-secondary/50 px-2.5 py-2 text-left transition-colors hover:bg-surface-secondary"
               >
                 <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent/12 text-accent">

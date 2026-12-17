@@ -69,15 +69,17 @@ function pluralPeople(n: number): string {
   return "человек";
 }
 
+const VOICE_LAST_DATE_FMT = new Intl.DateTimeFormat("ru-RU", {
+  day: "numeric",
+  month: "short",
+  year: "numeric",
+});
+
 function formatLastDate(raw: string | null): string | null {
   if (!raw) return null;
   const d = new Date(raw);
   if (Number.isNaN(d.getTime())) return raw;
-  return new Intl.DateTimeFormat("ru-RU", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  }).format(d);
+  return VOICE_LAST_DATE_FMT.format(d);
 }
 
 /**
@@ -239,6 +241,8 @@ export function VoicesView({ isMac }: Props) {
         setSelectedName(vars.newName);
       }
       qc.invalidateQueries({ queryKey: ["voices"] });
+      qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
+      qc.invalidateQueries({ queryKey: ["recordings"] });
       showToast(`Профиль переименован в «${vars.newName}»`, "success");
     },
     onError: (err) => setCardError(String(err)),
@@ -262,6 +266,8 @@ export function VoicesView({ isMac }: Props) {
       setMergeConfirm(null);
       setSelectedName(vars.to);
       qc.invalidateQueries({ queryKey: ["voices"] });
+      qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
+      qc.invalidateQueries({ queryKey: ["recordings"] });
       showToast(`Голоса «${vars.from}» и «${vars.to}» объединены`, "success");
     },
     onError: (err) => {

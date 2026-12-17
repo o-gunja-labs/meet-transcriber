@@ -73,6 +73,7 @@ const MOCK_SETTINGS: Settings = {
     skip_bluetooth_mic: true,
     opus_bitrate_kbps: 64,
     auto_stop_silence_minutes: 15,
+    auto_slides: false,
   },
   auto_record: {
     enabled: false,

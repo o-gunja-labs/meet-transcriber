@@ -20,7 +20,7 @@ use meet_llm::{
     ask_assistant_interactive as llm_ask_assistant_interactive,
     clear_chat as llm_clear_chat, detect_providers, generate_analysis as llm_generate_analysis,
     generate_summary as llm_generate_summary, generate_title as llm_generate_title,
-    improve_transcript as llm_improve_transcript, list_provider_models,
+    list_provider_models,
     preview_improve_transcript as llm_preview_improve_transcript, AssistantStreamEvent,
     ConsentPrompt, ImproveEdit, LlmConfig, ModelOption, ProviderInfo,
 };
@@ -550,8 +550,19 @@ pub async fn improve_transcript(
     let rec_id = id.clone();
     let edited = tokio::task::spawn_blocking(move || {
         let gloss = meet_llm::load_lexicon_for_llm(&data_dir);
-        let out = llm_improve_transcript(&folder, &cfg, gloss.as_deref())
+        let edits = llm_preview_improve_transcript(&folder, &cfg, gloss.as_deref(), "terms")
             .map_err(|e| e.to_string())?;
+        let pairs: Vec<(usize, String)> = edits.into_iter().map(|e| (e.index, e.new_text)).collect();
+        let indices: Vec<usize> = pairs.iter().map(|(idx, _)| *idx).collect();
+        let out = llm_apply_improve_edits(&folder, &pairs).map_err(|e| e.to_string())?;
+        if out > 0 {
+            meet_store::speakers::invalidate_words_for_indices(&folder, &indices);
+            if let Ok(raw) = std::fs::read_to_string(folder.join("transcript.json")) {
+                if let Ok(tr) = serde_json::from_str::<meet_core::Transcript>(&raw) {
+                    meet_store::speakers::sync_transcript_markdown(&folder, &tr.segments);
+                }
+            }
+        }
         let _ = store.reindex_id(&rec_id);
         Ok::<usize, String>(out)
     })
@@ -741,6 +752,24 @@ pub fn undo_speaker_edit(
 }
 
 #[tauri::command]
+pub fn relabel_recording_segments(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    indices: Vec<usize>,
+    new_speaker: String,
+) -> Result<usize, String> {
+    let n = state
+        .store
+        .relabel_recording_segments(&id, &indices, &new_speaker)
+        .map_err(|e| e.to_string())?;
+    if n > 0 {
+        let _ = app.emit("library:updated", &id);
+    }
+    Ok(n)
+}
+
+#[tauri::command]
 pub fn edit_segment_text(
     app: AppHandle,
     state: State<'_, AppState>,
@@ -865,6 +894,40 @@ pub async fn show_main_window(app: AppHandle) {
 }
 
 #[tauri::command]
+pub async fn open_recording_in_main_window(app: AppHandle, recording_id: String) {
+    windows::hide_tray_panel(&app);
+    windows::show_main_window(&app);
+    let _ = app.emit("nav:recording", &recording_id);
+}
+
+#[tauri::command]
+pub async fn save_text_file(
+    app: AppHandle,
+    default_name: String,
+    content: String,
+) -> Result<bool, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog()
+        .file()
+        .set_title("Сохранить файл")
+        .set_file_name(&default_name)
+        .save_file(move |p| {
+            let _ = tx.send(p);
+        });
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(false);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "Не удалось определить путь для сохранения".to_string())?;
+    tokio::task::spawn_blocking(move || std::fs::write(&path, content.as_bytes()))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| format!("Не удалось записать файл: {e}"))?;
+    Ok(true)
+}
+
+#[tauri::command]
 pub async fn hide_tray_panel(app: AppHandle) {
     windows::hide_tray_panel(&app);
 }
@@ -902,6 +965,11 @@ pub fn list_harness_commands(
             s.knowledge_dir()
         });
     meet_llm::discover_harness_commands(&provider, cwd.as_deref())
+}
+
+#[tauri::command]
+pub fn get_live_dnd(state: State<'_, AppState>) -> bool {
+    state.recorder.live_dnd()
 }
 
 #[tauri::command]
@@ -1464,7 +1532,16 @@ pub async fn apply_improve_edits(
     let rec_id = id.clone();
     let pairs: Vec<(usize, String)> = edits.into_iter().map(|e| (e.index, e.new_text)).collect();
     let applied = tokio::task::spawn_blocking(move || {
+        let indices: Vec<usize> = pairs.iter().map(|(idx, _)| *idx).collect();
         let out = llm_apply_improve_edits(&folder, &pairs).map_err(|e| e.to_string())?;
+        if out > 0 {
+            meet_store::speakers::invalidate_words_for_indices(&folder, &indices);
+            if let Ok(raw) = std::fs::read_to_string(folder.join("transcript.json")) {
+                if let Ok(tr) = serde_json::from_str::<meet_core::Transcript>(&raw) {
+                    meet_store::speakers::sync_transcript_markdown(&folder, &tr.segments);
+                }
+            }
+        }
         let _ = store.reindex_id(&rec_id);
         Ok::<usize, String>(out)
     })
@@ -1776,6 +1853,188 @@ pub fn pty_kill(state: State<'_, AppState>, session_id: String) {
     state.pty.kill(&session_id);
 }
 
+// ── Сквозной трекер обещаний и задач ──────────────────────────────────────
+
+#[tauri::command]
+pub fn list_action_items(
+    state: State<'_, AppState>,
+    filter: Option<meet_core::ActionItemsFilter>,
+) -> Result<Vec<meet_core::ActionItem>, String> {
+    let mut f = filter.unwrap_or_default();
+    if f.owner_name.is_none() {
+        let owner = state.settings.read().unwrap().asr.owner_name.clone();
+        if !owner.trim().is_empty() {
+            f.owner_name = Some(owner);
+        }
+    }
+    state.store.list_action_items(&f).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn set_action_item_status(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    status: String,
+) -> Result<(), String> {
+    state
+        .store
+        .set_action_item_status(&id, &status)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tasks:updated", &id);
+    Ok(())
+}
+
+#[tauri::command]
+pub fn add_manual_action_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    who: String,
+    what: String,
+    due: Option<String>,
+    recording_id: Option<String>,
+    group_id: Option<String>,
+) -> Result<meet_core::ActionItem, String> {
+    let item = state
+        .store
+        .add_manual_action_item(who, what, due, recording_id, group_id)
+        .map_err(|e| e.to_string())?;
+    let _ = app.emit("tasks:updated", &item.id);
+    Ok(item)
+}
+
+#[tauri::command]
+pub fn delete_manual_action_item(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, String> {
+    let ok = state
+        .store
+        .delete_manual_action_item(&id)
+        .map_err(|e| e.to_string())?;
+    if ok {
+        let _ = app.emit("tasks:updated", &id);
+    }
+    Ok(ok)
+}
+
+// ── Брифинг по голосу ─────────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_live_briefings(state: State<'_, AppState>) -> Vec<meet_core::SpeakerBriefing> {
+    state.recorder.live_briefings()
+}
+
+#[tauri::command]
+pub fn get_speaker_briefing(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Option<meet_core::SpeakerBriefing>, String> {
+    state
+        .store
+        .build_speaker_briefing(&name, 0.0)
+        .map_err(|e| e.to_string())
+}
+
+// ── Зрение ассистента и автослайды экрана ─────────────────────────────────
+
+#[derive(serde::Serialize)]
+pub struct CapturedSlideResponse {
+    pub slide: meet_core::SlideCapture,
+    pub path: String,
+}
+
+#[tauri::command]
+pub async fn capture_live_slide(
+    state: State<'_, AppState>,
+    caption: Option<String>,
+) -> Result<CapturedSlideResponse, String> {
+    let rec = state.recorder.clone();
+    tokio::task::spawn_blocking(move || {
+        let (slide, path) = rec.capture_live_slide(true, caption)?;
+        Ok(CapturedSlideResponse {
+            slide,
+            path: path.to_string_lossy().into_owned(),
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub fn get_live_slides(state: State<'_, AppState>) -> Vec<meet_core::SlideCapture> {
+    state.recorder.live_slides()
+}
+
+#[tauri::command]
+pub fn get_live_auto_slides(state: State<'_, AppState>) -> bool {
+    state.recorder.live_auto_slides()
+}
+
+#[tauri::command]
+pub fn set_live_auto_slides(state: State<'_, AppState>, on: bool) -> bool {
+    state.recorder.set_live_auto_slides(on)
+}
+
+#[tauri::command]
+pub fn get_recording_slides(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<Vec<meet_core::SlideCapture>, String> {
+    state
+        .store
+        .list_recording_slides(&recording_id)
+        .map_err(|e| e.to_string())
+}
+
+// ── Живая повестка встречи ────────────────────────────────────────────────
+
+#[tauri::command]
+pub fn get_live_agenda(state: State<'_, AppState>) -> Vec<meet_core::AgendaItem> {
+    state.recorder.live_agenda()
+}
+
+#[tauri::command]
+pub fn set_live_agenda(
+    state: State<'_, AppState>,
+    items: Vec<meet_core::AgendaItem>,
+) -> Result<Vec<meet_core::AgendaItem>, String> {
+    state.recorder.set_live_agenda(items)
+}
+
+#[tauri::command]
+pub fn toggle_live_agenda_item(
+    state: State<'_, AppState>,
+    id: String,
+    done: bool,
+) -> Result<Vec<meet_core::AgendaItem>, String> {
+    state.recorder.toggle_live_agenda_item(&id, done)
+}
+
+#[tauri::command]
+pub fn get_recording_agenda(
+    state: State<'_, AppState>,
+    recording_id: String,
+) -> Result<Vec<meet_core::AgendaItem>, String> {
+    state
+        .store
+        .get_recording_agenda(&recording_id)
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn save_recording_agenda(
+    state: State<'_, AppState>,
+    recording_id: String,
+    items: Vec<meet_core::AgendaItem>,
+) -> Result<(), String> {
+    state
+        .store
+        .save_recording_agenda(&recording_id, &items)
+        .map_err(|e| e.to_string())
+}
+
 fn launch_terminal_at(dir: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
@@ -1795,9 +2054,10 @@ fn launch_terminal_at(dir: &Path) -> Result<(), String> {
             .spawn()
             .is_err()
         {
+            let escaped_dir = dir.display().to_string().replace('\'', "''");
             Command::new("cmd")
                 .args(["/C", "start", "powershell", "-NoExit", "-Command"])
-                .arg(format!("Set-Location -LiteralPath '{}'", dir.display()))
+                .arg(format!("Set-Location -LiteralPath '{escaped_dir}'"))
                 .spawn()
                 .map_err(|e| format!("Не удалось открыть терминал: {e}"))?;
         }

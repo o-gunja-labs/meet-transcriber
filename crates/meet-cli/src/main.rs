@@ -10,8 +10,8 @@ use meet_audio::{check_permissions, list_devices, RecordingConfig, RecordingSess
 use meet_core::paths::write_atomic;
 use meet_core::{AppPaths, LibraryQuery, Settings, Transcript};
 use meet_llm::{
-    ask_assistant, detect_providers, generate_analysis, generate_summary, generate_title,
-    improve_transcript, load_lexicon_for_llm, preview_improve_transcript, LlmConfig,
+    apply_improve_edits, ask_assistant, detect_providers, generate_analysis, generate_summary,
+    generate_title, load_lexicon_for_llm, preview_improve_transcript, LlmConfig,
 };
 use meet_ml::models::{MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34};
 use meet_ml::{MlEngine, TranscribeOptions};
@@ -27,7 +27,7 @@ fn print_help() {
         "Meet CLI v{}\n\n\
          Использование: meet <команда> [аргументы]\n\n\
          Расшифровка и библиотека:\n\
-         \x20 transcribe <папка|файл> [--speakers N] [--hotwords \"a, b\"] [--no-hotwords] [--no-diarize] [--no-mic-speakers] [--provider cpu|coreml|cuda] [--json]\n\
+         \x20 transcribe <папка|файл> [--preset <id>] [--speakers N] [--hotwords \"a, b\"] [--no-hotwords] [--no-diarize] [--no-mic-speakers] [--provider cpu|coreml|cuda] [--json]\n\
          \x20 import <аудиофайл> [--no-transcribe] [--speakers N] [--hotwords \"...\"] [--json]\n\
          \x20 export <папка|id> [--format md|txt|srt] [--out <файл>] [--json]\n\
          \x20 enroll <папка|id> \"Спикер 1=Имя\" [...] [--no-remember] [--json]\n\
@@ -60,6 +60,51 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+/// Регистронезависимая (и ё/е-независимая) замена фразы с сохранением границ слов.
+fn replace_ci_word(text: &str, find: &str, replace: &str) -> String {
+    let fold = |s: &str| s.to_lowercase().replace('ё', "е");
+    let needle = fold(find);
+    if needle.is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let needle_chars: Vec<char> = needle.chars().collect();
+    let nlen = needle_chars.len();
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let starts_word = needle_chars.first().is_some_and(|c| is_word(*c));
+    let ends_word = needle_chars.last().is_some_and(|c| is_word(*c));
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let mut matched = false;
+        if i + nlen <= chars.len() {
+            let mut eq = true;
+            for j in 0..nlen {
+                let ch: char = chars[i + j].to_lowercase().next().unwrap_or(chars[i + j]);
+                let ch = if ch == 'ё' { 'е' } else { ch };
+                if ch != needle_chars[j] {
+                    eq = false;
+                    break;
+                }
+            }
+            if eq {
+                let left_ok = !starts_word || i == 0 || !is_word(chars[i - 1]);
+                let right_ok = !ends_word || i + nlen == chars.len() || !is_word(chars[i + nlen]);
+                if left_ok && right_ok {
+                    out.push_str(replace);
+                    i += nlen;
+                    matched = true;
+                }
+            }
+        }
+        if !matched {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 /// Разрешить аргумент команды (ID записи или путь к папке) в `(id, PathBuf)`.
@@ -392,16 +437,19 @@ fn main() -> Result<()> {
             let mut tr: Transcript = serde_json::from_str(&raw)?;
             write_atomic(&folder.join("transcript.json.bak"), raw.as_bytes())?;
 
-            let mut changed = 0usize;
-            for seg in &mut tr.segments {
-                if seg.text.contains(wrong.as_str()) {
-                    seg.text = seg.text.replace(wrong.as_str(), right.as_str());
-                    changed += 1;
+            let mut changed_indices = Vec::new();
+            for (idx, seg) in tr.segments.iter_mut().enumerate() {
+                let replaced = replace_ci_word(&seg.text, wrong.as_str(), right.as_str());
+                if replaced != seg.text {
+                    seg.text = replaced;
+                    changed_indices.push(idx);
                 }
             }
+            let changed = changed_indices.len();
             if changed > 0 {
                 let bytes = serde_json::to_vec_pretty(&tr)?;
                 write_atomic(&tr_path, &bytes)?;
+                meet_store::speakers::invalidate_words_for_indices(&folder, &changed_indices);
                 meet_store::speakers::sync_transcript_markdown(&folder, &tr.segments);
                 let _ = store.reindex_id(&id);
             }
@@ -523,13 +571,34 @@ fn main() -> Result<()> {
             let cfg = llm_config_with_override(&settings, &args);
             let glossary = load_lexicon_for_llm(&paths.data_dir);
             let scope = if has_flag(&args, "--all") { "all" } else { "terms" };
-            if has_flag(&args, "--dry-run") {
-                let edits = preview_improve_transcript(&folder, &cfg, glossary.as_deref(), scope)?;
-                println!("{}", serde_json::to_string_pretty(&edits)?);
+            let apply = has_flag(&args, "--apply") && !has_flag(&args, "--dry-run");
+            let edits = preview_improve_transcript(&folder, &cfg, glossary.as_deref(), scope)?;
+            if apply {
+                let pairs: Vec<(usize, String)> =
+                    edits.iter().map(|e| (e.index, e.new_text.clone())).collect();
+                let indices: Vec<usize> = pairs.iter().map(|(idx, _)| *idx).collect();
+                let edited = apply_improve_edits(&folder, &pairs)?;
+                if edited > 0 {
+                    meet_store::speakers::invalidate_words_for_indices(&folder, &indices);
+                    if let Ok(raw) = std::fs::read_to_string(folder.join("transcript.json")) {
+                        if let Ok(tr) = serde_json::from_str::<Transcript>(&raw) {
+                            meet_store::speakers::sync_transcript_markdown(&folder, &tr.segments);
+                        }
+                    }
+                    let _ = store.reindex_id(&id);
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "ok": true,
+                        "id": id,
+                        "applied": true,
+                        "scope": scope,
+                        "edited_segments": edited,
+                    }))?
+                );
             } else {
-                let edited = improve_transcript(&folder, &cfg, glossary.as_deref())?;
-                let _ = store.reindex_id(&id);
-                println!("{}", json!({ "ok": true, "id": id, "edited_segments": edited }));
+                println!("{}", serde_json::to_string_pretty(&edits)?);
             }
         }
         Some("ask") | Some("assist") => {
@@ -644,7 +713,7 @@ fn run_transcribe_folder(
     let hotwords = load_hotwords_for_cli(paths, args);
     let num_speakers = flag_value(args, "--speakers").and_then(|v| v.parse::<i32>().ok());
     let opts = TranscribeOptions {
-        preset: settings.asr.preset.clone(),
+        preset: flag_value(args, "--preset").unwrap_or_else(|| settings.asr.preset.clone()),
         language: settings.asr.language.clone(),
         owner_name: settings.asr.owner_name.clone(),
         voice_threshold: settings.asr.voice_threshold,

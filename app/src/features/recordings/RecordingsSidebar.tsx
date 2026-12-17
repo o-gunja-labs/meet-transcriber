@@ -27,6 +27,8 @@ import {
 } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { MeetRingMark } from "../../components/MeetRingMark";
+import { RecordingElapsed } from "../../components/RecordingLiveTelemetry";
+import { SafeSnippet } from "../../components/SafeSnippet";
 import { Checkbox } from "../../components/ui/checkbox";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import {
@@ -44,7 +46,6 @@ import {
   CATEGORY_LABELS,
   categoryLabel,
   formatDateTime,
-  formatDuration,
   formatShortDuration,
   speakerBadgeClass,
 } from "../../lib/format";
@@ -196,7 +197,19 @@ export function RecordingsSidebar({
   const activeRecording = useRecordingStore((s) => s.recording);
 
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [searchDraft, setSearchDraft] = useState(searchQuery);
   const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    setSearchDraft(searchQuery);
+  }, [searchQuery]);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      if (searchDraft !== searchQuery) setSearchQuery(searchDraft);
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [searchDraft, searchQuery, setSearchQuery]);
   const [sidebarWidth, setSidebarWidth] = useState<number>(loadInitialWidth);
   const [resizing, setResizing] = useState(false);
   const [selectMode, setSelectMode] = useState(false);
@@ -272,17 +285,61 @@ export function RecordingsSidebar({
       for (const id of ids) {
         await api.deleteRecording(id);
       }
+      return ids;
+    },
+    onSuccess: (deletedIds) => {
+      setSelectMode(false);
+      setCheckedIds([]);
+      if (selectedId && deletedIds.includes(selectedId)) {
+        selectRecording(null);
+      }
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
+      qc.invalidateQueries({ queryKey: ["action-items"] });
+      qc.invalidateQueries({ queryKey: ["bootstrap"] });
+      showToast(`Удалено встреч: ${deletedIds.length}`, "success");
+    },
+    onError: (err) => {
+      showToast(`Ошибка при удалении: ${String(err)}`, "error");
+    },
+  });
+
+  const batchGroupMut = useMutation({
+    mutationFn: async ({ ids, groupId }: { ids: string[]; groupId: string | null }) => {
+      for (const id of ids) {
+        await api.setRecordingGroup(id, groupId);
+      }
       return ids.length;
     },
     onSuccess: (count) => {
       setSelectMode(false);
       setCheckedIds([]);
       qc.invalidateQueries({ queryKey: ["recordings"] });
-      qc.invalidateQueries({ queryKey: ["bootstrap"] });
-      showToast(`Удалено встреч: ${count}`, "success");
+      qc.invalidateQueries({ queryKey: ["action-items"] });
+      showToast(`Обновлена группа для встреч: ${count}`, "success");
     },
     onError: (err) => {
-      showToast(`Ошибка при удалении: ${String(err)}`, "error");
+      showToast(`Не удалось сменить группу: ${String(err)}`, "error");
+    },
+  });
+
+  const batchExportKbMut = useMutation({
+    mutationFn: async (ids: string[]) => {
+      let ok = 0;
+      for (const id of ids) {
+        await api.exportToKb(id, false);
+        ok++;
+      }
+      return ok;
+    },
+    onSuccess: (count) => {
+      setSelectMode(false);
+      setCheckedIds([]);
+      qc.invalidateQueries({ queryKey: ["recordings"] });
+      showToast(`Выгружено в базу знаний: ${count}`, "success");
+    },
+    onError: (err) => {
+      showToast(`Ошибка выгрузки в базу знаний: ${String(err)}`, "error");
     },
   });
 
@@ -410,17 +467,20 @@ export function RecordingsSidebar({
     }
   };
 
-  // Перетаскивание правой границы списка встреч (PaneResizer) без переподписки на каждый пиксель
+  // Перетаскивание правой границы списка встреч без 60 Гц ререндеров списка
   useEffect(() => {
     if (!resizing) return;
     const onMove = (e: MouseEvent) => {
       const left = sidebarRef.current?.getBoundingClientRect().left ?? 58;
       const next = Math.min(460, Math.max(240, Math.round(e.clientX - left)));
       sidebarWidthRef.current = next;
-      setSidebarWidth(next);
+      if (sidebarRef.current) {
+        sidebarRef.current.style.width = `${next}px`;
+      }
     };
     const onUp = () => {
       setResizing(false);
+      setSidebarWidth(sidebarWidthRef.current);
       try {
         localStorage.setItem(SIDEBAR_WIDTH_KEY, String(sidebarWidthRef.current));
       } catch {
@@ -435,11 +495,11 @@ export function RecordingsSidebar({
     };
   }, [resizing]);
 
-  // Нативный Drag & Drop аудиофайлов из Finder / Проводника (Tauri 2)
+  // Нативный Drag & Drop аудио- и видеофайлов из Finder / Проводника (Tauri 2)
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    const supported = /\.(opus|wav|mp3|m4a|ogg|flac|webm)$/i;
+    const supported = /\.(opus|wav|mp3|m4a|ogg|flac|webm|mp4|mov|mkv)$/i;
 
     const attach = async () => {
       try {
@@ -557,14 +617,19 @@ export function RecordingsSidebar({
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (recordings.length === 0) return;
 
-      if (e.key === "ArrowDown" || e.key === "j") {
+      // Стрелки переключают встречи только когда фокус внутри самого сайдбара (J/K принадлежат плееру!)
+      const inSidebar =
+        e.target instanceof Node && Boolean(sidebarRef.current?.contains(e.target));
+      if (!inSidebar) return;
+
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         const cur = recordings.findIndex((r) => r.id === selectedId);
         const next = cur < recordings.length - 1 ? cur + 1 : 0;
         const nextId = recordings[next].id;
         selectRecording(nextId);
         scrollToRecording(nextId);
-      } else if (e.key === "ArrowUp" || e.key === "k") {
+      } else if (e.key === "ArrowUp") {
         e.preventDefault();
         const cur = recordings.findIndex((r) => r.id === selectedId);
         const prev = cur > 0 ? cur - 1 : recordings.length - 1;
@@ -625,15 +690,26 @@ export function RecordingsSidebar({
   const allCollapsed =
     sectionKeys.length > 0 && sectionKeys.every((k) => Boolean(collapsedSections[k]));
 
+  const checkedSet = useMemo(() => new Set(checkedIds), [checkedIds]);
+  const categoryMap = useMemo(() => {
+    const m = new Map<string, string>();
+    for (const c of categories) m.set(c.id, c.label);
+    return m;
+  }, [categories]);
+  const groupMap = useMemo(() => {
+    const m = new Map<string, GroupDef>();
+    for (const g of groups) m.set(g.id, g);
+    return m;
+  }, [groups]);
+
   const catLabel = (id: string | null) => {
     if (!id) return null;
-    const custom = categories.find((c) => c.id === id);
-    return custom ? custom.label : categoryLabel(id);
+    return categoryMap.get(id) ?? categoryLabel(id);
   };
 
   const groupObj = (id: string | null) => {
     if (!id) return null;
-    return groups.find((g) => g.id === id) ?? null;
+    return groupMap.get(id) ?? null;
   };
 
   const handleSaveGroupDialog = (name: string, color: string) => {
@@ -843,15 +919,18 @@ export function RecordingsSidebar({
         <div className="flex items-center gap-2 rounded-xl bg-surface px-2.5 py-1.5 shadow-xs ring-1 ring-border/50 focus-within:ring-2 focus-within:ring-accent/60">
           <Search className="h-3.5 w-3.5 shrink-0 text-muted" />
           <input
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            value={searchDraft}
+            onChange={(e) => setSearchDraft(e.target.value)}
             placeholder="Поиск по встречам и тексту…"
             className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted"
           />
-          {searchQuery ? (
+          {searchDraft ? (
             <button
               type="button"
-              onClick={() => setSearchQuery("")}
+              onClick={() => {
+                setSearchDraft("");
+                setSearchQuery("");
+              }}
               aria-label="Очистить поиск"
               className="text-muted hover:text-foreground"
             >
@@ -1209,9 +1288,7 @@ export function RecordingsSidebar({
                         ? `Звонок (${activeRecording.call_app})`
                         : "Идёт запись встречи")}
                   </span>
-                  <span className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-rose-600 dark:text-rose-400">
-                    {formatDuration(activeRecording.elapsed_s)}
-                  </span>
+                  <RecordingElapsed className="shrink-0 font-mono text-[11px] font-semibold tabular-nums text-rose-600 dark:text-rose-400" />
                 </div>
                 <div className="mt-0.5 flex items-center gap-1.5 text-[10.5px] text-muted">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500" />
@@ -1339,7 +1416,7 @@ export function RecordingsSidebar({
 
               const rec = row.rec;
               const active = rec.id === selectedId;
-              const isChecked = checkedIds.includes(rec.id);
+              const isChecked = checkedSet.has(rec.id);
               const isRenaming = renamingId === rec.id;
               const menuOpen = menuOpenId === rec.id;
               const cat = catLabel(rec.category_id);
@@ -1350,7 +1427,7 @@ export function RecordingsSidebar({
                 <div
                   key={`r-${rec.id}`}
                   data-rec-id={rec.id}
-                  className="pb-1"
+                  className="meet-cv-item pb-1"
                 >
                   <div className="group/row relative">
                     <div
@@ -1543,10 +1620,9 @@ export function RecordingsSidebar({
                       )}
 
                       {rec.snippet && (
-                        <p
-                          className="line-clamp-2 text-[11px] leading-relaxed text-muted"
-                          dangerouslySetInnerHTML={{ __html: rec.snippet }}
-                        />
+                        <p className="line-clamp-2 text-[11px] leading-relaxed text-muted">
+                          <SafeSnippet snippet={rec.snippet} />
+                        </p>
                       )}
                     </div>
 
@@ -1757,6 +1833,54 @@ export function RecordingsSidebar({
             Выбрано: {checkedIds.length}
           </span>
           <div className="flex items-center gap-1">
+            {groups.length > 0 && (
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    title="Назначить группу выбранным"
+                    aria-label="Назначить группу выбранным"
+                    disabled={checkedIds.length === 0 || batchGroupMut.isPending}
+                    className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                  >
+                    <FolderInput className="h-3.5 w-3.5" />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent side="top" align="end" className="w-44">
+                  <DropdownMenuLabel className="text-[11px]">Перенести в группу</DropdownMenuLabel>
+                  <DropdownMenuItem
+                    onSelect={() => batchGroupMut.mutate({ ids: checkedIds, groupId: null })}
+                  >
+                    Без группы
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  {groups.map((g) => (
+                    <DropdownMenuItem
+                      key={g.id}
+                      onSelect={() => batchGroupMut.mutate({ ids: checkedIds, groupId: g.id })}
+                    >
+                      <span
+                        className="mr-1.5 h-2 w-2 rounded-full"
+                        style={{ backgroundColor: g.color || "var(--accent)" }}
+                      />
+                      <span className="truncate">{g.name}</span>
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuContent>
+              </DropdownMenu>
+            )}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              title="Выгрузить выбранные в базу знаний"
+              aria-label="Выгрузить выбранные в базу знаний"
+              disabled={checkedIds.length === 0 || batchExportKbMut.isPending}
+              className="h-7 w-7 rounded-lg text-muted hover:text-accent"
+              onClick={() => batchExportKbMut.mutate(checkedIds)}
+            >
+              <BookOpen className="h-3.5 w-3.5" />
+            </Button>
             <Button
               size="sm"
               variant="default"

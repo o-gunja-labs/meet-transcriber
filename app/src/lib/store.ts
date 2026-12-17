@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from "react";
 import { create } from "zustand";
 
-export type AppSection = "recordings" | "voices" | "settings";
+export type AppSection = "recordings" | "tasks" | "voices" | "settings";
 export type CardTab = "transcript" | "summary" | "assistant" | "agent";
 export type TrackMode = "both" | "sys" | "mic";
 export type PeriodFilter = "all" | "today" | "7d" | "30d";
@@ -40,6 +40,7 @@ interface UiStore {
   transcriptSpeakerFilter: string | null;
   trackMode: TrackMode;
   settingsSection: SettingsSection;
+  pendingAssistantPrompt: string | null;
   toast: ToastNotice | null;
   setSection: (s: AppSection) => void;
   selectRecording: (id: string | null) => void;
@@ -58,6 +59,7 @@ interface UiStore {
   setTranscriptSpeakerFilter: (s: string | null) => void;
   setTrackMode: (m: TrackMode) => void;
   setSettingsSection: (s: SettingsSection) => void;
+  setPendingAssistantPrompt: (prompt: string | null) => void;
   showToast: (message: string, kind?: ToastNotice["kind"]) => void;
   clearToast: () => void;
 }
@@ -81,6 +83,7 @@ export const useUiStore = create<UiStore>((set) => ({
   transcriptSpeakerFilter: null,
   trackMode: "both",
   settingsSection: "general",
+  pendingAssistantPrompt: null,
   toast: null,
   setSection: (section) => set({ section }),
   selectRecording: (selectedId) =>
@@ -88,6 +91,8 @@ export const useUiStore = create<UiStore>((set) => ({
       selectedId,
       phraseTypeFilter: null,
       transcriptSpeakerFilter: null,
+      onlyImportant: false,
+      trackMode: "both",
     }),
   setSearchQuery: (searchQuery) => set({ searchQuery }),
   setCategoryFilter: (categoryFilter) => set({ categoryFilter }),
@@ -113,6 +118,8 @@ export const useUiStore = create<UiStore>((set) => ({
     set({ transcriptSpeakerFilter }),
   setTrackMode: (trackMode) => set({ trackMode }),
   setSettingsSection: (settingsSection) => set({ settingsSection }),
+  setPendingAssistantPrompt: (pendingAssistantPrompt) =>
+    set({ pendingAssistantPrompt }),
   showToast: (message, kind = "info") =>
     set({ toast: { id: ++toastSeq, kind, message } }),
   clearToast: () => set({ toast: null }),
@@ -121,7 +128,7 @@ export const useUiStore = create<UiStore>((set) => ({
 /** Внешний стор позиции плеера: обновляется ~10 раз/с без ререндера дерева App. */
 type Listener = () => void;
 let currentTime = 0;
-let seekTarget: number | null = null;
+let seekTarget: { recordingId: string | null; sec: number } | null = null;
 const listeners = new Set<Listener>();
 const seekListeners = new Set<(sec: number) => void>();
 
@@ -132,19 +139,36 @@ export const playClock = {
     currentTime = sec;
     listeners.forEach((fn) => fn());
   },
-  reset() {
+  reset(preservePendingForId?: string) {
     currentTime = 0;
-    seekTarget = null;
+    if (!preservePendingForId || seekTarget?.recordingId !== preservePendingForId) {
+      seekTarget = null;
+    }
     listeners.forEach((fn) => fn());
   },
   seek(sec: number) {
     currentTime = sec;
-    seekTarget = sec;
+    seekTarget = { recordingId: null, sec };
     listeners.forEach((fn) => fn());
     seekListeners.forEach((fn) => fn(sec));
   },
-  consumeSeek(): number | null {
-    const t = seekTarget;
+  /** Отложенный переход к таймкоду конкретной записи (подхватывается плеером после загрузки метаданных). */
+  seekFor(recordingId: string, sec: number) {
+    currentTime = sec;
+    seekTarget = { recordingId, sec };
+    listeners.forEach((fn) => fn());
+    seekListeners.forEach((fn) => fn(sec));
+  },
+  consumeSeek(recordingId?: string): number | null {
+    if (!seekTarget) return null;
+    if (
+      recordingId &&
+      seekTarget.recordingId !== null &&
+      seekTarget.recordingId !== recordingId
+    ) {
+      return null;
+    }
+    const t = seekTarget.sec;
     seekTarget = null;
     return t;
   },

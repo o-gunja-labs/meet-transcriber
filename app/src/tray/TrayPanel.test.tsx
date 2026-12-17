@@ -16,6 +16,7 @@ const mockApi = vi.hoisted(() => ({
   patchSettings: vi.fn(),
   openLiveHud: vi.fn(),
   showMainWindow: vi.fn(),
+  openRecordingInMainWindow: vi.fn(),
   hideTrayPanel: vi.fn(),
 }));
 

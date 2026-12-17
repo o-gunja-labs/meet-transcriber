@@ -62,35 +62,21 @@ export function LibraryHome({
     staleTime: 60_000,
   });
 
-  // Поддержка перетаскивания аудиофайла на пустой домашний экран (в Tauri webview)
+  // Перетаскивание обрабатывается единым слушателем в RecordingsSidebar (чтобы не дублировать импорт),
+  // здесь слушаем только визуальную подсветку зоны при пустой библиотеке.
   useEffect(() => {
     if (totalCount > 0) return;
     let unlisten: (() => void) | undefined;
     let cancelled = false;
-    const supported = /\.(opus|wav|mp3|m4a|ogg|flac|webm)$/i;
 
     const attach = async () => {
       try {
-        const fn = await getCurrentWebview().onDragDropEvent(async (event) => {
+        const fn = await getCurrentWebview().onDragDropEvent((event) => {
           const t = event.payload.type;
           if (t === "enter" || t === "over") {
             setDragging(true);
-          } else if (t === "leave") {
+          } else {
             setDragging(false);
-          } else if (t === "drop") {
-            setDragging(false);
-            const paths = event.payload.paths.filter((p) => supported.test(p));
-            for (const p of paths) {
-              try {
-                const imported = await trackActivity(
-                  { id: `import-${p}`, label: "Импортирую аудиофайл" },
-                  () => api.importAudioFile(p, true),
-                );
-                onSelectRecording(imported.id);
-              } catch (err) {
-                showToast(`Не удалось импортировать файл: ${String(err)}`, "error");
-              }
-            }
           }
         });
         if (cancelled) fn();
@@ -104,7 +90,7 @@ export function LibraryHome({
       cancelled = true;
       unlisten?.();
     };
-  }, [onSelectRecording, showToast, totalCount]);
+  }, [totalCount]);
 
   const latest = recordings[0] ?? null;
   const autoSummary = formatAutoRecordSummary(autoRecord);

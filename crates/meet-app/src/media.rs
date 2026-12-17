@@ -2,6 +2,7 @@
 //! точным декодированием Opus в 24 кГц WAV (для идеальной перемотки в WKWebView на macOS)
 //! и реальным сведением `sys + mic` для режима «Обе» без внешнего ffmpeg.
 
+use crate::recorder::RecorderManager;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{Request, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -44,6 +45,7 @@ fn cache_lock_for(path: &Path) -> Arc<Mutex<()>> {
 #[derive(Clone)]
 struct MediaState {
     store: Arc<Store>,
+    recorder: Arc<RecorderManager>,
     token: String,
     cache_dir: PathBuf,
 }
@@ -64,7 +66,10 @@ pub struct MediaServer {
     pub token: String,
 }
 
-pub async fn start_media_server(store: Arc<Store>) -> Result<MediaServer, std::io::Error> {
+pub async fn start_media_server(
+    store: Arc<Store>,
+    recorder: Arc<RecorderManager>,
+) -> Result<MediaServer, std::io::Error> {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
@@ -73,6 +78,7 @@ pub async fn start_media_server(store: Arc<Store>) -> Result<MediaServer, std::i
 
     let state = MediaState {
         store,
+        recorder,
         token: token.clone(),
         cache_dir,
     };
@@ -82,6 +88,7 @@ pub async fn start_media_server(store: Arc<Store>) -> Result<MediaServer, std::i
         .route("/audio/{id}", get(serve_audio))
         .route("/voice-avatar/{name}", get(serve_voice_avatar))
         .route("/voice-sample/{name}", get(serve_voice_sample))
+        .route("/slide/{id}/{filename}", get(serve_slide))
         .layer(cors)
         .with_state(state);
 
@@ -201,6 +208,62 @@ async fn serve_voice_sample(
     let svc = ServeFile::new_with_mime(path, &"audio/wav".parse().unwrap());
     match tower::ServiceExt::oneshot(svc, req).await {
         Ok(res) => res.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+async fn serve_slide(
+    State(state): State<MediaState>,
+    AxumPath((id, filename)): AxumPath<(String, String)>,
+    Query(query): Query<TokenQuery>,
+    req: Request<axum::body::Body>,
+) -> Response {
+    if query.token != state.token {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    if filename.is_empty()
+        || filename.contains(['/', '\\'])
+        || filename == "."
+        || filename == ".."
+        || filename.contains("..")
+    {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
+
+    let slides_dir = if id == "live" {
+        state.recorder.active_slides_dir()
+    } else if let Ok(dir) = state.store.recording_dir(&id) {
+        Some(dir.join("slides"))
+    } else {
+        state.recorder.slides_dir_for(&id)
+    };
+
+    let Some(dir) = slides_dir else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let path = dir.join(&filename);
+    if !path.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        _ => "image/png",
+    };
+    let svc = ServeFile::new_with_mime(path, &mime.parse().unwrap());
+    match tower::ServiceExt::oneshot(svc, req).await {
+        Ok(mut res) => {
+            res.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                axum::http::HeaderValue::from_static("private, max-age=3600"),
+            );
+            res.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }

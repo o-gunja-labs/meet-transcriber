@@ -149,7 +149,15 @@ pub fn run_kb_relocate(
 
     for item in preview.items {
         let src = PathBuf::from(&item.from);
-        let dst = unique_dir_path(&PathBuf::from(&item.to));
+        let desired_to = PathBuf::from(&item.to);
+        let case_only = src
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&desired_to.to_string_lossy());
+        let dst = if case_only {
+            desired_to
+        } else {
+            unique_dir_path(&desired_to)
+        };
         if !src.is_dir() {
             skipped += 1;
             continue;
@@ -160,7 +168,7 @@ pub fn run_kb_relocate(
                 continue;
             }
         }
-        if let Err(e) = fs::rename(&src, &dst) {
+        if let Err(e) = move_dir_cross_fs(&src, &dst, case_only) {
             errors.push(format!("{}: {e}", item.id));
             continue;
         }
@@ -236,11 +244,18 @@ pub fn export_to_kb(
             let prev_canon = fs::canonicalize(&prev_path).unwrap_or_else(|_| prev_path.clone());
             let inside_base = prev_canon.starts_with(&base_canon);
             if inside_base && prev_path != desired_dir {
-                let unique_desired = unique_dir_path(&desired_dir);
+                let case_only = prev_path
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&desired_dir.to_string_lossy());
+                let unique_desired = if case_only {
+                    desired_dir.clone()
+                } else {
+                    unique_dir_path(&desired_dir)
+                };
                 if let Some(parent) = unique_desired.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                if fs::rename(&prev_path, &unique_desired).is_ok() {
+                if move_dir_cross_fs(&prev_path, &unique_desired, case_only).is_ok() {
                     renamed_from = Some(prev_path.to_string_lossy().into_owned());
                     unique_desired
                 } else {
@@ -278,15 +293,55 @@ pub fn export_to_kb(
         })
         .unwrap_or(0.0);
 
-    // 1. Итоги.md
+    // 1. Итоги.md (+ прикреплённые слайды экрана, если снимались на встрече)
+    let slides = crate::reader::read_slides(recording_dir);
+    let mut exported_slides: Vec<meet_core::SlideCapture> = Vec::new();
+    if !slides.is_empty() {
+        let src_slides_dir = recording_dir.join("slides");
+        let dst_slides_dir = target_dir.join("slides");
+        if fs::create_dir_all(&dst_slides_dir).is_ok() {
+            for slide in slides {
+                let src = src_slides_dir.join(&slide.filename);
+                let dst = dst_slides_dir.join(&slide.filename);
+                if src.is_file() {
+                    if (!dst.exists() || force) && fs::copy(&src, &dst).is_ok() {
+                        let rel_key = format!("slides/{}", slide.filename);
+                        new_hashes.entry(rel_key.clone()).or_insert(None);
+                        written_files.push(rel_key);
+                    }
+                    exported_slides.push(slide);
+                }
+            }
+        }
+    }
+
     if settings.include_summary {
         if let Some(sum) = summary_md {
-            let linked = link_jira_keys_with_aliases(
+            let mut linked = link_jira_keys_with_aliases(
                 &sum,
                 settings.jira_base_url.as_deref(),
                 &settings.jira_projects,
                 &settings.jira_project_aliases,
             );
+            if !exported_slides.is_empty() {
+                linked.push_str("\n\n## Слайды и экраны встречи\n\n");
+                for slide in &exported_slides {
+                    let secs = slide.at_s.max(0.0).round() as u64;
+                    let mm = secs / 60;
+                    let ss = secs % 60;
+                    let caption = slide
+                        .caption
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|c| format!(" — {c}"))
+                        .unwrap_or_default();
+                    linked.push_str(&format!(
+                        "### [{mm:02}:{ss:02}]{caption}\n\n![[slides/{}]]\n\n",
+                        slide.filename
+                    ));
+                }
+            }
             let content = format!(
                 "{}\n{}",
                 build_frontmatter(date_part, title, &meta, &participants, duration_s, "summary"),
@@ -350,7 +405,15 @@ pub fn export_to_kb(
     }
 
     if settings.include_audio {
-        for cand in ["playback.opus", "sys.opus", "source.opus", "source.mp3", "source.m4a", "source.wav"] {
+        for cand in [
+            "playback.opus",
+            "sys.opus",
+            "source.opus",
+            "source.mp3",
+            "source.m4a",
+            "source.wav",
+            "mic.opus",
+        ] {
             let src = recording_dir.join(cand);
             if src.is_file() {
                 let ext = src.extension().and_then(|e| e.to_str()).unwrap_or("opus");
@@ -684,7 +747,43 @@ fn sanitize_filename(raw: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .trim()
+        .trim_end_matches('.')
+        .trim()
         .to_string()
+}
+
+/// Безопасный перенос папки между дисками (Windows `C:` -> `D:`) и при смене регистра на APFS/NTFS.
+fn move_dir_cross_fs(src: &Path, dst: &Path, case_only: bool) -> std::io::Result<()> {
+    if case_only {
+        if let Some(parent) = src.parent() {
+            let tmp = parent.join(format!(".meet-move-{}", uuid::Uuid::new_v4().simple()));
+            fs::rename(src, &tmp)?;
+            return fs::rename(&tmp, dst);
+        }
+    }
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(_) => {
+            copy_dir_recursive(src, dst)?;
+            fs::remove_dir_all(src)?;
+            Ok(())
+        }
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

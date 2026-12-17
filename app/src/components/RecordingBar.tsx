@@ -4,9 +4,9 @@ import { MeetRingMark } from "./MeetRingMark";
 import { ConfirmDialog } from "./ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 import { AlertTriangle, BookmarkCheck, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
-import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
+import { LiveTrackMeter, RecordingElapsed } from "./RecordingLiveTelemetry";
 
 interface Props {
   onStopped: (recordingId: string | null) => void;
@@ -45,13 +45,11 @@ export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
   };
 
   return (
-    <div className="meet-glass-dock flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-4 py-2">
+    <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-rose-500/25 bg-rose-500/[0.07] px-4 py-2">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         <MeetRingMark variant="ring" size={20} recording alt="Идёт запись" />
 
-        <span className="shrink-0 font-mono text-xs font-semibold tabular-nums text-rose-600 dark:text-rose-400">
-          {formatDuration(rec.elapsed_s)}
-        </span>
+        <RecordingElapsed className="shrink-0 font-mono text-xs font-semibold tabular-nums text-rose-600 dark:text-rose-400" />
 
         <input
           value={title}
@@ -105,18 +103,24 @@ export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
 
       {/* Индикаторы уровня дорожек */}
       <div className="flex items-center gap-4">
-        <LevelPill
-          icon={<Mic className="h-3.5 w-3.5" />}
-          label="Вы"
-          level={rec.mic_level}
-          ok={rec.mic_ok}
-        />
-        <LevelPill
-          icon={<Volume2 className="h-3.5 w-3.5" />}
-          label="Собеседники"
-          level={rec.sys_level}
-          ok={rec.sys_ok}
-        />
+        <div className="hidden md:flex">
+          <LiveTrackMeter
+            kind="mic"
+            icon={<Mic className="h-3.5 w-3.5" />}
+            label="Вы"
+            ok={rec.mic_ok}
+            barWidthClass="w-14"
+          />
+        </div>
+        <div className="hidden md:flex">
+          <LiveTrackMeter
+            kind="sys"
+            icon={<Volume2 className="h-3.5 w-3.5" />}
+            label="Собеседники"
+            ok={rec.sys_ok}
+            barWidthClass="w-14"
+          />
+        </div>
 
         {rec.warnings.length > 0 && (
           <Tooltip>
@@ -195,40 +199,5 @@ export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
         onConfirm={() => handleStop(true)}
       />
     </div>
-  );
-}
-
-function LevelPill({
-  icon,
-  label,
-  level,
-  ok,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  level: number;
-  ok: boolean;
-}) {
-  const pct = Math.min(100, Math.max(4, Math.round(level * 100)));
-  return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <div className="hidden cursor-default items-center gap-1.5 md:flex">
-          <span className={ok ? "text-foreground/80" : "text-muted/50"}>{icon}</span>
-          <span className="text-[11px] text-muted">{label}</span>
-          <div className="h-1.5 w-14 overflow-hidden rounded-full bg-surface-secondary">
-            <div
-              className={`h-full rounded-full transition-[width] duration-75 ${
-                ok ? "bg-emerald-500" : "bg-muted/40"
-              }`}
-              style={{ width: `${ok ? pct : 0}%` }}
-            />
-          </div>
-        </div>
-      </TooltipTrigger>
-      <TooltipContent side="bottom">
-        {label}: {ok ? "сигнал активен" : "нет сигнала"}
-      </TooltipContent>
-    </Tooltip>
   );
 }

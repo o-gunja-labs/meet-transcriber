@@ -1,9 +1,9 @@
 import * as DialogPrimitive from "@radix-ui/react-dialog";
 import {
   ArrowRight,
-  AudioLines,
+  Camera,
   Cpu,
-  MessageSquare,
+  ListChecks,
   Sparkles,
   X,
 } from "lucide-react";
@@ -31,22 +31,22 @@ const CARDS = [
   {
     icon: Cpu,
     title: "Движок на Rust — 18 МБ",
-    desc: "Без Python, PyTorch и ffmpeg. Мгновенный запуск и поиск по всей базе быстрее 5 мс.",
+    desc: "Без Python и ffmpeg. Тихая запись 48 кГц Opus, каталог моделей GigaAM v4 / Parakeet / Whisper на GPU и ANE и автообновления.",
   },
   {
-    icon: AudioLines,
-    title: "Тихий звук 48 кГц Opus",
-    desc: "Две дорожки в 58 МБ/ч. На Mac запись системного звука через Process Tap без значка экрана.",
+    icon: Camera,
+    title: "Зрение экрана и автослайды",
+    desc: "Попросите ассистента голосом взглянуть на экран или включите автозахват слайдов — кадры сохраняются с таймкодами и идут в Obsidian.",
+  },
+  {
+    icon: ListChecks,
+    title: "Сквозные задачи и живая повестка",
+    desc: "Единый трекер обещаний со всех встреч с переходом к моменту аудио и автовычёркивание пунктов повестки прямо на звонке.",
   },
   {
     icon: Sparkles,
-    title: "Каталог моделей без токенов",
-    desc: "GigaAM v4, Parakeet v3 и Whisper Turbo (~285 МБ базовый набор) качаются в один клик и работают на GPU/ANE.",
-  },
-  {
-    icon: MessageSquare,
-    title: "Стриминг и новый интерфейс",
-    desc: "Ответы ассистента по прямому ACP со стримингом, плеер всегда снизу и живой статус фоновых задач.",
+    title: "Брифинг по голосу, голос и YOLO",
+    desc: "Контекст прошлых встреч при узнавании собеседника, прямое голосовое обращение по своему имени и сессионный режим YOLO.",
   },
 ] as const;
 
@@ -61,9 +61,9 @@ export function WhatsNewDialog({
   return (
     <DialogPrimitive.Root open={open} onOpenChange={onOpenChange}>
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="meet-fade-in fixed inset-0 z-50 bg-black/50 backdrop-blur-md" />
+        <DialogPrimitive.Overlay className="meet-fade-in fixed inset-0 z-50 bg-black/55" />
         <DialogPrimitive.Content
-          className="meet-dialog-in fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] w-[calc(100vw-2rem)] max-w-[680px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[28px] border border-white/25 bg-surface/82 backdrop-blur-2xl outline-none dark:border-white/12 dark:bg-surface/78"
+          className="meet-dialog-in fixed left-1/2 top-1/2 z-50 flex max-h-[90vh] w-[calc(100vw-2rem)] max-w-[680px] -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-[28px] border border-white/25 bg-surface/88 backdrop-blur-xl outline-none dark:border-white/12 dark:bg-surface/84"
           style={{
             boxShadow:
               "0 28px 80px -16px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.22)",
@@ -91,7 +91,7 @@ export function WhatsNewDialog({
             type="button"
             onClick={() => onOpenChange(false)}
             aria-label="Закрыть окно"
-            className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-white/25 bg-surface/60 text-muted backdrop-blur-md transition-colors hover:bg-surface/90 hover:text-foreground dark:border-white/10"
+            className="absolute right-4 top-4 z-20 flex h-8 w-8 items-center justify-center rounded-full border border-white/25 bg-surface/75 text-muted transition-colors hover:bg-surface hover:text-foreground dark:border-white/10"
           >
             <X className="h-4 w-4" />
           </button>
@@ -106,7 +106,7 @@ export function WhatsNewDialog({
               <span className="inline-flex items-center rounded-full bg-accent px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-tight text-accent-foreground shadow-2xs">
                 Meet {version}
               </span>
-              <span className="rounded-full border border-white/30 bg-white/45 px-2.5 py-0.5 text-[11px] font-medium text-foreground/75 backdrop-blur-md dark:border-white/10 dark:bg-white/[0.06] dark:text-muted">
+              <span className="rounded-full border border-white/30 bg-white/55 px-2.5 py-0.5 text-[11px] font-medium text-foreground/75 dark:border-white/10 dark:bg-white/[0.06] dark:text-muted">
                 Что нового
               </span>
             </div>
@@ -123,7 +123,7 @@ export function WhatsNewDialog({
           {/* Тело: одна стеклянная полоса цифр + 4 воздушные стеклянные карточки 2×2 */}
           <div className="relative z-10 space-y-3.5 px-7 pb-6">
             <div
-              className="grid grid-cols-2 divide-y divide-border/50 overflow-hidden rounded-2xl border border-white/35 bg-white/48 backdrop-blur-xl sm:grid-cols-5 sm:divide-x sm:divide-y-0 dark:border-white/10 dark:bg-white/[0.05]"
+              className="grid grid-cols-2 divide-y divide-border/50 overflow-hidden rounded-2xl border border-white/35 bg-white/55 sm:grid-cols-5 sm:divide-x sm:divide-y-0 dark:border-white/10 dark:bg-white/[0.055]"
               style={{
                 boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.26)",
               }}
@@ -155,7 +155,7 @@ export function WhatsNewDialog({
                       animationDelay: `${60 + idx * 25}ms`,
                       boxShadow: "inset 0 1px 0 rgba(255, 255, 255, 0.22)",
                     }}
-                    className="meet-stagger flex items-start gap-3 rounded-2xl border border-white/35 bg-white/44 p-4 backdrop-blur-xl transition-all duration-150 hover:border-white/55 hover:bg-white/62 dark:border-white/10 dark:bg-white/[0.048] dark:hover:border-white/18 dark:hover:bg-white/[0.075]"
+                    className="meet-stagger flex items-start gap-3 rounded-2xl border border-white/35 bg-white/52 p-4 transition-all duration-150 hover:border-white/55 hover:bg-white/70 dark:border-white/10 dark:bg-white/[0.05] dark:hover:border-white/18 dark:hover:bg-white/[0.08]"
                   >
                     <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-white/40 bg-white/70 text-foreground/90 shadow-2xs dark:border-white/12 dark:bg-white/[0.08]">
                       <Icon className="h-4 w-4" />
@@ -175,7 +175,7 @@ export function WhatsNewDialog({
           </div>
 
           {/* Стеклянный футер */}
-          <div className="relative z-10 flex shrink-0 items-center justify-between gap-3 border-t border-white/25 bg-white/35 px-7 py-3.5 backdrop-blur-xl dark:border-white/10 dark:bg-white/[0.03]">
+          <div className="relative z-10 flex shrink-0 items-center justify-between gap-3 border-t border-white/25 bg-white/45 px-7 py-3.5 dark:border-white/10 dark:bg-white/[0.035]">
             {onOpenSettings ? (
               <button
                 type="button"

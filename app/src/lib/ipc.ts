@@ -1,11 +1,15 @@
 /// <reference types="vite/client" />
 import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import type {
+  ActionItem,
+  ActionItemsFilter,
+  AgendaItem,
   Analysis,
   AudioDevices,
   AudioPermissions,
   BackupResult,
   BootstrapPayload,
+  CapturedSlideResponse,
   CategoryDef,
   ChatEntry,
   CliInstallStatus,
@@ -35,6 +39,8 @@ import type {
   RecordingSummary,
   ReplacementRule,
   Settings,
+  SlideCapture,
+  SpeakerBriefing,
   SpeakerPanelData,
   SplitPreview,
   SplitSpeakerResult,
@@ -180,6 +186,8 @@ export const api = {
       ext: ext ?? "png",
     }),
   showMainWindow: () => invoke<void>("show_main_window"),
+  openRecordingInMainWindow: (recordingId: string) =>
+    invoke<void>("open_recording_in_main_window", { recordingId }),
   hideTrayPanel: () => invoke<void>("hide_tray_panel"),
   getLiveSegments: () => invoke<LiveSegment[]>("get_live_segments"),
   getLiveChat: () => invoke<ChatEntry[]>("get_live_chat"),
@@ -188,6 +196,7 @@ export const api = {
     invoke<HarnessCommandsPayload>("list_harness_commands", {
       recordingId: recordingId ?? null,
     }),
+  getLiveDnd: () => invoke<boolean>("get_live_dnd"),
   setLiveDnd: (dnd: boolean) => invoke<void>("set_live_dnd", { dnd }),
   getLiveYolo: () => invoke<boolean>("get_live_yolo"),
   setLiveYolo: (on: boolean) => invoke<boolean>("set_live_yolo", { on }),
@@ -315,6 +324,52 @@ export const api = {
   ptyResize: (sessionId: string, cols: number, rows: number) =>
     invoke<void>("pty_resize", { sessionId, cols, rows }),
   ptyKill: (sessionId: string) => invoke<void>("pty_kill", { sessionId }),
+  listActionItems: (filter?: ActionItemsFilter | null) =>
+    invoke<ActionItem[]>("list_action_items", { filter: filter ?? null }),
+  setActionItemStatus: (id: string, status: "open" | "done" | "dismissed") =>
+    invoke<void>("set_action_item_status", { id, status }),
+  addManualActionItem: (
+    who: string,
+    what: string,
+    due?: string | null,
+    recordingId?: string | null,
+    groupId?: string | null,
+  ) =>
+    invoke<ActionItem>("add_manual_action_item", {
+      who,
+      what,
+      due: due ?? null,
+      recordingId: recordingId ?? null,
+      groupId: groupId ?? null,
+    }),
+  deleteManualActionItem: (id: string) =>
+    invoke<boolean>("delete_manual_action_item", { id }),
+  getLiveBriefings: () => invoke<SpeakerBriefing[]>("get_live_briefings"),
+  getSpeakerBriefing: (name: string) =>
+    invoke<SpeakerBriefing | null>("get_speaker_briefing", { name }),
+  captureLiveSlide: (caption?: string | null) =>
+    invoke<CapturedSlideResponse>("capture_live_slide", { caption: caption ?? null }),
+  getLiveSlides: () => invoke<SlideCapture[]>("get_live_slides"),
+  getLiveAutoSlides: () => invoke<boolean>("get_live_auto_slides"),
+  setLiveAutoSlides: (on: boolean) => invoke<boolean>("set_live_auto_slides", { on }),
+  getRecordingSlides: (recordingId: string) =>
+    invoke<SlideCapture[]>("get_recording_slides", { recordingId }),
+  getLiveAgenda: () => invoke<AgendaItem[]>("get_live_agenda"),
+  setLiveAgenda: (items: AgendaItem[]) =>
+    invoke<AgendaItem[]>("set_live_agenda", { items }),
+  toggleLiveAgendaItem: (id: string, done: boolean) =>
+    invoke<AgendaItem[]>("toggle_live_agenda_item", { id, done }),
+  getRecordingAgenda: (recordingId: string) =>
+    invoke<AgendaItem[]>("get_recording_agenda", { recordingId }),
+  saveRecordingAgenda: (recordingId: string, items: AgendaItem[]) =>
+    invoke<void>("save_recording_agenda", { recordingId, items }),
+  saveTextFile: (defaultName: string, content: string) =>
+    invoke<boolean>("save_text_file", { defaultName, content }),
+  relabelRecordingSegments: (
+    id: string,
+    indices: number[],
+    newSpeaker: string,
+  ) => invoke<number>("relabel_recording_segments", { id, indices, newSpeaker }),
 };
 
 export function audioUrl(
@@ -344,4 +399,19 @@ export function voiceSampleUrl(
 ): string {
   const params = new URLSearchParams({ token: mediaToken });
   return `http://127.0.0.1:${mediaPort}/voice-sample/${encodeURIComponent(name)}?${params.toString()}`;
+}
+
+export function slideUrl(
+  mediaPort: number,
+  mediaToken: string,
+  recordingId: string,
+  filename: string,
+): string {
+  if (!mediaPort || mediaToken === "dev") {
+    const label = filename.replace(/\.png$/i, "").replace(/_/g, " ");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#141824"/><stop offset="100%" stop-color="#1e2438"/></linearGradient></defs><rect width="960" height="540" fill="url(#g)"/><rect x="44" y="42" width="872" height="456" rx="20" fill="#ffffff" fill-opacity="0.04" stroke="#ffffff" stroke-opacity="0.12"/><rect x="84" y="88" width="220" height="18" rx="9" fill="#6366f1" fill-opacity="0.7"/><rect x="84" y="132" width="520" height="12" rx="6" fill="#ffffff" fill-opacity="0.22"/><rect x="84" y="160" width="440" height="12" rx="6" fill="#ffffff" fill-opacity="0.14"/><rect x="84" y="214" width="380" height="220" rx="14" fill="#6366f1" fill-opacity="0.12" stroke="#818cf8" stroke-opacity="0.35"/><rect x="492" y="214" width="380" height="100" rx="14" fill="#10b981" fill-opacity="0.12" stroke="#34d399" stroke-opacity="0.32"/><rect x="492" y="334" width="380" height="100" rx="14" fill="#f59e0b" fill-opacity="0.12" stroke="#fbbf24" stroke-opacity="0.32"/><text x="84" y="476" fill="#cbd5e1" font-family="system-ui,sans-serif" font-size="16">${label}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+  }
+  const params = new URLSearchParams({ token: mediaToken });
+  return `http://127.0.0.1:${mediaPort}/slide/${encodeURIComponent(recordingId)}/${encodeURIComponent(filename)}?${params.toString()}`;
 }

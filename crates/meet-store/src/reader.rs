@@ -1,8 +1,8 @@
 //! Чтение самодостаточных папок записей Meet 0.6.x / 1.0 с диска.
 
 use meet_core::{
-    Analysis, AvailableTracks, ChatEntry, RecordingDetail, RecordingMeta, RecordingSummary,
-    Transcript, WordTiming,
+    ActionItem, AgendaItem, Analysis, AvailableTracks, ChatEntry, RecordingDetail, RecordingMeta,
+    RecordingSummary, SlideCapture, Transcript, WordTiming,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -21,6 +21,7 @@ pub struct ScannedRecording {
     pub summary: RecordingSummary,
     pub transcript_text: String,
     pub summary_text: String,
+    pub action_items: Vec<ActionItem>,
     pub mtime_key: i64,
 }
 
@@ -69,6 +70,8 @@ pub fn folder_mtime_key(dir: &Path) -> i64 {
         "transcript.json",
         "summary.md",
         "analysis.json",
+        "agenda.json",
+        "slides/slides.json",
         "assistant",
         "assistant/chat.jsonl",
         "playback.json",
@@ -417,12 +420,64 @@ pub fn scan_recording(dir: &Path) -> Option<ScannedRecording> {
         snippet: None,
     };
 
+    let summary_text = summary_md.unwrap_or_default();
+    let mut action_items = crate::tasks::extract_action_items(
+        &summary.id,
+        &summary.title,
+        &summary.started_at,
+        summary.group_id.as_deref(),
+        (!summary_text.is_empty()).then_some(summary_text.as_str()),
+        None,
+        transcript.as_ref(),
+    );
+    if action_items.is_empty() && has_analysis {
+        let analysis = read_analysis(dir);
+        action_items = crate::tasks::extract_action_items(
+            &summary.id,
+            &summary.title,
+            &summary.started_at,
+            summary.group_id.as_deref(),
+            None,
+            analysis.as_ref(),
+            transcript.as_ref(),
+        );
+    }
+
     Some(ScannedRecording {
         summary,
         transcript_text,
-        summary_text: summary_md.unwrap_or_default(),
+        summary_text,
+        action_items,
         mtime_key,
     })
+}
+
+/// Прочитать список снятых слайдов встречи из `<dir>/slides/slides.json`.
+pub fn read_slides(dir: &Path) -> Vec<SlideCapture> {
+    let slides_dir = dir.join("slides");
+    let path = slides_dir.join("slides.json");
+    let raw = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(_) => return Vec::new(),
+    };
+    let items: Vec<SlideCapture> = serde_json::from_str(&raw).unwrap_or_default();
+    items
+        .into_iter()
+        .filter(|s| {
+            !s.filename.is_empty()
+                && !s.filename.contains(['/', '\\'])
+                && slides_dir.join(&s.filename).is_file()
+        })
+        .collect()
+}
+
+/// Прочитать повестку встречи из `<dir>/agenda.json`.
+pub fn read_agenda(dir: &Path) -> Vec<AgendaItem> {
+    let path = dir.join("agenda.json");
+    fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<AgendaItem>>(&s).ok())
+        .unwrap_or_default()
 }
 
 /// Загрузить полную карточку записи с диска без повторного чтения `meta.json`/`transcript.json`/`summary.md`.

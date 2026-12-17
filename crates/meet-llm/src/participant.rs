@@ -15,7 +15,7 @@ use crate::provider::{
     complete, complete_interactive, strip_think_blocks, AssistantStreamEvent, ConsentPrompt,
     LlmConfig, LlmError, LlmRequest,
 };
-use meet_core::ChatEntry;
+use meet_core::{AgendaItem, ChatEntry};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -79,7 +79,11 @@ pub enum ParticipantInput {
         attachments: Vec<PathBuf>,
     },
     /// Пользователь прямо обратился к ассистенту голосом во время встречи («Ассистент, …», «Мит, …»).
-    VoiceRequest { text: String },
+    /// Если пользователь попросил посмотреть на экран, Meet автоматически прикладывает свежий скриншот.
+    VoiceRequest {
+        text: String,
+        attachments: Vec<PathBuf>,
+    },
     /// Пользователь нажал одну из кнопок под сообщением агента (кликом или голосом).
     ButtonClick { label: String, via_voice: bool },
     /// Пользователь поставил реакцию на сообщение агента (`up`, `down`, `explain`).
@@ -501,11 +505,18 @@ where
             }
             Some(entry)
         }
-        ParticipantInput::VoiceRequest { text } => {
+        ParticipantInput::VoiceRequest { text, attachments } => {
             let mut extra = Map::new();
             extra.insert("v".into(), serde_json::json!(1));
             extra.insert("rec".into(), serde_json::json!("msg"));
             extra.insert("via".into(), serde_json::json!("voice"));
+            let att_names: Vec<String> = attachments
+                .iter()
+                .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(String::from))
+                .collect();
+            if !att_names.is_empty() {
+                extra.insert("attachments".into(), serde_json::json!(att_names));
+            }
             let entry = ChatEntry {
                 id: Uuid::new_v4().to_string(),
                 kind: "user".into(),
@@ -868,8 +879,28 @@ fn build_participant_prompt(
             }
             parts.push(ublock);
         }
-        ParticipantInput::VoiceRequest { text } => {
-            parts.push(format!("{H_VOICE}\n{}", text.trim()));
+        ParticipantInput::VoiceRequest { text, attachments } => {
+            let mut vblock = format!("{H_VOICE}\n{}", text.trim());
+            let valid: Vec<&PathBuf> = attachments
+                .iter()
+                .filter(|p| !p.as_os_str().is_empty())
+                .collect();
+            if !valid.is_empty() {
+                vblock.push_str("\n\nСвежий снимок экрана пользователя (приложен автоматически):\n");
+                for p in &valid {
+                    vblock.push_str(&format!("- {}\n", p.display()));
+                    if let Some(parent) = p.parent() {
+                        let pb = parent.to_path_buf();
+                        if pb.is_dir() && !add_dirs.contains(&pb) {
+                            add_dirs.push(pb);
+                        }
+                    }
+                }
+                vblock.push_str(
+                    "(Открой этот снимок экрана и опирайся на него при ответе пользователю.)",
+                );
+            }
+            parts.push(vblock);
         }
         ParticipantInput::ButtonClick { label, via_voice } => {
             if *via_voice {
@@ -1747,6 +1778,188 @@ pub fn is_voice_addressing_assistant(text: &str, custom_wake_words: &[String]) -
     false
 }
 
+/// Проверить, просит ли пользователь в голосовом обращении посмотреть на экран,
+/// слайд, график, схему, таблицу или ошибку на мониторе.
+pub fn is_voice_asking_to_see_screen(text: &str) -> bool {
+    let low = text.to_lowercase().replace('ё', "е");
+    const DIRECT_VISUAL_HINTS: &[&str] = &[
+        "экран",
+        "скрин",
+        "монитор",
+        "слайд",
+        "график",
+        "схем",
+        "диаграмм",
+        "таблиц",
+        "картинк",
+        "интерфейс",
+        "макет",
+        "прототип",
+        "показывают",
+        "показывает",
+        "расшар",
+        "шарит",
+        "видно на",
+        "что тут пада",
+        "что здесь пада",
+        "что тут написан",
+        "что здесь написан",
+        "что тут за ошибк",
+        "что здесь за ошибк",
+        "посмотри что тут",
+        "глянь что тут",
+        "посмотри на это",
+        "глянь на это",
+        "посмотри сюда",
+        "глянь сюда",
+        "посмотри в окно",
+        "глянь в окно",
+        "screen",
+        "screenshot",
+        "slide",
+    ];
+    DIRECT_VISUAL_HINTS.iter().any(|kw| low.contains(kw))
+}
+
+/// Обновление одного пункта живой повестки от лёгкого ИИ-прохода.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct AgendaUpdate {
+    pub id: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub at_s: Option<f64>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Проверить открытые пункты повестки по новым репликам встречи.
+/// Лёгкий JSON-запрос без MCP и инструментов.
+pub fn check_live_agenda(
+    agenda: &[AgendaItem],
+    new_lines: &[LiveTranscriptLine],
+    cfg: &LlmConfig,
+) -> Result<Vec<AgendaUpdate>, LlmError> {
+    let open_items: Vec<&AgendaItem> = agenda.iter().filter(|a| !a.done).collect();
+    if open_items.is_empty() || new_lines.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let system = "Ты отмечаешь закрытые пункты повестки встречи по живой расшифровке. \
+Отвечай строго JSON-массивом объектов: [{\"id\": \"...\", \"done\": true, \"at_s\": 125, \"note\": \"краткий итог до 90 символов\"}]. \
+Если ни один открытый пункт ещё не обсудили по существу — верни строго []. \
+Отмечай пункт done: true только когда тема действительно разобрана или по ней договорились, а не просто упомянули слово вскользь. \
+Поле at_s — время в секундах начала обсуждения из таймкода [мм:сс]. Без markdown, без пояснений.";
+
+    let mut prompt = String::from("Открытые пункты повестки:\n");
+    for item in &open_items {
+        prompt.push_str(&format!("- id=\"{}\": {}\n", item.id, safe_line(&item.text)));
+    }
+    prompt.push_str("\nНовые реплики:\n");
+    prompt.push_str(FENCE_OPEN);
+    prompt.push('\n');
+    prompt.push_str(&tail_formatted_lines(new_lines, 60, 10_000));
+    prompt.push('\n');
+    prompt.push_str(FENCE_CLOSE);
+    prompt.push('\n');
+    prompt.push_str("Верни JSON-массив закрытых пунктов или [].");
+
+    let resp = complete(
+        cfg,
+        &LlmRequest {
+            system: system.to_string(),
+            prompt,
+            json_only: true,
+            allow_mcp: false,
+            cwd: None,
+            add_dirs: Vec::new(),
+            autonomy: "readonly".to_string(),
+            kb_exclude: Vec::new(),
+        },
+    )?;
+
+    Ok(parse_agenda_updates(&resp.text))
+}
+
+/// Разобрать ответ ИИ на обновления повестки (поддерживает JSON-массив, `{"updates":[...]}` и NDJSON).
+pub fn parse_agenda_updates(raw: &str) -> Vec<AgendaUpdate> {
+    let cleaned = strip_think_blocks(raw);
+    let trimmed = cleaned
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    if trimmed.is_empty() || trimmed == "[]" {
+        return Vec::new();
+    }
+    if let Ok(arr) = serde_json::from_str::<Vec<AgendaUpdate>>(trimmed) {
+        return arr.into_iter().filter(|u| u.done && !u.id.is_empty()).collect();
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if let Some(arr) = val.get("updates").or_else(|| val.get("items")) {
+            if let Ok(parsed) = serde_json::from_value::<Vec<AgendaUpdate>>(arr.clone()) {
+                return parsed
+                    .into_iter()
+                    .filter(|u| u.done && !u.id.is_empty())
+                    .collect();
+            }
+        }
+        if let Ok(single) = serde_json::from_value::<AgendaUpdate>(val) {
+            if single.done && !single.id.is_empty() {
+                return vec![single];
+            }
+        }
+    }
+    // Попробуем вытащить первый JSON-массив `[...]` или NDJSON по строкам
+    if let (Some(l), Some(r)) = (trimmed.find('['), trimmed.rfind(']')) {
+        if r > l {
+            if let Ok(arr) = serde_json::from_str::<Vec<AgendaUpdate>>(&trimmed[l..=r]) {
+                return arr.into_iter().filter(|u| u.done && !u.id.is_empty()).collect();
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for line in trimmed.lines() {
+        let t = line.trim();
+        if t.starts_with('{') && t.ends_with('}') {
+            if let Ok(u) = serde_json::from_str::<AgendaUpdate>(t) {
+                if u.done && !u.id.is_empty() {
+                    out.push(u);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Применить обновления к списку повестки; возвращает тексты только что закрытых пунктов.
+pub fn apply_agenda_updates(
+    agenda: &mut [AgendaItem],
+    updates: &[AgendaUpdate],
+    fallback_at_s: f64,
+) -> Vec<String> {
+    let mut newly_done = Vec::new();
+    for u in updates {
+        if !u.done {
+            continue;
+        }
+        if let Some(item) = agenda.iter_mut().find(|a| a.id == u.id && !a.done) {
+            item.done = true;
+            item.at_s = u.at_s.or(Some(fallback_at_s));
+            item.note = u
+                .note
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.chars().take(120).collect());
+            newly_done.push(item.text.clone());
+        }
+    }
+    newly_done
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +2076,47 @@ mod tests {
         assert!(st.apply_ops_from_reply(ops2, "work"));
         assert_eq!(st.points[0].text, "Запросы на стенде занимали больше 10 с");
         assert!(st.open_questions.is_empty());
+    }
+
+    #[test]
+    fn detects_visual_screen_requests_in_voice() {
+        assert!(is_voice_asking_to_see_screen("Джарвис, глянь на экран — что тут падает?"));
+        assert!(is_voice_asking_to_see_screen("Мит, посмотри на схему архитектуры"));
+        assert!(is_voice_asking_to_see_screen("Ассистент, сделай скрин слайда"));
+        assert!(is_voice_asking_to_see_screen("Помощник, что здесь написано в таблице?"));
+        assert!(!is_voice_asking_to_see_screen("Мит, напомни срок по ClickHouse"));
+        assert!(!is_voice_asking_to_see_screen("Ассистент, проверь задачу SMDEV-123"));
+    }
+
+    #[test]
+    fn parses_and_applies_live_agenda_updates() {
+        let raw = "```json\n[{\"id\":\"a1\",\"done\":true,\"at_s\":145,\"note\":\"Решили ехать на ClickHouse\"}]\n```";
+        let updates = parse_agenda_updates(raw);
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].id, "a1");
+        assert_eq!(updates[0].at_s, Some(145.0));
+
+        let mut agenda = vec![
+            AgendaItem {
+                id: "a1".into(),
+                text: "Выбрать хранилище для трассировок".into(),
+                done: false,
+                at_s: None,
+                note: None,
+            },
+            AgendaItem {
+                id: "a2".into(),
+                text: "Согласовать дату релиза".into(),
+                done: false,
+                at_s: None,
+                note: None,
+            },
+        ];
+        let closed = apply_agenda_updates(&mut agenda, &updates, 150.0);
+        assert_eq!(closed, vec!["Выбрать хранилище для трассировок"]);
+        assert!(agenda[0].done);
+        assert_eq!(agenda[0].at_s, Some(145.0));
+        assert_eq!(agenda[0].note.as_deref(), Some("Решили ехать на ClickHouse"));
+        assert!(!agenda[1].done);
     }
 }

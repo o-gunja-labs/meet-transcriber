@@ -12,7 +12,7 @@ pub mod models;
 pub mod post;
 pub mod translit;
 
-use crate::asr::{AsrEngine, AsrError, RawSegment, TrackVadInput};
+use crate::asr::{condition_audio_for_asr, AsrEngine, AsrError, RawSegment, TrackVadInput};
 use crate::audio::{decode_to_mono_16k, AudioDecodeError, TARGET_SAMPLE_RATE};
 use crate::diarize::{
     assign_speaker_for_span, build_diarization_result_from_cached, extract_voice_embeddings_batch,
@@ -454,7 +454,16 @@ impl MlEngine {
             num_speakers: opts.num_speakers,
         };
 
-        let (sys_vad, mic_vad) = asr.detect_speech_spans_pair(&sys_pcm, &mic_pcm);
+        // 3. Подготовка копий аудио для VAD + ASR (High-Pass 70 Гц + мягкая нормализация тихой речи).
+        // Сырые `sys_pcm`/`mic_pcm` сохраняются нетронутыми для анти-эхо и диаризации.
+        let (sys_asr_pcm, mic_asr_pcm) = std::thread::scope(|s| {
+            let mic_h = s.spawn(|| condition_audio_for_asr(&mic_pcm));
+            let sys_c = condition_audio_for_asr(&sys_pcm);
+            let mic_c = mic_h.join().unwrap_or_default();
+            (sys_c, mic_c)
+        });
+
+        let (sys_vad, mic_vad) = asr.detect_speech_spans_pair(&sys_asr_pcm, &mic_asr_pcm);
         if is_cancelled(cancel_ref) {
             return Err(MlError::Cancelled);
         }
@@ -523,11 +532,11 @@ impl MlEngine {
                 // Основной поток: единая LPT-очередь ASR для `sys` и `mic`
                 let t_asr = Instant::now();
                 let mut tracks_input: Vec<TrackVadInput<'_>> = Vec::with_capacity(2);
-                if !sys_pcm.is_empty() && !sys_vad.is_empty() {
-                    tracks_input.push(("sys", sys_pcm.as_slice(), sys_vad.clone()));
+                if !sys_asr_pcm.is_empty() && !sys_vad.is_empty() {
+                    tracks_input.push(("sys", sys_asr_pcm.as_slice(), sys_vad.clone()));
                 }
-                if !mic_pcm.is_empty() && !mic_vad.is_empty() {
-                    tracks_input.push(("mic", mic_pcm.as_slice(), mic_vad.clone()));
+                if !mic_asr_pcm.is_empty() && !mic_vad.is_empty() {
+                    tracks_input.push(("mic", mic_asr_pcm.as_slice(), mic_vad.clone()));
                 }
 
                 let mut by_track = if !tracks_input.is_empty() {

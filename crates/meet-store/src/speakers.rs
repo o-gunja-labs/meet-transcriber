@@ -379,8 +379,42 @@ pub fn edit_segment_text(folder: &Path, index: usize, new_text: &str) -> Result<
     seg.text = clean.to_string();
     let out = serde_json::to_string_pretty(&tr)?;
     write_atomic(&tr_path, out.as_bytes())?;
+    invalidate_words_for_indices(folder, &[index]);
     sync_transcript_markdown(folder, &tr.segments);
     Ok(true)
+}
+
+/// Очистить пословные таймкоды в `words.json` для отредактированных сегментов,
+/// чтобы интерфейс сразу показывал актуальный текст `seg.text` вместо устаревших слов.
+pub fn invalidate_words_for_indices(folder: &Path, indices: &[usize]) {
+    if indices.is_empty() {
+        return;
+    }
+    let words_path = folder.join("words.json");
+    let Ok(raw) = fs::read_to_string(&words_path) else {
+        return;
+    };
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let mut changed = false;
+    if let Some(items) = val.get_mut("items").and_then(|v| v.as_array_mut()) {
+        for &idx in indices {
+            if let Some(item) = items.get_mut(idx) {
+                if let Some(arr) = item.as_array_mut() {
+                    if arr.len() >= 3 {
+                        arr[2] = serde_json::json!([]);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+    if changed {
+        if let Ok(bytes) = serde_json::to_vec(&val) {
+            let _ = write_atomic(&words_path, &bytes);
+        }
+    }
 }
 
 fn load_recording_embeddings(folder: &Path) -> HashMap<String, Vec<f32>> {
@@ -511,10 +545,24 @@ fn append_voice_sample(
     recording_id: &str,
 ) -> Result<(), StoreError> {
     fs::create_dir_all(voices_dir)?;
-    let safe = name
-        .chars()
-        .map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c })
-        .collect::<String>();
+    let safe = crate::voices::validate_voice_name(name).unwrap_or_else(|_| {
+        name.chars()
+            .map(|c| {
+                if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect::<String>()
+            .trim()
+            .trim_end_matches('.')
+            .trim()
+            .to_string()
+    });
+    if safe.is_empty() {
+        return Ok(());
+    }
     let path = voices_dir.join(format!("{safe}.json"));
     let mut vf: VoiceFile = if path.is_file() {
         fs::read_to_string(&path)

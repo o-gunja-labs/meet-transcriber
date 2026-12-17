@@ -326,3 +326,96 @@ pub struct LibraryStats {
     pub speakers: Vec<String>,
     pub indexed_in_ms: u64,
 }
+
+/// Задача или обещание, извлечённое из итогов встречи или добавленное вручную.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActionItem {
+    pub id: String,
+    pub recording_id: String,
+    pub recording_title: String,
+    pub recording_started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<String>,
+    pub who: String,
+    pub what: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_s: Option<f64>,
+    /// `"open"` | `"done"` | `"dismissed"`
+    #[serde(default = "default_action_status")]
+    pub status: String,
+    #[serde(default)]
+    pub is_manual: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+fn default_action_status() -> String {
+    "open".to_string()
+}
+
+/// Фильтр списка задач и обещаний.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ActionItemsFilter {
+    /// `"open"` | `"done"` | `"dismissed"` | `"all"`
+    #[serde(default)]
+    pub status: Option<String>,
+    /// `"all"` | `"mine"` | `"others"`
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub who: Option<String>,
+    #[serde(default)]
+    pub group_id: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub owner_name: Option<String>,
+}
+
+/// Краткая ссылка на прошлую встречу в брифинге по голосу.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BriefingMeeting {
+    pub id: String,
+    pub title: String,
+    pub started_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+}
+
+/// Автоматический брифинг по участнику, узнанному по голосу во время звонка.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpeakerBriefing {
+    pub speaker: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub recent_meetings: Vec<BriefingMeeting>,
+    pub open_tasks: Vec<ActionItem>,
+    pub detected_at_s: f64,
+}
+
+/// Снятый во время встречи слайд или снимок экрана (`slides/slides.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlideCapture {
+    pub id: String,
+    pub filename: String,
+    pub at_s: f64,
+    #[serde(default)]
+    pub manual: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caption: Option<String>,
+}
+
+/// Пункт живой повестки встречи (`agenda.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgendaItem {
+    pub id: String,
+    pub text: String,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}

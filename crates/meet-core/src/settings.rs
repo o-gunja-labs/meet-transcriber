@@ -92,6 +92,8 @@ pub struct RecordingSettings {
     pub opus_bitrate_kbps: u32,
     /// Автоматически завершать запись после N минут полной тишины на обеих дорожках (0 — выключено)
     pub auto_stop_silence_minutes: u32,
+    /// Автоматически сохранять слайды экрана при сильном изменении картинки во время записи
+    pub auto_slides: bool,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -108,6 +110,7 @@ impl Default for RecordingSettings {
             skip_bluetooth_mic: true,
             opus_bitrate_kbps: 64,
             auto_stop_silence_minutes: 15,
+            auto_slides: false,
             extra: Map::new(),
         }
     }

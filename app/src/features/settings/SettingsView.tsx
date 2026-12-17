@@ -148,12 +148,15 @@ export function SettingsView({
       return;
     }
     let unlisten: (() => void) | null = null;
+    let cancelled = false;
     void listen<UpdateProgress>("update:progress", (ev) => {
       setUpdateProgress(ev.payload);
     }).then((fn) => {
-      unlisten = fn;
+      if (cancelled) fn();
+      else unlisten = fn;
     });
     return () => {
+      cancelled = true;
       unlisten?.();
     };
   }, []);

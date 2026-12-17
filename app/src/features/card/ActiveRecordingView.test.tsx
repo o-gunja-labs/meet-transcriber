@@ -92,9 +92,21 @@ vi.mock("../../lib/ipc", () => ({
     askLiveAssistant: vi.fn(async () => MOCK_CHAT[1]),
     clickLiveButton: vi.fn(async () => MOCK_CHAT[1]),
     reactLiveMessage: vi.fn(async () => null),
+    getLiveDnd: vi.fn(async () => false),
     setLiveDnd: vi.fn(async () => {}),
     getLiveYolo: vi.fn(async () => false),
     setLiveYolo: vi.fn(async (on: boolean) => on),
+    getLiveSlides: vi.fn(async () => []),
+    getLiveAutoSlides: vi.fn(async () => false),
+    setLiveAutoSlides: vi.fn(async (on: boolean) => on),
+    captureLiveSlide: vi.fn(async () => ({
+      slide: { id: "sl1", filename: "slide_001_10s.png", at_s: 10, manual: true, caption: null },
+      path: "/tmp/slide_001_10s.png",
+    })),
+    getLiveBriefings: vi.fn(async () => []),
+    getLiveAgenda: vi.fn(async () => []),
+    setLiveAgenda: vi.fn(async (items: unknown[]) => items),
+    toggleLiveAgendaItem: vi.fn(async () => []),
     clearLiveChat: vi.fn(async () => {}),
     refreshLiveSummary: vi.fn(async () => ({
       topic: "Релиз 1.0",
@@ -108,6 +120,7 @@ vi.mock("../../lib/ipc", () => ({
     savePastedImage: vi.fn(async () => "/tmp/img.png"),
     respondAssistantConsent: vi.fn(async () => true),
   },
+  slideUrl: vi.fn(() => "data:image/svg+xml;charset=utf-8,<svg/>"),
 }));
 
 describe("ActiveRecordingView", () => {
@@ -120,7 +133,7 @@ describe("ActiveRecordingView", () => {
   it("renders live transcript, voice-tagged user message and assistant buttons", async () => {
     render(
       <TooltipProvider>
-        <ActiveRecordingView autoStopMinutes={15} onStopped={() => {}} />
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={() => {}} />
       </TooltipProvider>,
     );
 
@@ -149,7 +162,7 @@ describe("ActiveRecordingView", () => {
 
     render(
       <TooltipProvider>
-        <ActiveRecordingView autoStopMinutes={15} onStopped={() => {}} />
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={() => {}} />
       </TooltipProvider>,
     );
 
@@ -166,7 +179,7 @@ describe("ActiveRecordingView", () => {
     const onStopped = vi.fn();
     render(
       <TooltipProvider>
-        <ActiveRecordingView autoStopMinutes={15} onStopped={onStopped} />
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={onStopped} />
       </TooltipProvider>,
     );
 
@@ -180,7 +193,7 @@ describe("ActiveRecordingView", () => {
   it("enables session YOLO mode after explicit confirmation", async () => {
     render(
       <TooltipProvider>
-        <ActiveRecordingView autoStopMinutes={15} onStopped={() => {}} />
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={() => {}} />
       </TooltipProvider>,
     );
 

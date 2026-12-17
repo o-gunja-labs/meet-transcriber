@@ -46,6 +46,8 @@ function fileBasename(p: string): string {
 export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) {
   const qc = useQueryClient();
   const showToast = useUiStore((s) => s.showToast);
+  const pendingAssistantPrompt = useUiStore((s) => s.pendingAssistantPrompt);
+  const setPendingAssistantPrompt = useUiStore((s) => s.setPendingAssistantPrompt);
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
   const [harnessCommands, setHarnessCommands] = useState<HarnessCommand[]>(FALLBACK_MEET_COMMANDS);
@@ -70,13 +72,25 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   );
 
   useEffect(() => {
+    if (!pendingAssistantPrompt) return;
+    setInput(pendingAssistantPrompt);
+    setPendingAssistantPrompt(null);
+    requestAnimationFrame(() => inputRef.current?.focus());
+  }, [pendingAssistantPrompt, setPendingAssistantPrompt]);
+
+  useEffect(() => {
+    let cancelled = false;
     api
       .listHarnessCommands(recordingId)
       .then((res) => {
+        if (cancelled) return;
         if (res?.commands?.length) setHarnessCommands(res.commands);
         if (res?.provider) setHarnessProvider(res.provider);
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [recordingId]);
 
   const slashSuggestions = useMemo(
@@ -232,7 +246,10 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   }, [recordingId]);
 
   useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: "smooth" });
+    const el = bottomRef.current;
+    if (!el) return;
+    // При стриминге прокручиваем мгновенно (без лагов WebKit smooth-анимаций)
+    el.scrollIntoView({ behavior: streamingText ? "auto" : "smooth" });
   }, [
     visibleMessages.length,
     pendingMsg,
@@ -633,7 +650,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
                   send();
                 }
               }}
-              placeholder="Спросите о встрече (/ — команды и навыки) или вставьте скриншот (Cmd+V)…"
+              placeholder={`Спросите о встрече (/ — команды и навыки) или вставьте скриншот (${typeof navigator !== "undefined" && /mac/i.test(navigator.platform) ? "Cmd+V" : "Ctrl+V"})…`}
               className="block max-h-40 min-h-[52px] w-full resize-none bg-transparent px-4 pt-3 text-[13.5px] leading-relaxed text-foreground outline-none placeholder:text-muted/75"
             />
             <div className="flex items-center justify-between gap-2 px-2.5 pb-2 pt-1">

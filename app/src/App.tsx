@@ -1,29 +1,20 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, ArrowDownToLine, CheckCircle2, HardDrive, Info, Trash2, X } from "lucide-react";
 import { Button } from "./components/ui/button";
 import { Spinner } from "./components/ui/spinner";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import { ActivityDock } from "./components/ActivityDock";
 import { AppRail } from "./components/AppRail";
 import { CommandPalette } from "./components/CommandPalette";
 import { ErrorBoundary } from "./components/ErrorBoundary";
-import { FirstRunWizard } from "./components/FirstRunWizard";
-import {
-  formatStorageBytes,
-  LegacyCleanupDialog,
-} from "./components/LegacyCleanupDialog";
 import { RecordingBar } from "./components/RecordingBar";
 import { TermsDialog } from "./components/TermsDialog";
-import { UpgradeWizardDialog } from "./components/UpgradeWizardDialog";
-import { WhatsNewDialog } from "./components/WhatsNewDialog";
-import { ActiveRecordingView } from "./features/card/ActiveRecordingView";
 import { RecordingCard } from "./features/card/RecordingCard";
 import { LibraryHome } from "./features/recordings/LibraryHome";
 import { RecordingsSidebar } from "./features/recordings/RecordingsSidebar";
-import { SettingsView } from "./features/settings/SettingsView";
-import { VoicesView } from "./features/voices/VoicesView";
 import { trackActivity } from "./lib/activityStore";
+import { formatStorageBytes } from "./lib/format";
 import { api } from "./lib/ipc";
 import { useJobsStore } from "./lib/jobsStore";
 import { useRecordingStore } from "./lib/recordingStore";
@@ -35,6 +26,41 @@ import type {
   Settings,
   WatcherSnapshot,
 } from "./lib/types";
+
+const FirstRunWizard = lazy(() =>
+  import("./components/FirstRunWizard").then((m) => ({ default: m.FirstRunWizard })),
+);
+const LegacyCleanupDialog = lazy(() =>
+  import("./components/LegacyCleanupDialog").then((m) => ({ default: m.LegacyCleanupDialog })),
+);
+const UpgradeWizardDialog = lazy(() =>
+  import("./components/UpgradeWizardDialog").then((m) => ({ default: m.UpgradeWizardDialog })),
+);
+const WhatsNewDialog = lazy(() =>
+  import("./components/WhatsNewDialog").then((m) => ({ default: m.WhatsNewDialog })),
+);
+const ActiveRecordingView = lazy(() =>
+  import("./features/card/ActiveRecordingView").then((m) => ({ default: m.ActiveRecordingView })),
+);
+const SettingsView = lazy(() =>
+  import("./features/settings/SettingsView").then((m) => ({ default: m.SettingsView })),
+);
+const TasksView = lazy(() =>
+  import("./features/tasks/TasksView").then((m) => ({ default: m.TasksView })),
+);
+const VoicesView = lazy(() =>
+  import("./features/voices/VoicesView").then((m) => ({ default: m.VoicesView })),
+);
+
+function isInsideTerminal(target: EventTarget | null): boolean {
+  return target instanceof HTMLElement && Boolean(target.closest(".xterm, [data-agent-terminal]"));
+}
+
+const LazySectionFallback = (
+  <div className="flex flex-1 items-center justify-center">
+    <Spinner className="h-5 w-5 text-muted" />
+  </div>
+);
 
 export function App() {
   const qc = useQueryClient();
@@ -134,6 +160,13 @@ export function App() {
     staleTime: 60_000,
   });
 
+  const openTasksQ = useQuery({
+    queryKey: ["action-items", "open-count"],
+    queryFn: () => api.listActionItems({ status: "open" }),
+    enabled: Boolean(bootstrap),
+    staleTime: 20_000,
+  });
+
   const cleanLegacyMut = useMutation({
     mutationFn: (selectedIds?: string[]) =>
       trackActivity(
@@ -224,6 +257,7 @@ export function App() {
         limit: 500,
       }),
     enabled: Boolean(bootstrap),
+    placeholderData: keepPreviousData,
     staleTime: 15_000,
   });
 
@@ -329,17 +363,30 @@ export function App() {
         const uNav = await listen("nav:settings", () => {
           useUiStore.getState().setSection("settings");
         });
+        const uNavRec = await listen<string>("nav:recording", (e) => {
+          if (e.payload) {
+            useUiStore.getState().selectRecording(e.payload);
+            useUiStore.getState().setSection("recordings");
+          }
+        });
         const u4 = await listen<string>("library:updated", (e) => {
           qc.invalidateQueries({ queryKey: ["recordings"] });
+          qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
+          qc.invalidateQueries({ queryKey: ["action-items"] });
           if (e.payload) {
             qc.invalidateQueries({ queryKey: ["recording-detail", e.payload] });
+            qc.invalidateQueries({ queryKey: ["recording-slides", e.payload] });
+            qc.invalidateQueries({ queryKey: ["recording-agenda", e.payload] });
           }
+        });
+        const uTasks = await listen<string>("tasks:updated", () => {
+          qc.invalidateQueries({ queryKey: ["action-items"] });
         });
         const u5 = await listen<RecordingSnapshot>("recording:state", (e) => {
           useRecordingStore.getState().setRecording(e.payload);
         });
         const u6 = await listen<RecordingSnapshot>("recording:levels", (e) => {
-          useRecordingStore.getState().setRecording(e.payload);
+          useRecordingStore.getState().setRecordingLevels(e.payload);
         });
         const u7 = await listen<WatcherSnapshot>("watcher:state", (e) => {
           useRecordingStore.getState().setWatcher(e.payload);
@@ -368,13 +415,15 @@ export function App() {
           u3();
           u3err();
           uNav();
+          uNavRec();
           u4();
+          uTasks();
           u5();
           u6();
           u7();
           u8();
         } else {
-          cleanups.push(u1, u2, u3, u3err, uNav, u4, u5, u6, u7, u8);
+          cleanups.push(u1, u2, u3, u3err, uNav, uNavRec, u4, uTasks, u5, u6, u7, u8);
         }
       } catch {
         // В браузерном preview вне Tauri событий нет
@@ -479,11 +528,12 @@ export function App() {
     root.dataset.motion = motionEnabled ? "on" : "off";
   }, [aurora, isDark, motionEnabled]);
 
-  // Глобальные горячие клавиши ⌘K, ⌘1, ⌘2, ⌘,
+  // Глобальные горячие клавиши ⌘K, ⌘1, ⌘2, ⌘3, ⌘, (не перехватываем в PTY-терминале агента)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       if (!mod) return;
+      if (isInsideTerminal(e.target) && !e.metaKey) return;
       if (e.code === "KeyK") {
         e.preventDefault();
         setCommandPaletteOpen(true);
@@ -491,6 +541,9 @@ export function App() {
         e.preventDefault();
         setSection("recordings");
       } else if (e.code === "Digit2") {
+        e.preventDefault();
+        setSection("tasks");
+      } else if (e.code === "Digit3") {
         e.preventDefault();
         setSection("voices");
       } else if (e.code === "Comma") {
@@ -530,10 +583,11 @@ export function App() {
     }
   }, [clearToast, qc, selectRecording, setSection, showToast]);
 
-  // Горячая клавиша ⌘R / Ctrl+R для старта/остановки записи
+  // Горячая клавиша ⌘R / Ctrl+R для старта/остановки записи (не мешает Ctrl+R в PTY-терминале)
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.code === "KeyR" && !e.shiftKey && !e.altKey) {
+        if (isInsideTerminal(e.target) && !e.metaKey) return;
         e.preventDefault();
         handleToggleRecord().catch(() => {});
       }
@@ -611,6 +665,7 @@ export function App() {
         <AppRail
           isMac={isMac}
           syncing={syncMut.isPending}
+          openTasksCount={openTasksQ.data?.length ?? 0}
           hasUnreadWhatsNew={whatsNewSeen !== bootstrap.version}
           availableUpdateVersion={availableUpdateVersion}
           onSync={() => syncMut.mutate()}
@@ -732,22 +787,28 @@ export function App() {
                 />
                 <ErrorBoundary scope="card">
                   {selectedId === ACTIVE_RECORDING_ID && activeRecording.active ? (
-                    <ActiveRecordingView
-                      autoStopMinutes={
-                        bootstrap.settings.recording.auto_stop_silence_minutes ?? 15
-                      }
-                      onStopped={(id) => {
-                        qc.invalidateQueries({ queryKey: ["recordings"] });
-                        qc.invalidateQueries({ queryKey: ["bootstrap"] });
-                        selectRecording(id);
-                      }}
-                    />
+                    <Suspense fallback={LazySectionFallback}>
+                      <ActiveRecordingView
+                        mediaPort={bootstrap.media_port}
+                        mediaToken={bootstrap.media_token}
+                        autoStopMinutes={
+                          bootstrap.settings.recording.auto_stop_silence_minutes ?? 15
+                        }
+                        onStopped={(id) => {
+                          qc.invalidateQueries({ queryKey: ["recordings"] });
+                          qc.invalidateQueries({ queryKey: ["bootstrap"] });
+                          selectRecording(id);
+                        }}
+                      />
+                    </Suspense>
                   ) : selectedId && selectedId !== ACTIVE_RECORDING_ID ? (
                     <RecordingCard
+                      key={selectedId}
                       recordingId={selectedId}
                       mediaPort={bootstrap.media_port}
                       mediaToken={bootstrap.media_token}
                       voiceThreshold={bootstrap.settings.asr.voice_threshold}
+                      isMac={isMac}
                     />
                   ) : (
                     <LibraryHome
@@ -764,31 +825,43 @@ export function App() {
               </div>
             )}
 
+            {section === "tasks" && (
+              <ErrorBoundary scope="tasks">
+                <Suspense fallback={LazySectionFallback}>
+                  <TasksView ownerName={bootstrap.settings.asr.owner_name} />
+                </Suspense>
+              </ErrorBoundary>
+            )}
+
             {section === "voices" && (
               <ErrorBoundary scope="voices">
-                <VoicesView isMac={isMac} />
+                <Suspense fallback={LazySectionFallback}>
+                  <VoicesView isMac={isMac} />
+                </Suspense>
               </ErrorBoundary>
             )}
 
             {section === "settings" && (
               <ErrorBoundary scope="settings">
-                <SettingsView
-                  bootstrap={bootstrap}
-                  settings={bootstrap.settings}
-                  onPatch={(patch) => patchSettingsMut.mutate(patch)}
-                  saving={patchSettingsMut.isPending}
-                  isMac={isMac}
-                  onOpenWizard={() => {
-                    if (bootstrap.stats.total_recordings > 0 || hasLegacyToClean) {
-                      setUpgradeWizardOpen(true);
-                    } else {
-                      setWizardManualOpen(true);
-                    }
-                  }}
-                  onOpenWhatsNew={() => setWhatsNewOpen(true)}
-                  legacyReport={legacyQ.data ?? null}
-                  onOpenLegacyCleanup={() => setLegacyDialogOpen(true)}
-                />
+                <Suspense fallback={LazySectionFallback}>
+                  <SettingsView
+                    bootstrap={bootstrap}
+                    settings={bootstrap.settings}
+                    onPatch={(patch) => patchSettingsMut.mutate(patch)}
+                    saving={patchSettingsMut.isPending}
+                    isMac={isMac}
+                    onOpenWizard={() => {
+                      if (bootstrap.stats.total_recordings > 0 || hasLegacyToClean) {
+                        setUpgradeWizardOpen(true);
+                      } else {
+                        setWizardManualOpen(true);
+                      }
+                    }}
+                    onOpenWhatsNew={() => setWhatsNewOpen(true)}
+                    legacyReport={legacyQ.data ?? null}
+                    onOpenLegacyCleanup={() => setLegacyDialogOpen(true)}
+                  />
+                </Suspense>
               </ErrorBoundary>
             )}
           </div>
@@ -796,6 +869,7 @@ export function App() {
 
         <CommandPalette
           isDark={isDark}
+          isMac={isMac}
           onToggleTheme={handleToggleTheme}
           onSync={() => syncMut.mutate()}
           onOpenTerms={() => setTermsOpen(true)}
@@ -811,62 +885,72 @@ export function App() {
           onOpenChange={setTermsOpen}
         />
 
-        <WhatsNewDialog
-          open={whatsNewOpen && !showWizard}
-          version={bootstrap.version}
-          onOpenChange={handleWhatsNewChange}
-          onOpenSettings={() => setSection("settings")}
-          primaryLabel={
-            shouldOfferUpgradeWizard ? "Настроить Meet 1.0" : "Продолжить"
-          }
-          onPrimaryAction={
-            shouldOfferUpgradeWizard
-              ? () => {
-                  markWhatsNewSeen();
-                  setWhatsNewOpen(false);
-                  setUpgradeWizardOpen(true);
-                }
-              : undefined
-          }
-        />
+        <Suspense fallback={null}>
+          {whatsNewOpen && !showWizard && (
+            <WhatsNewDialog
+              open={whatsNewOpen && !showWizard}
+              version={bootstrap.version}
+              onOpenChange={handleWhatsNewChange}
+              onOpenSettings={() => setSection("settings")}
+              primaryLabel={
+                shouldOfferUpgradeWizard ? "Настроить Meet 1.0" : "Продолжить"
+              }
+              onPrimaryAction={
+                shouldOfferUpgradeWizard
+                  ? () => {
+                      markWhatsNewSeen();
+                      setWhatsNewOpen(false);
+                      setUpgradeWizardOpen(true);
+                    }
+                  : undefined
+              }
+            />
+          )}
 
-        <UpgradeWizardDialog
-          open={upgradeWizardOpen && !showWizard && !whatsNewOpen}
-          isMac={isMac}
-          version={bootstrap.version}
-          settings={bootstrap.settings}
-          recordingsCount={bootstrap.stats.total_recordings}
-          voicesCount={bootstrap.stats.voices_count}
-          legacyReport={legacyQ.data ?? null}
-          cleaningLegacy={cleanLegacyMut.isPending}
-          onCleanLegacy={(ids) => cleanLegacyMut.mutate(ids)}
-          onPatchSettings={(patch) => patchSettingsMut.mutate(patch)}
-          onOpenChange={setUpgradeWizardOpen}
-          onComplete={handleCompleteUpgradeWizard}
-        />
+          {upgradeWizardOpen && !showWizard && (
+            <UpgradeWizardDialog
+              open={upgradeWizardOpen && !showWizard && !whatsNewOpen}
+              isMac={isMac}
+              version={bootstrap.version}
+              settings={bootstrap.settings}
+              recordingsCount={bootstrap.stats.total_recordings}
+              voicesCount={bootstrap.stats.voices_count}
+              legacyReport={legacyQ.data ?? null}
+              cleaningLegacy={cleanLegacyMut.isPending}
+              onCleanLegacy={(ids) => cleanLegacyMut.mutate(ids)}
+              onPatchSettings={(patch) => patchSettingsMut.mutate(patch)}
+              onOpenChange={setUpgradeWizardOpen}
+              onComplete={handleCompleteUpgradeWizard}
+            />
+          )}
 
-        <LegacyCleanupDialog
-          open={legacyDialogOpen}
-          report={legacyQ.data ?? null}
-          busy={cleanLegacyMut.isPending}
-          onOpenChange={setLegacyDialogOpen}
-          onConfirm={(ids) => cleanLegacyMut.mutate(ids)}
-        />
+          {legacyDialogOpen && (
+            <LegacyCleanupDialog
+              open={legacyDialogOpen}
+              report={legacyQ.data ?? null}
+              busy={cleanLegacyMut.isPending}
+              onOpenChange={setLegacyDialogOpen}
+              onConfirm={(ids) => cleanLegacyMut.mutate(ids)}
+            />
+          )}
 
-        <FirstRunWizard
-          open={showWizard}
-          isMac={isMac}
-          onOpenTerms={() => setTermsOpen(true)}
-          onFinish={() => {
-            setWizardManualOpen(false);
-            patchSettingsMut.mutate({
-              ui: {
-                wizard_completed: true,
-                terms_accepted: new Date().toISOString().slice(0, 10),
-              },
-            });
-          }}
-        />
+          {showWizard && (
+            <FirstRunWizard
+              open={showWizard}
+              isMac={isMac}
+              onOpenTerms={() => setTermsOpen(true)}
+              onFinish={() => {
+                setWizardManualOpen(false);
+                patchSettingsMut.mutate({
+                  ui: {
+                    wizard_completed: true,
+                    terms_accepted: new Date().toISOString().slice(0, 10),
+                  },
+                });
+              }}
+            />
+          )}
+        </Suspense>
 
         <ActivityDock />
 

@@ -280,7 +280,10 @@ export function RediarizeDialog({
                 ) : (
                   <ul className="space-y-2">
                     {(speakersQ.data?.speakers ?? []).map((spk) => {
-                      const start = sampleStartOf(spk.name);
+                      const start =
+                        typeof spk.sample_start === "number"
+                          ? spk.sample_start
+                          : sampleStartOf(spk.name);
                       return (
                         <li
                           key={spk.name}

@@ -432,8 +432,8 @@ pub fn apply_replacements_to_folder(folder: &Path, rules: &[ReplacementRule]) ->
     let Ok(mut tr) = serde_json::from_str::<meet_core::Transcript>(&raw) else {
         return 0;
     };
-    let mut changed = 0usize;
-    for seg in &mut tr.segments {
+    let mut changed_indices = Vec::new();
+    for (idx, seg) in tr.segments.iter_mut().enumerate() {
         let mut text = seg.text.clone();
         for rule in rules {
             if rule.find.trim().is_empty() {
@@ -447,15 +447,18 @@ pub fn apply_replacements_to_folder(folder: &Path, rules: &[ReplacementRule]) ->
         }
         if text != seg.text {
             seg.text = text;
-            changed += 1;
+            changed_indices.push(idx);
         }
     }
-    if changed > 0 {
+    if !changed_indices.is_empty() {
+        let _ = write_atomic(&folder.join("transcript.json.bak"), raw.as_bytes());
         if let Ok(out) = serde_json::to_string_pretty(&tr) {
             let _ = write_atomic(&tr_path, out.as_bytes());
         }
+        meet_store::speakers::invalidate_words_for_indices(folder, &changed_indices);
+        meet_store::speakers::sync_transcript_markdown(folder, &tr.segments);
     }
-    changed
+    changed_indices.len()
 }
 
 pub fn replace_case_insensitive(text: &str, find: &str, replace: &str) -> String {
@@ -1011,9 +1014,16 @@ where
     }
     #[cfg(target_os = "windows")]
     {
-        Command::new(&target_path)
-            .spawn()
-            .map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
+        let is_msi = target_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("msi"));
+        let spawn_res = if is_msi {
+            Command::new("msiexec").arg("/i").arg(&target_path).spawn()
+        } else {
+            Command::new(&target_path).spawn()
+        };
+        spawn_res.map_err(|e| format!("Не удалось запустить установщик: {e}"))?;
         Ok(UpdateInstallResult {
             installed_path: target_path.to_string_lossy().into_owned(),
             sha256_verified,
@@ -1639,18 +1649,7 @@ pub fn install_cli_in_path() -> Result<CliInstallStatus, String> {
             .output()
             .map_err(|e| format!("Не удалось прочитать HKCU\\Environment\\Path: {e}"))?;
         let out = String::from_utf8_lossy(&query.stdout);
-        let cur_path = out
-            .lines()
-            .find_map(|line| {
-                let t = line.trim();
-                if t.to_ascii_lowercase().starts_with("path") {
-                    let parts: Vec<&str> = t.splitn(3, char::is_whitespace).collect();
-                    parts.get(2).map(|s| s.trim().to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_default();
+        let cur_path = parse_windows_reg_path(&out).unwrap_or_default();
         let already = cur_path
             .split(';')
             .any(|p| p.trim().eq_ignore_ascii_case(dir_str.trim()));
@@ -1682,6 +1681,27 @@ pub fn install_cli_in_path() -> Result<CliInstallStatus, String> {
     }
 
     Ok(cli_install_status())
+}
+
+/// Извлечь значение `Path` из вывода `reg query HKCU\Environment /v Path` без захвата типа `REG_EXPAND_SZ`/`REG_SZ`.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn parse_windows_reg_path(output: &str) -> Option<String> {
+    output.lines().find_map(|line| {
+        let t = line.trim();
+        let lower = t.to_ascii_lowercase();
+        if !lower.starts_with("path") {
+            return None;
+        }
+        let rest = t[4..].trim_start();
+        for reg_type in ["REG_EXPAND_SZ", "REG_SZ"] {
+            if rest.len() >= reg_type.len()
+                && rest[..reg_type.len()].eq_ignore_ascii_case(reg_type)
+            {
+                return Some(rest[reg_type.len()..].trim().to_string());
+            }
+        }
+        None
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2036,6 +2056,7 @@ pub fn merge_recordings(
 
     let mut merged_segments: Vec<meet_core::Segment> = Vec::new();
     let mut merged_word_items: Vec<serde_json::Value> = Vec::new();
+    let mut any_words = false;
     let mut merged_summaries: Vec<String> = Vec::new();
     let mut offset_s = 0.0f64;
 
@@ -2082,27 +2103,23 @@ pub fn merge_recordings(
             }
         }
 
-        // 2. Смещаем сегменты транскрипта
+        // 2. Смещаем сегменты транскрипта и синхронно 1:1 собираем words.json
         if let Some(ref tr) = det.transcript {
-            for seg in &tr.segments {
+            let words_groups = det.words.as_deref().unwrap_or(&[]);
+            for (seg_idx, seg) in tr.segments.iter().enumerate() {
                 if seg.end > part_dur_s {
                     part_dur_s = seg.end;
                 }
                 let mut shifted = seg.clone();
                 shifted.start += offset_s;
                 shifted.end += offset_s;
-                merged_segments.push(shifted);
-            }
-        }
 
-        // 3. Смещаем words.json если есть
-        if let Some(ref words_groups) = det.words {
-            for wg in words_groups {
-                if wg.is_empty() {
-                    continue;
+                let wg = words_groups.get(seg_idx).map(Vec::as_slice).unwrap_or(&[]);
+                if !wg.is_empty() {
+                    any_words = true;
                 }
-                let s0 = wg.first().map(|w| w.start + offset_s).unwrap_or(offset_s);
-                let e0 = wg.last().map(|w| w.end + offset_s).unwrap_or(offset_s);
+                let s0 = wg.first().map(|w| w.start + offset_s).unwrap_or(shifted.start);
+                let e0 = wg.last().map(|w| w.end + offset_s).unwrap_or(shifted.end);
                 let ws: Vec<serde_json::Value> = wg
                     .iter()
                     .map(|w| {
@@ -2118,6 +2135,8 @@ pub fn merge_recordings(
                     (e0 * 100.0).round() / 100.0,
                     ws
                 ]));
+
+                merged_segments.push(shifted);
             }
         }
 
@@ -2170,7 +2189,7 @@ pub fn merge_recordings(
         write_atomic(&dest_dir.join("transcript.json"), &tr_bytes).map_err(|e| e.to_string())?;
     }
 
-    if !merged_word_items.is_empty() {
+    if any_words && !merged_word_items.is_empty() {
         let w_json = serde_json::json!({ "version": 1, "items": merged_word_items });
         let w_bytes = serde_json::to_vec(&w_json).map_err(|e| e.to_string())?;
         write_atomic(&dest_dir.join("words.json"), &w_bytes).map_err(|e| e.to_string())?;
@@ -2387,6 +2406,19 @@ mod tests {
         assert!(parse_sha256_sums(&sums, "other.dmg").is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_windows_reg_path_strips_reg_type_prefix() {
+        let sample = "\r\nHKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    C:\\Users\\user\\bin;C:\\Program Files\\Meet\r\n\r\n";
+        assert_eq!(
+            parse_windows_reg_path(sample).as_deref(),
+            Some(r"C:\Users\user\bin;C:\Program Files\Meet")
+        );
+        let sample_sz = "    Path    REG_SZ    C:\\Tools\n";
+        assert_eq!(parse_windows_reg_path(sample_sz).as_deref(), Some(r"C:\Tools"));
+        let empty = "    Path    REG_EXPAND_SZ    \n";
+        assert_eq!(parse_windows_reg_path(empty).as_deref(), Some(""));
     }
 
     #[test]

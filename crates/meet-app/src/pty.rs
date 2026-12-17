@@ -314,6 +314,23 @@ fn which_simple(name: &str) -> Option<PathBuf> {
     None
 }
 
+fn command_builder_for_bin(bin: String) -> CommandBuilder {
+    #[cfg(target_os = "windows")]
+    {
+        let ext = Path::new(&bin)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+            let mut c = CommandBuilder::new("cmd.exe");
+            c.arg("/C");
+            c.arg(&bin);
+            return c;
+        }
+    }
+    CommandBuilder::new(bin)
+}
+
 fn build_agent_command(
     provider: &str,
     folder: &Path,
@@ -328,7 +345,7 @@ fn build_agent_command(
                 "Claude Code не найден в PATH. Установите `claude` или выберите другую оболочку."
                     .to_string()
             })?;
-            let mut c = CommandBuilder::new(bin);
+            let mut c = command_builder_for_bin(bin);
             c.args(["--append-system-prompt", AGENT_PROMPT]);
             if let Some(ref kb) = kb_dir {
                 c.args(["--add-dir", &kb.to_string_lossy()]);
@@ -344,7 +361,7 @@ fn build_agent_command(
                 "Antigravity CLI (`agy`) не найден в PATH. Установите `agy` или выберите другую оболочку."
                     .to_string()
             })?;
-            let mut c = CommandBuilder::new(bin);
+            let mut c = command_builder_for_bin(bin);
             if let Some(ref kb) = kb_dir {
                 c.args(["--add-dir", &kb.to_string_lossy()]);
             }
@@ -355,7 +372,7 @@ fn build_agent_command(
                 "OpenAI Codex (`codex`) не найден в PATH. Установите `codex` или выберите другую оболочку."
                     .to_string()
             })?;
-            let mut c = CommandBuilder::new(bin);
+            let mut c = command_builder_for_bin(bin);
             c.args(["-c", &format!("developer_instructions={AGENT_PROMPT}")]);
             if let Some(ref kb) = kb_dir {
                 c.args(["--add-dir", &kb.to_string_lossy()]);
@@ -413,13 +430,21 @@ fn sanitize_pty_env(
     }
 }
 
-/// Создать читаемый `transcript.md` в папке записи, если его ещё нет, но есть `transcript.json`.
+/// Создать или актуализировать читаемый `transcript.md` из `transcript.json`.
 fn ensure_transcript_md(folder: &Path) {
     let md_path = folder.join("transcript.md");
-    if md_path.is_file() {
-        return;
-    }
     let tr_path = folder.join("transcript.json");
+    if md_path.is_file() {
+        let md_mtime = fs::metadata(&md_path).and_then(|m| m.modified()).ok();
+        let tr_mtime = fs::metadata(&tr_path).and_then(|m| m.modified()).ok();
+        if let (Some(md_t), Some(tr_t)) = (md_mtime, tr_mtime) {
+            if md_t >= tr_t {
+                return;
+            }
+        } else {
+            return;
+        }
+    }
     let Ok(raw) = fs::read_to_string(&tr_path) else {
         return;
     };

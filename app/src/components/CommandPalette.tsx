@@ -4,6 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   FileText,
   Home,
+  ListChecks,
   Mic,
   Moon,
   RefreshCw,
@@ -19,6 +20,7 @@ import { api } from "../lib/ipc";
 import { formatDateTime, formatShortDuration } from "../lib/format";
 import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore } from "../lib/store";
+import { SafeSnippet } from "./SafeSnippet";
 
 interface Props {
   onToggleTheme: () => void;
@@ -27,6 +29,7 @@ interface Props {
   onOpenWhatsNew?: () => void;
   onToggleRecord: () => void;
   isDark: boolean;
+  isMac?: boolean;
 }
 
 export function CommandPalette({
@@ -36,6 +39,7 @@ export function CommandPalette({
   onOpenWhatsNew,
   onToggleRecord,
   isDark,
+  isMac = true,
 }: Props) {
   const open = useUiStore((s) => s.commandPaletteOpen);
   const setOpen = useUiStore((s) => s.setCommandPaletteOpen);
@@ -45,27 +49,35 @@ export function CommandPalette({
   const isRecording = useRecordingStore((s) => s.recording.active);
 
   const [query, setQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
   const [cursor, setCursor] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
+  useEffect(() => {
+    const t = window.setTimeout(() => setDebouncedQuery(query), 140);
+    return () => window.clearTimeout(t);
+  }, [query]);
+
   const { data: hits = [] } = useQuery({
-    queryKey: ["cmd-search", query],
+    queryKey: ["cmd-search", debouncedQuery],
     queryFn: () =>
       api.listRecordings({
-        q: query.trim() || null,
+        q: debouncedQuery.trim() || null,
         limit: 8,
       }),
     enabled: open,
     staleTime: 10_000,
   });
 
+  const mod = isMac ? "⌘" : "Ctrl+";
+
   const actions = useMemo(
     () => [
       {
         id: "act-record",
         label: isRecording ? "Остановить текущую запись" : "Начать новую запись",
-        shortcut: "⌘R",
+        shortcut: `${mod}R`,
         icon: isRecording ? Square : Mic,
         run: onToggleRecord,
       },
@@ -74,7 +86,7 @@ export function CommandPalette({
             {
               id: "act-home",
               label: "Перейти на главную встреч",
-              shortcut: "⌘1",
+              shortcut: `${mod}1`,
               icon: Home,
               run: () => {
                 setSection("recordings");
@@ -93,16 +105,23 @@ export function CommandPalette({
         },
       },
       {
+        id: "act-tasks",
+        label: "Открыть задачи и обещания",
+        shortcut: `${mod}2`,
+        icon: ListChecks,
+        run: () => setSection("tasks"),
+      },
+      {
         id: "act-voices",
         label: "Открыть базу голосов",
-        shortcut: "⌘2",
+        shortcut: `${mod}3`,
         icon: Users,
         run: () => setSection("voices"),
       },
       {
         id: "act-settings",
         label: "Открыть настройки",
-        shortcut: "⌘,",
+        shortcut: `${mod},`,
         icon: SettingsIcon,
         run: () => setSection("settings"),
       },
@@ -143,7 +162,19 @@ export function CommandPalette({
           ]
         : []),
     ],
-    [isDark, isRecording, onOpenTerms, onSync, onToggleRecord, onToggleTheme, selectRecording, selectedId, setSection],
+    [
+      isDark,
+      isRecording,
+      mod,
+      onOpenTerms,
+      onOpenWhatsNew,
+      onSync,
+      onToggleRecord,
+      onToggleTheme,
+      selectRecording,
+      selectedId,
+      setSection,
+    ],
   );
 
   const filteredActions = useMemo(() => {
@@ -262,10 +293,9 @@ export function CommandPalette({
                         </span>
                       </div>
                       {rec.snippet ? (
-                        <p
-                          className="mt-0.5 line-clamp-1 text-xs text-muted"
-                          dangerouslySetInnerHTML={{ __html: rec.snippet }}
-                        />
+                        <p className="mt-0.5 line-clamp-1 text-xs text-muted">
+                          <SafeSnippet snippet={rec.snippet} />
+                        </p>
                       ) : (
                         <p className="mt-0.5 text-xs text-muted">
                           {formatShortDuration(rec.duration_s)}

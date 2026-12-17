@@ -356,6 +356,22 @@ export function AudioSettings({ settings, onPatch, isMac }: Props) {
               className="w-44"
             />
           </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div className="min-w-0">
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Автозахват слайдов экрана</span>
+                <InfoTip text="Во время записи Meet раз в 10 секунд проверяет экран и сохраняет PNG-кадр, только если картинка заметно изменилась (сменился слайд, схема или график). Кадры прикрепляются к карточке встречи и выгружаются в Obsidian." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Можно также быстро включать и выключать прямо в шапке идущей встречи
+              </div>
+            </div>
+            <Switch
+              checked={Boolean(settings.recording.auto_slides)}
+              onCheckedChange={(v) => onPatch({ recording: { auto_slides: v } })}
+            />
+          </div>
         </div>
       </section>
 

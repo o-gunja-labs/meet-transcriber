@@ -25,15 +25,62 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const SEGMENT_GAP_S: f64 = 1.5;
-const VAD_PAD_S: f64 = 0.12;
+const VAD_PAD_S: f64 = 0.30;
 const RNNT_PREFIX_SILENCE_S: f64 = 0.15;
 const RNNT_PREFIX_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 15) / 100; // 0.15 s
 const RNNT_TAIL_SILENCE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 4) / 10; // 0.4 s
-const RMS_VALLEY_WIN_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 20) / 100; // 200 ms
-const RMS_VALLEY_HOP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 2) / 100; // 20 ms
-const OVERLAP_HALF_S: f64 = 0.25; // 0.5 s total overlap
-const HOTWORDS_SCORE_DEFAULT: f32 = 1.2;
+const FRAME_RMS_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 2) / 100; // 20 ms
+const MIN_PAUSE_FRAMES: usize = 7; // 140 ms (длиннее смычки взрывных согласных п/т/к)
+const HOTWORDS_SCORE_DEFAULT: f32 = 0.85;
 const HOTWORDS_MAX_ACTIVE_PATHS: i32 = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModelFamily {
+    GigaAm,
+    Parakeet,
+    Whisper,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ChunkProfile {
+    max_chunk_s: f64,
+    target_chunk_s: f64,
+    min_chunk_s: f64,
+    max_gap_s: f64,
+    pad_s: f64,
+    overlap_half_s: f64,
+}
+
+impl ModelFamily {
+    fn chunk_profile(self) -> ChunkProfile {
+        match self {
+            ModelFamily::GigaAm => ChunkProfile {
+                max_chunk_s: 23.5,
+                target_chunk_s: 16.0,
+                min_chunk_s: 5.0,
+                max_gap_s: 2.5,
+                pad_s: VAD_PAD_S,
+                overlap_half_s: 0.50,
+            },
+            ModelFamily::Parakeet => ChunkProfile {
+                max_chunk_s: 26.0,
+                target_chunk_s: 18.0,
+                min_chunk_s: 5.0,
+                max_gap_s: 2.5,
+                pad_s: VAD_PAD_S,
+                overlap_half_s: 0.50,
+            },
+            ModelFamily::Whisper => ChunkProfile {
+                max_chunk_s: 28.5,
+                target_chunk_s: 22.0,
+                min_chunk_s: 6.0,
+                max_gap_s: 3.0,
+                pad_s: 0.35,
+                overlap_half_s: 0.60,
+            },
+        }
+    }
+}
 
 const PHANTOM_PHRASES: &[&str] = &[
     "субтитры создавал",
@@ -90,6 +137,7 @@ pub struct AsrEngine {
     preset: String,
     language: String,
     provider: String,
+    family: ModelFamily,
     is_whisper: bool,
     supports_hotwords: bool,
     tokens_vocab: HashMap<String, usize>,
@@ -135,13 +183,15 @@ impl AsrEngine {
         let vad = create_silero_vad(&vad_file)?;
 
         let model_id = preset_model_id(preset);
-        let is_whisper = matches!(
-            model_id,
+        let family = match model_id {
             MODEL_WHISPER_TURBO_RU
-                | MODEL_WHISPER_TURBO
-                | MODEL_WHISPER_LARGE_V3
-                | MODEL_WHISPER_MEDIUM
-        );
+            | MODEL_WHISPER_TURBO
+            | MODEL_WHISPER_LARGE_V3
+            | MODEL_WHISPER_MEDIUM => ModelFamily::Whisper,
+            MODEL_PARAKEET_TDT_V3 => ModelFamily::Parakeet,
+            _ => ModelFamily::GigaAm,
+        };
+        let is_whisper = family == ModelFamily::Whisper;
         // Контекстный boosting (modified_beam_search + hotwords) поддерживается для GigaAM RNN-T
         let supports_hotwords = matches!(model_id, MODEL_GIGAAM_V4 | MODEL_GIGAAM_V3);
         let tokens_vocab = if supports_hotwords {
@@ -216,6 +266,7 @@ impl AsrEngine {
             preset: preset.to_string(),
             language: language.to_string(),
             provider: active_provider,
+            family,
             is_whisper,
             supports_hotwords,
             tokens_vocab,
@@ -322,12 +373,13 @@ impl AsrEngine {
         if pcm.is_empty() {
             return Ok(Vec::new());
         }
-        let spans = self.run_vad(pcm);
+        let conditioned = condition_audio_for_asr(pcm);
+        let spans = self.run_vad(&conditioned);
         if is_cancelled(cancel) {
             return Err(AsrError::Cancelled);
         }
         let mut by_track = self.transcribe_tracks_with_vad_cancellable(
-            &[(track, pcm, spans)],
+            &[(track, conditioned.as_slice(), spans)],
             hotwords,
             cancel,
             on_progress,
@@ -362,12 +414,13 @@ impl AsrEngine {
         };
         self.ensure_recognizer_for_hotwords(tokenized_hw.as_deref());
 
+        let profile = self.family.chunk_profile();
         let mut items: Vec<(String, usize, VadChunk<'_>)> = Vec::new();
         for (track_name, pcm, spans) in tracks {
             if pcm.is_empty() || spans.is_empty() {
                 continue;
             }
-            let track_chunks = build_vad_chunks(spans.clone(), pcm, 20.0, 0.6);
+            let track_chunks = build_smart_chunks(spans.clone(), pcm, profile);
             for (local_idx, chunk) in track_chunks.into_iter().enumerate() {
                 items.push(((*track_name).to_string(), local_idx, chunk));
             }
@@ -404,17 +457,17 @@ impl AsrEngine {
         let workers = env_workers.unwrap_or(default_workers).min(total);
         let use_parallel_decode = workers > 1 && total >= 3;
 
-        let mut results_per_item: Vec<Vec<RawSegment>> = vec![Vec::new(); total];
+        let mut results_per_item: Vec<Option<DecodedChunk>> = (0..total).map(|_| None).collect();
 
         if use_parallel_decode {
-            // LPT-планирование (Longest Processing Time first): самые длинные 15–20 с чанки
+            // LPT-планирование (Longest Processing Time first): самые длинные чанки
             // уходят в работу первыми, чтобы исключить длинный хвост ожидания в конце.
             let mut order: Vec<usize> = (0..total).collect();
             order.sort_by(|&a, &b| items[b].2.samples.len().cmp(&items[a].2.samples.len()));
 
             let next_pos = std::sync::atomic::AtomicUsize::new(0);
             let (tx, rx) = std::sync::mpsc::channel::<()>();
-            let slots: Vec<Mutex<Option<Vec<RawSegment>>>> =
+            let slots: Vec<Mutex<Option<Option<DecodedChunk>>>> =
                 (0..total).map(|_| Mutex::new(None)).collect();
 
             std::thread::scope(|s| {
@@ -436,15 +489,14 @@ impl AsrEngine {
                                 break;
                             }
                             let idx = order_ref[pos];
-                            let (ref track, _, ref chunk) = items_ref[idx];
-                            let segs = decode_single_chunk(
+                            let (_, _, ref chunk) = items_ref[idx];
+                            let decoded = decode_chunk_raw(
                                 recognizer,
                                 chunk,
                                 is_whisper,
-                                track,
                                 &mut padded_buf,
                             );
-                            *slots_ref[idx].lock().unwrap() = Some(segs);
+                            *slots_ref[idx].lock().unwrap() = Some(decoded);
                             let _ = tx_w.send(());
                         }
                     });
@@ -461,31 +513,34 @@ impl AsrEngine {
                 return Err(AsrError::Cancelled);
             }
             for (idx, slot) in slots.into_iter().enumerate() {
-                if let Some(segs) = slot.into_inner().unwrap() {
-                    results_per_item[idx] = segs;
+                if let Some(decoded) = slot.into_inner().unwrap() {
+                    results_per_item[idx] = decoded;
                 }
             }
         } else {
             let mut padded_buf: Vec<f32> = Vec::new();
-            for (idx, (track, _, chunk)) in items.iter().enumerate() {
+            for (idx, (_, _, chunk)) in items.iter().enumerate() {
                 if is_cancelled(cancel) {
                     return Err(AsrError::Cancelled);
                 }
-                results_per_item[idx] = decode_single_chunk(
-                    recognizer,
-                    chunk,
-                    self.is_whisper,
-                    track,
-                    &mut padded_buf,
-                );
+                results_per_item[idx] =
+                    decode_chunk_raw(recognizer, chunk, self.is_whisper, &mut padded_buf);
                 on_progress(idx + 1, total);
             }
         }
 
-        // Собираем результаты по дорожкам, сохраняя строгий хронологический порядок исходных чанков
+        // Собираем декодированные чанки по дорожкам в строгом хронологическом порядке,
+        // сшивая перекрытия по словам (text-aware overlap stitching), а затем деля на реплики.
+        let mut by_track_chunks: HashMap<String, Vec<DecodedChunk>> = HashMap::new();
+        for ((track, _, _), decoded_opt) in items.into_iter().zip(results_per_item) {
+            if let Some(decoded) = decoded_opt {
+                by_track_chunks.entry(track).or_default().push(decoded);
+            }
+        }
         let mut out_by_track: HashMap<String, Vec<RawSegment>> = HashMap::new();
-        for ((track, _, _), segs) in items.into_iter().zip(results_per_item) {
-            out_by_track.entry(track).or_default().extend(segs);
+        for (track, chunks_dec) in by_track_chunks {
+            let segs = stitch_and_split_track(&track, chunks_dec);
+            out_by_track.insert(track, segs);
         }
         Ok(out_by_track)
     }
@@ -589,23 +644,22 @@ impl AsrEngine {
         if pcm_16k.len() < 2400 {
             return Vec::new();
         }
-        let end_s = start_s + pcm_16k.len() as f64 / TARGET_SAMPLE_RATE as f64;
+        let conditioned = condition_audio_for_asr(pcm_16k);
+        let end_s = start_s + conditioned.len() as f64 / TARGET_SAMPLE_RATE as f64;
         let chunk = VadChunk {
             start: start_s,
             end: end_s,
-            samples: pcm_16k,
+            samples: &conditioned,
             keep_from: None,
             keep_until: None,
         };
         let cache = self.recognizer_cache.lock().unwrap();
         let mut padded_buf = Vec::new();
-        decode_single_chunk(
-            &cache.recognizer,
-            &chunk,
-            self.is_whisper,
-            track,
-            &mut padded_buf,
-        )
+        let Some(dec) = decode_chunk_raw(&cache.recognizer, &chunk, self.is_whisper, &mut padded_buf)
+        else {
+            return Vec::new();
+        };
+        split_into_utterances(dec.words, &dec.text, dec.start, dec.end, track, dec.avg_conf)
     }
 }
 
@@ -617,9 +671,9 @@ pub fn create_live_vad(models_dir: &Path) -> Result<VoiceActivityDetector, AsrEr
     let vad_cfg = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(vad_file.to_string_lossy().into_owned()),
-            threshold: 0.45,
+            threshold: 0.38,
             min_silence_duration: 0.65,
-            min_speech_duration: 0.25,
+            min_speech_duration: 0.22,
             window_size: 512,
             max_speech_duration: 8.0,
         },
@@ -707,13 +761,15 @@ fn create_silero_vad(vad_file: &Path) -> Result<VoiceActivityDetector, AsrError>
     let vad_cfg = VadModelConfig {
         silero_vad: SileroVadModelConfig {
             model: Some(vad_file.to_string_lossy().into_owned()),
-            threshold: 0.38,
-            min_silence_duration: 0.28,
-            min_speech_duration: 0.15,
+            // Более бережный порог 0.32 лучше ловит тихие начала/окончания слов и тихих спикеров
+            // (низкочастотный гул уже убран HPF 70 Гц в `condition_audio_for_asr`).
+            threshold: 0.32,
+            min_silence_duration: 0.30,
+            min_speech_duration: 0.12,
             window_size: 512,
-            // Позволяем длинной речи доходить до нашего RMS-valley сплиттера
-            // вместо слепого разреза на 20 с посреди слова.
-            max_speech_duration: 45.0,
+            // Даём длинным монологам целиком доходить до умного DP-сплиттера по медианным паузам,
+            // чтобы Silero никогда слепо не резал слово на 20-й секунде.
+            max_speech_duration: 60.0,
         },
         sample_rate: TARGET_SAMPLE_RATE as i32,
         // 1 поток на Silero VAD критически важен: 21 000 вызовов по 32 мс без пробуждения пула потоков
@@ -761,14 +817,137 @@ fn run_vad_with(vad: &VoiceActivityDetector, samples: &[f32]) -> Vec<(f64, f64)>
     out
 }
 
-fn decode_single_chunk(
+/// Мягкий лимитер: линеен до `0.90`, плавно сжимает пики в `(0.90, 1.0)` без жёсткого клиппинга.
+#[inline]
+fn soft_limit(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax <= 0.90 {
+        x
+    } else {
+        x.signum() * (0.90 + 0.10 * ((ax - 0.90) / 0.10).tanh())
+    }
+}
+
+/// Подготовка 16 кГц моно PCM для VAD и ASR:
+/// 1) 1st-order High-Pass ~70 Гц (снимает DC-смещение, гул 50/60 Гц, задувание в микрофон);
+/// 2) мягкая нормализация по 85-му перцентилю активной речи (подтягивает тихий микрофон/звонок
+///    в рабочий диапазон Silero VAD и INT8 ONNX до целевого RMS ~0.09, не усиливая пустой шум).
+pub fn condition_audio_for_asr(pcm: &[f32]) -> Vec<f32> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    // 1. High-pass фильтр ~70 Гц при Fs = 16000 Гц: alpha = 1 / (1 + 2*pi*70/16000) ≈ 0.9732
+    const HP_ALPHA: f32 = 0.9732;
+    let mut out = Vec::with_capacity(pcm.len());
+    let mut prev_x = 0.0f32;
+    let mut prev_y = 0.0f32;
+    for &raw in pcm {
+        let x = if raw.is_finite() { raw } else { 0.0 };
+        let y = HP_ALPHA * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = y;
+        out.push(y);
+    }
+
+    // 2. Оцениваем шумовой пол (20-й перцентиль) и уровень реальной речи (90-й перцентиль кадров
+    //    с SNR >= +10 дБ над шумом) по 100 мс кадрам, чтобы НИКОГДА не усиливать пустой фон/эхо!
+    const FRAME_100MS: usize = TARGET_SAMPLE_RATE as usize / 10;
+    let mut all_rms: Vec<f32> = Vec::with_capacity(out.len() / FRAME_100MS + 1);
+    for frame in out.chunks(FRAME_100MS) {
+        if frame.len() < FRAME_100MS / 4 {
+            continue;
+        }
+        let sum_sq: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        let rms = (sum_sq / frame.len() as f64).sqrt() as f32;
+        if rms > 1e-5 {
+            all_rms.push(rms);
+        }
+    }
+    if all_rms.is_empty() {
+        return out;
+    }
+    all_rms.sort_by(|a, b| a.total_cmp(b));
+    let noise_floor = all_rms[(all_rms.len() * 20 / 100).min(all_rms.len() - 1)];
+    let speech_floor = (noise_floor * 3.0).max(0.008);
+    let speech_rms: Vec<f32> = all_rms
+        .iter()
+        .copied()
+        .filter(|&r| r >= speech_floor)
+        .collect();
+    if speech_rms.len() < 3 {
+        // Нет уверенной речи выше шумового пола — не задираем тишину/фон
+        return out;
+    }
+    let speech_p90 = speech_rms[(speech_rms.len() * 90 / 100).min(speech_rms.len() - 1)];
+    // Ограничиваем усиление так, чтобы шумовой пол после нормализации не превышал 0.009
+    let max_gain_by_noise = (0.009 / noise_floor.max(1e-5)).clamp(1.0, 4.0);
+    if speech_p90 < 0.085 {
+        let gain = (0.09 / speech_p90).min(max_gain_by_noise);
+        if gain > 1.08 {
+            for s in &mut out {
+                *s = soft_limit(*s * gain);
+            }
+        }
+    }
+    out
+}
+
+/// Вычислить мягкий локальный коэффициент усиления для отдельного чанка.
+/// Спасает тихого собеседника на групповом созвоне (когда другой участник на той же дорожке громкий),
+/// но не усиливает ровный фоновый шум (проверяет контраст `p75 / p15`).
+fn compute_chunk_gain(samples: &[f32]) -> f32 {
+    const WIN_50MS: usize = TARGET_SAMPLE_RATE as usize / 20; // 800 сэмплов
+    if samples.len() < WIN_50MS * 3 {
+        return 1.0;
+    }
+    let mut rms_vals: Vec<f32> = Vec::with_capacity(samples.len() / WIN_50MS + 1);
+    for frame in samples.chunks(WIN_50MS) {
+        if frame.len() < WIN_50MS / 2 {
+            continue;
+        }
+        let sum_sq: f64 = frame.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        rms_vals.push((sum_sq / frame.len() as f64).sqrt() as f32);
+    }
+    if rms_vals.len() < 3 {
+        return 1.0;
+    }
+    rms_vals.sort_by(|a, b| a.total_cmp(b));
+    let p15 = rms_vals[(rms_vals.len() * 15 / 100).min(rms_vals.len() - 1)];
+    let p75 = rms_vals[(rms_vals.len() * 75 / 100).min(rms_vals.len() - 1)];
+    // Усиливаем только если есть речь (`p75 > 0.006`), она тихая (`< 0.045`), и есть контраст речь/фон
+    if p75 > 0.006 && p75 < 0.045 && p75 > p15 * 1.8 {
+        let max_by_noise = (0.012 / p15.max(1e-5)).clamp(1.0, 3.0);
+        (0.08 / p75).min(max_by_noise)
+    } else {
+        1.0
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DecodedChunk {
+    start: f64,
+    end: f64,
+    text: String,
+    words: Vec<WordTiming>,
+    avg_conf: f32,
+    keep_from: Option<f64>,
+    keep_until: Option<f64>,
+}
+
+fn decode_chunk_raw(
     recognizer: &OfflineRecognizer,
     chunk: &VadChunk<'_>,
     is_whisper: bool,
-    track: &str,
     padded_buf: &mut Vec<f32>,
-) -> Vec<RawSegment> {
+) -> Option<DecodedChunk> {
     let stream = recognizer.create_stream();
+    if is_whisper {
+        // В русском языке 1 слово в BPE-токенизаторе Whisper = 3–5 токенов (~10–15 ток/с).
+        // Лимит sherpa-onnx по умолчанию (6 ток/с) обрезает русские фразы — расширяем его.
+        stream.set_option("max_tokens_per_second", "24");
+        stream.set_option("max_context_tokens", "448");
+    }
+    let chunk_gain = compute_chunk_gain(chunk.samples);
     let prefix_shift_s = if !is_whisper {
         // Добавляем 0.15 с префиксной тишины (чтобы Conformer/RNN-T не съедал первую согласную)
         // и 0.4 с тишины в хвост (чтобы не обрезались финальные слоги и пунктуация).
@@ -777,19 +956,27 @@ fn decode_single_chunk(
             RNNT_PREFIX_SILENCE_SAMPLES + chunk.samples.len() + RNNT_TAIL_SILENCE_SAMPLES;
         padded_buf.reserve(total_len);
         padded_buf.resize(RNNT_PREFIX_SILENCE_SAMPLES, 0.0);
-        padded_buf.extend_from_slice(chunk.samples);
+        if chunk_gain > 1.08 {
+            padded_buf.extend(chunk.samples.iter().map(|&s| soft_limit(s * chunk_gain)));
+        } else {
+            padded_buf.extend_from_slice(chunk.samples);
+        }
         padded_buf.resize(total_len, 0.0);
         stream.accept_waveform(TARGET_SAMPLE_RATE as i32, padded_buf);
         RNNT_PREFIX_SILENCE_S
+    } else if chunk_gain > 1.08 {
+        padded_buf.clear();
+        padded_buf.reserve(chunk.samples.len());
+        padded_buf.extend(chunk.samples.iter().map(|&s| soft_limit(s * chunk_gain)));
+        stream.accept_waveform(TARGET_SAMPLE_RATE as i32, padded_buf);
+        0.0
     } else {
         stream.accept_waveform(TARGET_SAMPLE_RATE as i32, chunk.samples);
         0.0
     };
     recognizer.decode(&stream);
 
-    let Some(res) = stream.get_result() else {
-        return Vec::new();
-    };
+    let res = stream.get_result()?;
     let text = res.text.trim().to_string();
     let has_log_probs = !res.ys_log_probs.is_empty();
     let avg_conf = if !has_log_probs {
@@ -799,40 +986,332 @@ fn decode_single_chunk(
         mean.exp()
     };
     let dur = chunk.end - chunk.start;
-    // В modified_beam_search sherpa-onnx не заполняет ys_log_probs (avg_conf == 1.0):
-    // защищаемся от коротких шумовых фантомов по RMS самого фрагмента.
-    if !has_log_probs && dur < 0.5 && text.split_whitespace().count() <= 1 && !chunk.samples.is_empty()
-    {
-        let energy: f64 = chunk
-            .samples
-            .iter()
-            .map(|&s| (s as f64) * (s as f64))
-            .sum();
-        let rms = (energy / chunk.samples.len() as f64).sqrt();
-        if rms < 0.012 {
-            return Vec::new();
-        }
-    }
     if text.is_empty() || is_hallucination(&text, avg_conf, dur) {
-        return Vec::new();
+        return None;
     }
     let ts = res.timestamps.as_deref().unwrap_or(&[]);
     let durs = res.durations.as_deref().unwrap_or(&[]);
     let mut words =
         tokens_to_words_with_durations(&res.tokens, ts, durs, chunk.start, chunk.end, prefix_shift_s);
-    let had_words = !words.is_empty();
-    if chunk.keep_from.is_some() || chunk.keep_until.is_some() {
-        let lo = chunk.keep_from.unwrap_or(f64::NEG_INFINITY);
-        let hi = chunk.keep_until.unwrap_or(f64::INFINITY);
-        words.retain(|w| {
-            let mid = (w.start + w.end) * 0.5;
-            mid >= lo && mid < hi
-        });
+    // Защита от коротких шумовых фантомов (например, «Okay.» / «Да.» на щелчке микрофона):
+    // из-за контекстного паддинга ±0.30 с сам чанк длиннее 0.5 с, поэтому измеряем реальную
+    // длительность и энергию именно вокруг распознанного слова.
+    if text.split_whitespace().count() <= 1 && !chunk.samples.is_empty() {
+        let word_span_s = match (words.first(), words.last()) {
+            (Some(f), Some(l)) => (l.end - f.start).max(0.0),
+            _ => dur,
+        };
+        if word_span_s < 0.22 || dur < 0.9 {
+            let (lo_s, hi_s) = match (words.first(), words.last()) {
+                (Some(f), Some(l)) => (
+                    (f.start - chunk.start - 0.12).max(0.0),
+                    (l.end - chunk.start + 0.12).min(dur),
+                ),
+                _ => (0.0, dur),
+            };
+            let sr = TARGET_SAMPLE_RATE as f64;
+            let i0 = ((lo_s * sr).floor() as usize).min(chunk.samples.len());
+            let i1 = ((hi_s * sr).ceil() as usize).min(chunk.samples.len());
+            let slice = if i1 > i0 + 160 {
+                &chunk.samples[i0..i1]
+            } else {
+                chunk.samples
+            };
+            let energy: f64 = slice.iter().map(|&s| (s as f64) * (s as f64)).sum();
+            let rms = (energy / slice.len().max(1) as f64).sqrt();
+            if rms < 0.015 || (has_log_probs && avg_conf < 0.55 && word_span_s < 0.22) {
+                return None;
+            }
+        }
     }
-    if had_words && words.is_empty() {
+    // Защита от вырожденных таймкодов Whisper (когда sherpa-onnx возвращает пустые или нулевые
+    // timestamps и весь 20-секундный монолог сжимается в 0.2–0.3 с): распределяем таймкоды
+    // слов пропорционально длине текста по реальной длительности чанка.
+    let words_span = match (words.first(), words.last()) {
+        (Some(f), Some(l)) => l.end - f.start,
+        _ => 0.0,
+    };
+    if is_whisper && dur > 1.2 && (words.is_empty() || (words.len() >= 2 && words_span < dur * 0.12))
+    {
+        words = interpolate_words_from_text(&text, chunk.start, chunk.end);
+    }
+
+    Some(DecodedChunk {
+        start: chunk.start,
+        end: chunk.end,
+        text,
+        words,
+        avg_conf,
+        keep_from: chunk.keep_from,
+        keep_until: chunk.keep_until,
+    })
+}
+
+/// Пропорционально распределить таймкоды слов по длительности чанка (фолбэк для Whisper
+/// без пословных таймкодов в sherpa-onnx).
+fn interpolate_words_from_text(text: &str, chunk_start: f64, chunk_end: f64) -> Vec<WordTiming> {
+    let raw_words: Vec<&str> = text.split_whitespace().collect();
+    if raw_words.is_empty() {
         return Vec::new();
     }
-    split_into_utterances(words, &text, chunk.start, chunk.end, track, avg_conf)
+    let dur = (chunk_end - chunk_start).max(0.1);
+    // Слегка отступаем от краёв паддинга, если чанк длиннее 1 с
+    let edge_pad = if dur > 1.2 { (dur * 0.04).min(0.22) } else { 0.0 };
+    let usable_start = chunk_start + edge_pad;
+    let usable_dur = (dur - 2.0 * edge_pad).max(0.1);
+
+    let weights: Vec<f64> = raw_words
+        .iter()
+        .map(|w| {
+            let chars = w.chars().count().max(1) as f64;
+            let punct_pause = if w.ends_with(['.', '?', '!', '…']) {
+                3.0
+            } else if w.ends_with([',', ';', ':']) {
+                1.5
+            } else {
+                0.0
+            };
+            chars + 1.0 + punct_pause
+        })
+        .collect();
+    let total_w: f64 = weights.iter().sum::<f64>().max(1.0);
+
+    let mut out = Vec::with_capacity(raw_words.len());
+    let mut cursor = usable_start;
+    for (word, w) in raw_words.into_iter().zip(weights) {
+        let seg_dur = usable_dur * (w / total_w);
+        let w_start = cursor;
+        let w_end = (cursor + seg_dur * 0.92).min(chunk_end).max(w_start + 0.04);
+        out.push(WordTiming {
+            start: w_start,
+            end: w_end,
+            text: format!(" {word}"),
+        });
+        cursor += seg_dur;
+    }
+    out
+}
+
+fn norm_overlap_word(w: &str) -> String {
+    w.trim()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_lowercase()
+        .replace('ё', "е")
+}
+
+/// Текстово-временная сшивка двух перекрывающихся списков слов на границе `split_t`.
+/// Находит общее якорное слово/биграмму в зоне перекрытия, исключая дубли и потери слов
+/// при дрейфе таймкодов RNN-T на ±150–250 мс.
+fn stitch_overlapping_words(
+    left: Vec<WordTiming>,
+    right: Vec<WordTiming>,
+    split_t: f64,
+) -> Vec<WordTiming> {
+    if left.is_empty() {
+        return right;
+    }
+    if right.is_empty() {
+        return left;
+    }
+    let left_tail_start = left
+        .iter()
+        .position(|w| w.end >= split_t - 0.95)
+        .unwrap_or(left.len());
+    let right_head_end = right
+        .iter()
+        .rposition(|w| w.start <= split_t + 0.95)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+
+    // 1. Пробуем найти совпадение биграммы (2 слова подряд) — самый надёжный якорь
+    let mut best_anchor: Option<(usize, usize, f64)> = None;
+    if left.len().saturating_sub(left_tail_start) >= 2 && right_head_end >= 2 {
+        for ia in left_tail_start..(left.len() - 1) {
+            let la0 = norm_overlap_word(&left[ia].text);
+            let la1 = norm_overlap_word(&left[ia + 1].text);
+            if la0.is_empty() || la1.is_empty() {
+                continue;
+            }
+            for ib in 0..(right_head_end - 1) {
+                if norm_overlap_word(&right[ib].text) == la0
+                    && norm_overlap_word(&right[ib + 1].text) == la1
+                {
+                    let dt = (left[ia].start - right[ib].start).abs();
+                    if dt <= 0.75
+                        && best_anchor.is_none_or(|(_, _, best_dt)| dt < best_dt)
+                    {
+                        best_anchor = Some((ia, ib, dt));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Если биграмма не нашлась — ищем одиночное якорное слово (длиной >= 3 или близкое по времени)
+    if best_anchor.is_none() {
+        for (ia, wl) in left.iter().enumerate().skip(left_tail_start) {
+            let nl = norm_overlap_word(&wl.text);
+            if nl.is_empty() {
+                continue;
+            }
+            let min_len_ok = nl.chars().count() >= 3;
+            for (ib, wr) in right.iter().enumerate().take(right_head_end) {
+                let nr = norm_overlap_word(&wr.text);
+                if nr.is_empty() {
+                    continue;
+                }
+                let exact = nl == nr;
+                let prefix_match = !exact
+                    && nl.chars().count() >= 4
+                    && nr.chars().count() >= 4
+                    && nl.chars().take(4).eq(nr.chars().take(4));
+                if !exact && !prefix_match {
+                    continue;
+                }
+                let dt = (wl.start - wr.start).abs();
+                let max_dt = if exact && min_len_ok { 0.65 } else { 0.35 };
+                if dt <= max_dt {
+                    let score = dt + if exact { 0.0 } else { 0.15 };
+                    if best_anchor.is_none_or(|(_, _, best_s)| score < best_s) {
+                        best_anchor = Some((ia, ib, score));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut merged = Vec::with_capacity(left.len() + right.len());
+    if let Some((ia, ib, _)) = best_anchor {
+        merged.extend_from_slice(&left[..ia]);
+        merged.extend_from_slice(&right[ib..]);
+        return merged;
+    }
+
+    // 3. Фолбэк по временной границе `split_t` с защитой от дубля на самом стыке
+    merged.extend(left.into_iter().filter(|w| (w.start + w.end) * 0.5 < split_t));
+    let right_kept: Vec<WordTiming> = right
+        .into_iter()
+        .filter(|w| (w.start + w.end) * 0.5 >= split_t)
+        .collect();
+    let skip_first = match (merged.last(), right_kept.first()) {
+        (Some(l), Some(r)) => {
+            let nl = norm_overlap_word(&l.text);
+            let nr = norm_overlap_word(&r.text);
+            !nl.is_empty() && nl == nr && (r.start - l.end).abs() < 0.45
+        }
+        _ => false,
+    };
+    if skip_first {
+        merged.extend(right_kept.into_iter().skip(1));
+    } else {
+        merged.extend(right_kept);
+    }
+    merged
+}
+
+/// Собрать декодированные чанки одной дорожки: сшить overlap-стыки на уровне слов
+/// (чтобы предложение не рвалось на границе длинного монолога) и разбить в реплики.
+fn stitch_and_split_track(track: &str, chunks: Vec<DecodedChunk>) -> Vec<RawSegment> {
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut run_words: Vec<WordTiming> = Vec::new();
+    let mut run_start = 0.0f64;
+    let mut run_end = 0.0f64;
+    let mut run_text = String::new();
+    let mut run_conf_sum = 0.0f32;
+    let mut run_conf_cnt = 0usize;
+    let mut pending_split_t: Option<f64> = None;
+
+    let flush_run = |out: &mut Vec<RawSegment>,
+                     run_words: &mut Vec<WordTiming>,
+                     run_text: &mut String,
+                     run_start: f64,
+                     run_end: f64,
+                     run_conf_sum: &mut f32,
+                     run_conf_cnt: &mut usize| {
+        if run_words.is_empty() && run_text.trim().is_empty() {
+            return;
+        }
+        let avg_conf = if *run_conf_cnt > 0 {
+            *run_conf_sum / *run_conf_cnt as f32
+        } else {
+            1.0
+        };
+        let words = std::mem::take(run_words);
+        let fallback = std::mem::take(run_text);
+        *run_conf_sum = 0.0;
+        *run_conf_cnt = 0;
+        out.extend(split_into_utterances(
+            words,
+            fallback.trim(),
+            run_start,
+            run_end,
+            track,
+            avg_conf,
+        ));
+    };
+
+    for ch in chunks {
+        let linked_prev = match (pending_split_t, ch.keep_from) {
+            (Some(prev_t), Some(cur_t)) if (prev_t - cur_t).abs() < 0.05 => Some(cur_t),
+            _ => None,
+        };
+
+        if let Some(split_t) = linked_prev {
+            if !run_words.is_empty() && !ch.words.is_empty() {
+                run_words = stitch_overlapping_words(std::mem::take(&mut run_words), ch.words, split_t);
+            } else if !ch.words.is_empty() {
+                run_words = ch
+                    .words
+                    .into_iter()
+                    .filter(|w| (w.start + w.end) * 0.5 >= split_t)
+                    .collect();
+            } else if !ch.text.is_empty() {
+                if !run_text.is_empty() {
+                    run_text.push(' ');
+                }
+                run_text.push_str(&ch.text);
+            }
+            run_end = run_end.max(ch.end);
+            run_conf_sum += ch.avg_conf;
+            run_conf_cnt += 1;
+            pending_split_t = ch.keep_until;
+        } else {
+            flush_run(
+                &mut out,
+                &mut run_words,
+                &mut run_text,
+                run_start,
+                run_end,
+                &mut run_conf_sum,
+                &mut run_conf_cnt,
+            );
+            run_start = ch.start;
+            run_end = ch.end;
+            run_words = ch.words;
+            // Если у одиночного чанка сбилась связь с предыдущим, всё равно применим его keep_from
+            if let Some(lo) = ch.keep_from {
+                run_words.retain(|w| (w.start + w.end) * 0.5 >= lo);
+            }
+            run_text = ch.text;
+            run_conf_sum = ch.avg_conf;
+            run_conf_cnt = 1;
+            pending_split_t = ch.keep_until;
+        }
+    }
+
+    flush_run(
+        &mut out,
+        &mut run_words,
+        &mut run_text,
+        run_start,
+        run_end,
+        &mut run_conf_sum,
+        &mut run_conf_cnt,
+    );
+    out
 }
 
 fn normalize_provider(raw: &str) -> String {
@@ -1142,6 +1621,7 @@ pub fn tokenize_hotwords(raw: &str, vocab: &HashMap<String, usize>) -> Vec<Strin
         return Vec::new();
     }
     let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for raw_line in raw.lines() {
         let no_comment = raw_line.split('#').next().unwrap_or("").trim();
         if no_comment.is_empty() {
@@ -1166,11 +1646,11 @@ pub fn tokenize_hotwords(raw: &str, vocab: &HashMap<String, usize>) -> Vec<Strin
             } else {
                 None
             };
-            // Пропускаем одиночные короткие чисто-латинские слова <= 3 символов (без явного `:score`),
-            // чтобы не тянуть beam search в английский на похожих слогах
+            // Пропускаем одиночные короткие чисто-латинские слова <= 4 символов (без явного `:score`),
+            // чтобы не тянуть beam search в английский на похожих русских слогах (их чинит translit.rs)
             if score_suffix.is_none()
                 && parts.len() == 1
-                && parts[0].chars().count() <= 3
+                && parts[0].chars().count() <= 4
                 && parts[0].chars().all(|c| c.is_ascii_alphabetic())
             {
                 continue;
@@ -1194,7 +1674,9 @@ pub fn tokenize_hotwords(raw: &str, vocab: &HashMap<String, usize>) -> Vec<Strin
                     formatted.push(' ');
                     formatted.push_str(suffix);
                 }
-                out.push(formatted);
+                if seen.insert(formatted.clone()) {
+                    out.push(formatted);
+                }
             }
         }
     }
@@ -1210,62 +1692,196 @@ struct VadChunk<'a> {
     keep_until: Option<f64>,
 }
 
-/// Найти самую тихую 120 мс впадину RMS в окне `[win_lo_s, win_hi_s]` внутри сегмента `[seg_lo_s, seg_hi_s]`.
-fn find_quietest_rms_valley(
-    full_audio: &[f32],
-    win_lo_s: f64,
-    win_hi_s: f64,
-    seg_lo_s: f64,
-    seg_hi_s: f64,
-) -> Option<f64> {
-    let sr = TARGET_SAMPLE_RATE as f64;
-    let seg_i0 = ((seg_lo_s * sr).floor() as usize).min(full_audio.len());
-    let seg_i1 = ((seg_hi_s * sr).ceil() as usize).min(full_audio.len());
-    if seg_i1 <= seg_i0 + RMS_VALLEY_WIN_SAMPLES {
-        return None;
-    }
-
-    let overall_energy: f64 = full_audio[seg_i0..seg_i1]
-        .iter()
-        .map(|&x| (x as f64) * (x as f64))
-        .sum();
-    let overall_rms = (overall_energy / (seg_i1 - seg_i0) as f64).sqrt();
-
-    let lo_i = ((win_lo_s * sr).floor() as usize).min(full_audio.len());
-    let hi_i = ((win_hi_s * sr).ceil() as usize).min(full_audio.len());
-    if hi_i < lo_i + RMS_VALLEY_WIN_SAMPLES {
-        return None;
-    }
-
-    let mut best_rms = f64::INFINITY;
-    let mut best_center = lo_i;
-    let mut pos = lo_i;
-    while pos + RMS_VALLEY_WIN_SAMPLES <= hi_i {
-        let energy: f64 = full_audio[pos..pos + RMS_VALLEY_WIN_SAMPLES]
-            .iter()
-            .map(|&x| (x as f64) * (x as f64))
-            .sum();
-        let rms = (energy / RMS_VALLEY_WIN_SAMPLES as f64).sqrt();
-        if rms < best_rms {
-            best_rms = rms;
-            best_center = pos + RMS_VALLEY_WIN_SAMPLES / 2;
-        }
-        pos += RMS_VALLEY_HOP_SAMPLES;
-    }
-
-    // Считаем впадину тихой, если её RMS заметно ниже общего уровня фрагмента или ниже шумового порога.
-    if best_rms < overall_rms * 0.40 || best_rms < 0.015 {
-        Some(best_center as f64 / sr)
-    } else {
-        None
-    }
+/// Атомарный речевой участок для DP-нарезки.
+#[derive(Debug, Clone, Copy)]
+struct SpeechAtom {
+    start: f64,
+    end: f64,
+    /// `true`, если граница слева — вынужденный разрез внутри сплошной речи (нужно перекрытие).
+    hard_left: bool,
+    /// `true`, если граница справа — вынужденный разрез внутри сплошной речи (нужно перекрытие).
+    hard_right: bool,
 }
 
-fn build_vad_chunks<'a>(
+/// Вычислить 20 мс кадровую энергию (RMS) для диапазона `[seg_s, seg_e]` и медианный порог паузы
+/// (медиана устойчива к одиночным громким хлопкам/смеху, в отличие от общего RMS).
+fn frame_rms_and_quiet_threshold(full_audio: &[f32], seg_s: f64, seg_e: f64) -> (Vec<f32>, f32) {
+    let sr = TARGET_SAMPLE_RATE as f64;
+    let i0 = ((seg_s * sr).floor() as usize).min(full_audio.len());
+    let i1 = ((seg_e * sr).ceil() as usize).min(full_audio.len());
+    if i1 <= i0 + FRAME_RMS_SAMPLES {
+        return (Vec::new(), 0.01);
+    }
+    let slice = &full_audio[i0..i1];
+    let n_frames = slice.len() / FRAME_RMS_SAMPLES;
+    let mut rms = Vec::with_capacity(n_frames);
+    let mut active = Vec::with_capacity(n_frames);
+    for frame in slice[..n_frames * FRAME_RMS_SAMPLES]
+        .as_chunks::<FRAME_RMS_SAMPLES>()
+        .0
+    {
+        let energy: f64 = frame.iter().map(|&x| (x as f64) * (x as f64)).sum();
+        let val = (energy / FRAME_RMS_SAMPLES as f64).sqrt() as f32;
+        rms.push(val);
+        if val > 0.003 {
+            active.push(val);
+        }
+    }
+    let median = if active.is_empty() {
+        0.03
+    } else {
+        active.sort_by(|a, b| a.total_cmp(b));
+        active[active.len() / 2]
+    };
+    let quiet_thr = (median * 0.28).clamp(0.006, 0.045);
+    (rms, quiet_thr)
+}
+
+/// Разбить один сверхдлинный непрерывный VAD-спан (`> max_chunk_s`) на атомарные под-участки
+/// по настоящим паузам (не короче `MIN_PAUSE_FRAMES * 20 ms = 140 ms`, длиннее смычки согласных),
+/// а при полном отсутствии пауз — с безопасным вынужденным разрезом (`hard_overlap`).
+fn decompose_long_span(
+    seg_s: f64,
+    seg_e: f64,
+    full_audio: &[f32],
+    max_chunk_s: f64,
+) -> Vec<SpeechAtom> {
+    if seg_e - seg_s <= max_chunk_s {
+        return vec![SpeechAtom {
+            start: seg_s,
+            end: seg_e,
+            hard_left: false,
+            hard_right: false,
+        }];
+    }
+
+    let (rms, quiet_thr) = frame_rms_and_quiet_threshold(full_audio, seg_s, seg_e);
+    let frame_s = FRAME_RMS_SAMPLES as f64 / TARGET_SAMPLE_RATE as f64;
+
+    // 1. Находим все настоящие тихие паузы длиной >= 140 мс внутри спана
+    let mut pauses: Vec<(f64, f64)> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    for (idx, &v) in rms.iter().enumerate() {
+        if v <= quiet_thr {
+            if run_start.is_none() {
+                run_start = Some(idx);
+            }
+        } else if let Some(rs) = run_start.take() {
+            if idx - rs >= MIN_PAUSE_FRAMES {
+                let p_s = seg_s + rs as f64 * frame_s;
+                let p_e = seg_s + idx as f64 * frame_s;
+                // Игнорируем паузы у самого края спана (< 0.8 с от начала или конца)
+                if p_s > seg_s + 0.8 && p_e < seg_e - 0.8 {
+                    pauses.push((p_s, p_e));
+                }
+            }
+        }
+    }
+
+    // 2. Разбиваем по найденным паузам на под-спаны (сохраняя реальную длительность паузы между ними)
+    let mut sub_spans: Vec<(f64, f64)> = Vec::new();
+    let mut cur = seg_s;
+    for (p_s, p_e) in pauses {
+        if p_s > cur + 0.25 {
+            sub_spans.push((cur, p_s));
+            cur = p_e;
+        }
+    }
+    if seg_e > cur + 0.2 {
+        sub_spans.push((cur, seg_e));
+    }
+    if sub_spans.is_empty() {
+        sub_spans.push((seg_s, seg_e));
+    }
+
+    // 3. Если какой-то под-спан всё ещё > max_chunk_s (настоящая скороговорка без 140 мс пауз) —
+    //    делим его по самому тихому 100 мс провалу в верхней части окна с флагом `hard_overlap`.
+    let mut atoms = Vec::with_capacity(sub_spans.len());
+    for (sub_s, sub_e) in sub_spans {
+        if sub_e - sub_s <= max_chunk_s {
+            atoms.push(SpeechAtom {
+                start: sub_s,
+                end: sub_e,
+                hard_left: false,
+                hard_right: false,
+            });
+            continue;
+        }
+        let mut s = sub_s;
+        let mut left_hard = false;
+        while sub_e - s > max_chunk_s {
+            // Ищем тишайшую точку ближе к [55%..92%] окна (или равномерно, чтобы не оставлять огрызок)
+            let rem = sub_e - s;
+            let ideal = if rem <= max_chunk_s * 1.75 {
+                rem * 0.5
+            } else {
+                max_chunk_s * 0.82
+            };
+            let win_lo = (s + (ideal - 4.0).max(max_chunk_s * 0.42)).min(sub_e - 1.5);
+            let win_hi = (s + (ideal + 3.0).min(max_chunk_s * 0.94)).min(sub_e - 1.0);
+            let split_t = find_softest_frame_in_window(&rms, seg_s, frame_s, win_lo, win_hi)
+                .unwrap_or_else(|| (s + ideal).min(sub_e - 1.0));
+            atoms.push(SpeechAtom {
+                start: s,
+                end: split_t,
+                hard_left: left_hard,
+                hard_right: true,
+            });
+            s = split_t;
+            left_hard = true;
+        }
+        atoms.push(SpeechAtom {
+            start: s,
+            end: sub_e,
+            hard_left: left_hard,
+            hard_right: false,
+        });
+    }
+    atoms
+}
+
+fn find_softest_frame_in_window(
+    rms: &[f32],
+    base_s: f64,
+    frame_s: f64,
+    win_lo_s: f64,
+    win_hi_s: f64,
+) -> Option<f64> {
+    if rms.is_empty() || win_hi_s <= win_lo_s + frame_s {
+        return None;
+    }
+    let lo = (((win_lo_s - base_s) / frame_s).floor().max(0.0) as usize).min(rms.len() - 1);
+    let hi = (((win_hi_s - base_s) / frame_s).ceil().max(0.0) as usize).min(rms.len());
+    if hi <= lo + 3 {
+        return None;
+    }
+    // 5-кадровое (100 мс) скользящее среднее RMS — устойчивее одиночного 20 мс кадра
+    let win = 5usize.min(hi - lo);
+    let mut best_sum = f32::INFINITY;
+    let mut best_pos = lo;
+    let mut cur_sum: f32 = rms[lo..lo + win].iter().sum();
+    best_sum = best_sum.min(cur_sum);
+    for pos in (lo + 1)..=(hi - win) {
+        cur_sum += rms[pos + win - 1] - rms[pos - 1];
+        if cur_sum < best_sum {
+            best_sum = cur_sum;
+            best_pos = pos;
+        }
+    }
+    Some(base_s + (best_pos as f64 + win as f64 * 0.5) * frame_s)
+}
+
+/// Умная DP-нарезка:
+/// 1) сверхдлинные монологи > `max_chunk_s` бьются по настоящим паузам (>= 140 мс по медиане RMS);
+/// 2) атомы группируются по естественным длинным паузам (> `max_gap_s`);
+/// 3) внутри каждой длинной группы точное ДП выбирает оптимальные границы чанков,
+///    предпочитая длинные паузы и сбалансированные длины вместо жадных 1–2-секундных огрызков;
+/// 4) на внешних краях чанков добавляется контекстный паддинг ±`pad_s` (300–350 мс),
+///    ограниченный серединами пауз до соседей; на принудительных стыках ставится перекрытие ±`overlap_half_s`.
+fn build_smart_chunks<'a>(
     mut raw: Vec<(f64, f64)>,
     full_audio: &'a [f32],
-    max_chunk_s: f64,
-    max_gap_s: f64,
+    profile: ChunkProfile,
 ) -> Vec<VadChunk<'a>> {
     if raw.is_empty() || full_audio.is_empty() {
         return Vec::new();
@@ -1279,100 +1895,205 @@ fn build_vad_chunks<'a>(
     }
     raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
 
-    // 1. Паддинг ±120 мс вокруг каждого VAD-сегмента, ограниченный серединами пауз между соседями.
-    let mut padded: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
-    for i in 0..raw.len() {
-        let s = raw[i].0.clamp(0.0, audio_dur);
-        let e = raw[i].1.clamp(0.0, audio_dur);
-        let prev_mid = if i > 0 {
-            0.5 * (raw[i - 1].1.clamp(0.0, audio_dur) + s)
-        } else {
-            0.0
-        };
-        let next_mid = if i + 1 < raw.len() {
-            0.5 * (e + raw[i + 1].0.clamp(0.0, audio_dur))
-        } else {
-            audio_dur
-        };
-        let ps = (s - VAD_PAD_S).max(prev_mid).max(0.0);
-        let pe = (e + VAD_PAD_S).min(next_mid).min(audio_dur);
-        if pe > ps {
-            padded.push((ps, pe));
+    // Схлопываем перекрывающиеся сырые спаны от VAD
+    let mut cleaned: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
+    for (s, e) in raw {
+        let s = s.clamp(0.0, audio_dur);
+        let e = e.clamp(0.0, audio_dur);
+        if e <= s {
+            continue;
         }
-    }
-
-    // 2. Склеиваем близкие речевые фрагменты до `max_chunk_s`.
-    let mut merged: Vec<(f64, f64)> = Vec::new();
-    for (s, e) in padded {
-        if let Some(last) = merged.last_mut() {
-            if s - last.1 <= max_gap_s && e - last.0 <= max_chunk_s {
+        if let Some(last) = cleaned.last_mut() {
+            if s <= last.1 + 0.05 {
                 last.1 = last.1.max(e);
                 continue;
             }
         }
-        merged.push((s, e));
+        cleaned.push((s, e));
     }
 
-    // 3. Длинные непрерывные фрагменты > 20 с режем по самой тихой 120 мс RMS-впадине в [8 с, 22 с],
-    //    либо (если впадины нет) с перекрытием 0.5 с и дедупликацией слов по средней точке.
-    let mut spans: Vec<(f64, f64, Option<f64>, Option<f64>)> = Vec::new();
-    for (seg_s, seg_e) in merged {
-        if seg_e - seg_s <= max_chunk_s {
-            spans.push((seg_s, seg_e, None, None));
+    // 1. Превращаем все спаны в атомы (с разбивкой монологов > max_chunk_s по медианным паузам)
+    let mut atoms: Vec<SpeechAtom> = Vec::with_capacity(cleaned.len());
+    for (s, e) in cleaned {
+        atoms.extend(decompose_long_span(s, e, full_audio, profile.max_chunk_s));
+    }
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+
+    // 2. Разделяем поток атомов на связные группы по естественным длинным паузам (> max_gap_s)
+    let mut groups: Vec<Vec<SpeechAtom>> = Vec::new();
+    let mut cur_group: Vec<SpeechAtom> = vec![atoms[0]];
+    for atom in atoms.into_iter().skip(1) {
+        let prev = *cur_group.last().unwrap();
+        let gap = (atom.start - prev.end).max(0.0);
+        if !prev.hard_right && !atom.hard_left && gap > profile.max_gap_s {
+            groups.push(std::mem::take(&mut cur_group));
+        }
+        cur_group.push(atom);
+    }
+    if !cur_group.is_empty() {
+        groups.push(cur_group);
+    }
+
+    // 3. Для каждой группы через ДП находим оптимальное разбиение на логические чанки
+    #[derive(Debug, Clone, Copy)]
+    struct PlannedChunk {
+        start: f64,
+        end: f64,
+        hard_left: bool,
+        hard_right: bool,
+    }
+    let mut planned: Vec<PlannedChunk> = Vec::new();
+
+    for group in groups {
+        let n = group.len();
+        let total_dur = group[n - 1].end - group[0].start;
+        if total_dur <= profile.max_chunk_s {
+            planned.push(PlannedChunk {
+                start: group[0].start,
+                end: group[n - 1].end,
+                hard_left: group[0].hard_left,
+                hard_right: group[n - 1].hard_right,
+            });
             continue;
         }
-        let mut cur_s = seg_s;
-        let mut pending_keep_from: Option<f64> = None;
-        while seg_e - cur_s > max_chunk_s {
-            let win_lo = cur_s + 8.0;
-            let win_hi = (cur_s + 22.0).min(seg_e - 1.5);
-            let valley = if win_hi > win_lo + 0.12 {
-                find_quietest_rms_valley(
-                    full_audio,
-                    win_lo,
-                    win_hi,
-                    cur_s,
-                    (cur_s + 22.0).min(seg_e),
-                )
-            } else {
-                None
-            };
 
-            if let Some(split_t) = valley {
-                // Даже на тихой впадине оставляем перекрытие ±0.25 с и дедуплицируем слова
-                // по средней точке `split_t`, чтобы глухие согласные не разрезались пополам.
-                let chunk_end = (split_t + OVERLAP_HALF_S).min(seg_e);
-                spans.push((cur_s, chunk_end, pending_keep_from, Some(split_t)));
-                cur_s = (split_t - OVERLAP_HALF_S).max(cur_s + 0.5);
-                pending_keep_from = Some(split_t);
-            } else {
-                let mid = (cur_s + 19.5).min(seg_e - 1.0);
-                let chunk_end = (mid + OVERLAP_HALF_S).min(seg_e);
-                spans.push((cur_s, chunk_end, pending_keep_from, Some(mid)));
-                cur_s = (mid - OVERLAP_HALF_S).max(cur_s + 0.5);
-                pending_keep_from = Some(mid);
+        // dp[i] = (min_cost, prev_split_idx) для префикса group[0..i]
+        let mut dp: Vec<(f64, usize)> = vec![(f64::INFINITY, 0); n + 1];
+        dp[0] = (0.0, 0);
+
+        for i in 0..n {
+            if !dp[i].0.is_finite() {
+                continue;
+            }
+            for j in (i + 1)..=n {
+                let dur = group[j - 1].end - group[i].start;
+                if j > i + 1 && dur > profile.max_chunk_s {
+                    break;
+                }
+                // Стоимость длины чанка: жёстко штрафуем огрызки (< 3 с), поощряем target_chunk_s
+                let len_cost = if dur < 3.0 {
+                    12.0 + (3.0 - dur) * 2.0
+                } else if dur < profile.min_chunk_s {
+                    4.0 + (profile.min_chunk_s - dur)
+                } else {
+                    let diff = dur - profile.target_chunk_s;
+                    0.035 * diff * diff
+                };
+                // Стоимость разреза справа после group[j - 1] (если это не конец группы)
+                let cut_cost = if j == n {
+                    0.0
+                } else {
+                    let left_a = group[j - 1];
+                    let right_a = group[j];
+                    let gap = (right_a.start - left_a.end).max(0.0);
+                    if left_a.hard_right || right_a.hard_left {
+                        18.0
+                    } else if gap >= 1.2 {
+                        0.2
+                    } else if gap >= 0.7 {
+                        1.0
+                    } else if gap >= 0.35 {
+                        3.0
+                    } else if gap >= 0.14 {
+                        6.5
+                    } else {
+                        14.0
+                    }
+                };
+                // Базовая цена чанка (+1.8), чтобы не дробить лишний раз при прочих равных
+                let cand = dp[i].0 + 1.8 + len_cost + cut_cost;
+                if cand < dp[j].0 {
+                    dp[j] = (cand, i);
+                }
             }
         }
-        spans.push((cur_s, seg_e, pending_keep_from, None));
+
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut cur = n;
+        while cur > 0 {
+            let prev = dp[cur].1;
+            ranges.push((prev, cur));
+            cur = prev;
+        }
+        ranges.reverse();
+        for (a, b) in ranges {
+            planned.push(PlannedChunk {
+                start: group[a].start,
+                end: group[b - 1].end,
+                hard_left: group[a].hard_left,
+                hard_right: group[b - 1].hard_right,
+            });
+        }
     }
 
-    spans
-        .into_iter()
-        .filter_map(|(s, e, keep_from, keep_until)| {
-            let i0 = ((s * sr).floor() as usize).min(full_audio.len());
-            let i1 = ((e * sr).ceil() as usize).min(full_audio.len());
-            if i1.saturating_sub(i0) < 1600 {
-                return None;
-            }
-            Some(VadChunk {
-                start: s,
-                end: e,
-                samples: &full_audio[i0..i1],
-                keep_from,
-                keep_until,
-            })
-        })
-        .collect()
+    // 4. Применяем безопасный контекстный паддинг ±pad_s или перекрытие ±overlap_half_s на стыках
+    let mut out = Vec::with_capacity(planned.len());
+    for i in 0..planned.len() {
+        let p = planned[i];
+        let (s, keep_from) = if p.hard_left {
+            let split_t = p.start;
+            ((split_t - profile.overlap_half_s).max(0.0), Some(split_t))
+        } else {
+            let prev_mid = if i > 0 {
+                0.5 * (planned[i - 1].end + p.start)
+            } else {
+                0.0
+            };
+            ((p.start - profile.pad_s).max(prev_mid).max(0.0), None)
+        };
+
+        let (e, keep_until) = if p.hard_right {
+            let split_t = p.end;
+            (
+                (split_t + profile.overlap_half_s).min(audio_dur),
+                Some(split_t),
+            )
+        } else {
+            let next_mid = if i + 1 < planned.len() {
+                0.5 * (p.end + planned[i + 1].start)
+            } else {
+                audio_dur
+            };
+            ((p.end + profile.pad_s).min(next_mid).min(audio_dur), None)
+        };
+
+        let i0 = ((s * sr).floor() as usize).min(full_audio.len());
+        let i1 = ((e * sr).ceil() as usize).min(full_audio.len());
+        if i1.saturating_sub(i0) < 1600 {
+            continue;
+        }
+        out.push(VadChunk {
+            start: s,
+            end: e,
+            samples: &full_audio[i0..i1],
+            keep_from,
+            keep_until,
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+fn build_vad_chunks<'a>(
+    raw: Vec<(f64, f64)>,
+    full_audio: &'a [f32],
+    max_chunk_s: f64,
+    max_gap_s: f64,
+) -> Vec<VadChunk<'a>> {
+    build_smart_chunks(
+        raw,
+        full_audio,
+        ChunkProfile {
+            max_chunk_s,
+            target_chunk_s: (max_chunk_s * 0.72).max(8.0),
+            min_chunk_s: 5.0,
+            max_gap_s,
+            pad_s: VAD_PAD_S,
+            overlap_half_s: 0.50,
+        },
+    )
 }
 
 fn estimate_word_duration(text: &str) -> f64 {
@@ -1720,15 +2441,15 @@ c 6
         for s in &mut pcm[(13 * sr + sr * 8 / 10)..(14 * sr + sr * 2 / 10)] {
             *s = 0.0;
         }
-        let chunks = build_vad_chunks(vec![(0.5, 27.5)], &pcm, 20.0, 0.6);
+        let chunks = build_vad_chunks(vec![(0.5, 27.5)], &pcm, 20.0, 2.5);
         assert_eq!(chunks.len(), 2);
-        // Padded start by 0.12s -> 0.38s
-        assert!((chunks[0].start - 0.38).abs() < 0.02);
-        // Split near 14.0s valley with safe ±0.25s overlap and keep_until == keep_from
-        let split_t = chunks[0].keep_until.expect("keep_until must be set");
-        assert!((split_t - 14.0).abs() < 0.25);
-        assert_eq!(chunks[1].keep_from, Some(split_t));
-        assert!((chunks[0].end - chunks[1].start - 0.5).abs() < 0.05);
+        // Padded start by 0.30s -> 0.20s
+        assert!((chunks[0].start - 0.20).abs() < 0.02, "start was {}", chunks[0].start);
+        // Clean split right at the middle of the 400ms silence valley (~14.0 s), without hard overlap
+        assert!((chunks[0].end - 14.0).abs() < 0.15, "chunk0 end was {}", chunks[0].end);
+        assert!((chunks[1].start - 14.0).abs() < 0.15, "chunk1 start was {}", chunks[1].start);
+        assert!(chunks[0].keep_until.is_none());
+        assert!(chunks[1].keep_from.is_none());
     }
 
     #[test]
@@ -1736,13 +2457,95 @@ c 6
         // 28 s of constant loud audio (no quiet valley)
         let sr = TARGET_SAMPLE_RATE as usize;
         let pcm = vec![0.3f32; 28 * sr];
-        let chunks = build_vad_chunks(vec![(0.0, 28.0)], &pcm, 20.0, 0.6);
+        let chunks = build_vad_chunks(vec![(0.0, 28.0)], &pcm, 20.0, 2.5);
         assert_eq!(chunks.len(), 2);
         assert!(chunks[0].keep_until.is_some());
         assert_eq!(chunks[0].keep_until, chunks[1].keep_from);
-        // Overlap should be ~0.5 s
+        // Balanced split around ~14 s (no tiny 2s tail!) with 1.0 s total overlap (±0.50 s)
         let overlap = chunks[0].end - chunks[1].start;
-        assert!((overlap - 0.5).abs() < 0.02, "overlap was {overlap}");
+        assert!((overlap - 1.0).abs() < 0.05, "overlap was {overlap}");
+        assert!(chunks[1].end - chunks[1].start >= 8.0, "second chunk too short");
+    }
+
+    #[test]
+    fn smart_dp_chunking_prefers_long_pause_and_avoids_tiny_tail() {
+        // 25 s of speech with spans:
+        // [0.5..12.0] (1.2s pause — sentence boundary!)
+        // [13.2..20.5] (0.2s breath)
+        // [20.7..25.0]
+        // Greedy would pack [0.5..20.5] + tiny 4.3s tail cut on 0.2s breath.
+        // DP must cut at the 1.2s natural pause -> [0.5..12.0] and [13.2..25.0]!
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let pcm = vec![0.15f32; 27 * sr];
+        let chunks = build_smart_chunks(
+            vec![(0.5, 12.0), (13.2, 20.5), (20.7, 25.0)],
+            &pcm,
+            ModelFamily::GigaAm.chunk_profile(),
+        );
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks[0].end >= 12.2 && chunks[0].end <= 12.7,
+            "DP should cut at the 1.2s pause (~12.6), got {}",
+            chunks[0].end
+        );
+        assert!(
+            chunks[1].start >= 12.6 && chunks[1].start <= 13.0,
+            "second chunk should start near 12.9, got {}",
+            chunks[1].start
+        );
+    }
+
+    #[test]
+    fn condition_audio_removes_dc_and_boosts_quiet_speech() {
+        let sr = TARGET_SAMPLE_RATE as usize;
+        // 1 s quiet background noise (amp 0.0005) + 1.5 s quiet 440 Hz speech (amp 0.018) on +0.3 DC
+        let mut pcm = Vec::with_capacity(sr * 5 / 2);
+        for i in 0..sr {
+            let t = i as f32 / sr as f32;
+            pcm.push(0.3 + 0.0005 * (2.0 * std::f32::consts::PI * 200.0 * t).sin());
+        }
+        for i in 0..(sr * 3 / 2) {
+            let t = i as f32 / sr as f32;
+            pcm.push(0.3 + 0.018 * (2.0 * std::f32::consts::PI * 440.0 * t).sin());
+        }
+        let out = condition_audio_for_asr(&pcm);
+        assert_eq!(out.len(), pcm.len());
+        // Speech tail: DC mean ~0 and RMS boosted near ~0.05..0.11
+        let tail = &out[(sr * 3 / 2)..];
+        let mean: f32 = tail.iter().sum::<f32>() / tail.len() as f32;
+        assert!(mean.abs() < 0.01, "DC offset not removed: mean={mean}");
+        let rms = (tail.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / tail.len() as f64).sqrt();
+        assert!(rms > 0.04 && rms < 0.15, "quiet speech should be boosted, got {rms}");
+    }
+
+    #[test]
+    fn stitch_overlapping_words_dedupes_anchor_even_with_timestamp_drift() {
+        let left = vec![
+            WordTiming { start: 18.8, end: 19.2, text: " мы".into() },
+            WordTiming { start: 19.3, end: 19.7, text: " решили".into() },
+            WordTiming { start: 19.8, end: 20.15, text: " сделать".into() },
+            WordTiming { start: 20.2, end: 20.45, text: " рели".into() },
+        ];
+        // Right chunk has +0.18s timestamp drift on the overlap boundary
+        let right = vec![
+            WordTiming { start: 19.98, end: 20.30, text: " сделать".into() },
+            WordTiming { start: 20.35, end: 20.80, text: " релиз".into() },
+            WordTiming { start: 20.85, end: 21.20, text: " завтра.".into() },
+        ];
+        let merged = stitch_overlapping_words(left, right, 20.0);
+        let joined: Vec<&str> = merged.iter().map(|w| w.text.trim()).collect();
+        assert_eq!(joined, vec!["мы", "решили", "сделать", "релиз", "завтра."]);
+    }
+
+    #[test]
+    fn whisper_fallback_interpolates_timestamps_across_chunk() {
+        let words = interpolate_words_from_text("Привет, как дела? Всё отлично.", 10.0, 20.0);
+        assert_eq!(words.len(), 5);
+        assert!(words.first().unwrap().start >= 10.0 && words.first().unwrap().start < 10.5);
+        assert!(words.last().unwrap().end > 19.0 && words.last().unwrap().end <= 20.0);
+        for pair in words.windows(2) {
+            assert!(pair[1].start >= pair[0].end, "words must be monotonic");
+        }
     }
 
     #[test]

@@ -61,6 +61,9 @@ export function TextFixDialog({
   const matches = useMemo(() => {
     const q = find.trim();
     if (!q) return [];
+    const wordRe = /[\p{L}\p{N}_]/u;
+    const checkLeft = wordRe.test(q[0] ?? "");
+    const checkRight = wordRe.test(q[q.length - 1] ?? "");
     const lower = q.toLowerCase();
     const out: { idx: number; seg: Segment; count: number }[] = [];
     for (let i = 0; i < segments.length; i++) {
@@ -71,8 +74,16 @@ export function TextFixDialog({
       while (pos <= textLow.length - lower.length) {
         const hit = textLow.indexOf(lower, pos);
         if (hit === -1) break;
-        count++;
-        pos = hit + lower.length;
+        const leftOk = !checkLeft || hit === 0 || !wordRe.test(textLow[hit - 1] ?? "");
+        const endPos = hit + lower.length;
+        const rightOk =
+          !checkRight || endPos >= textLow.length || !wordRe.test(textLow[endPos] ?? "");
+        if (leftOk && rightOk) {
+          count++;
+          pos = endPos;
+        } else {
+          pos = hit + 1;
+        }
       }
       if (count > 0) out.push({ idx: i, seg, count });
     }

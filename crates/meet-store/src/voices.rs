@@ -184,20 +184,36 @@ pub fn rename_voice(dir: &Path, old_name: &str, new_name: &str) -> io::Result<()
     }
     let src = find_voice_file(dir, &old_v, "json");
     let dst = find_voice_file(dir, &new_v, "json");
-    if dst.exists() {
+    let case_only = old_v.to_lowercase() == new_v.to_lowercase();
+    if dst.exists() && !case_only {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "Человек с таким именем уже есть в базе голосов",
         ));
     }
-    fs::rename(&src, dir.join(format!("{new_v}.json")))?;
+    let target_json = dir.join(format!("{new_v}.json"));
+    if case_only {
+        let tmp = dir.join(format!(".tmp-rename-{}.json", uuid::Uuid::new_v4().simple()));
+        fs::rename(&src, &tmp)?;
+        fs::rename(&tmp, &target_json)?;
+    } else {
+        fs::rename(&src, &target_json)?;
+    }
     // Переносим и аватар <name>.<ext> (совместимость с 0.6.x .png + новые форматы)
     if let Some(old_avatar) = find_voice_avatar(dir, &old_v) {
         let ext = old_avatar
             .extension()
             .and_then(|e| e.to_str())
             .unwrap_or("png");
-        let _ = fs::rename(&old_avatar, dir.join(format!("{new_v}.{ext}")));
+        let target_avatar = dir.join(format!("{new_v}.{ext}"));
+        if case_only {
+            let tmp_av = dir.join(format!(".tmp-av-{}.{ext}", uuid::Uuid::new_v4().simple()));
+            if fs::rename(&old_avatar, &tmp_av).is_ok() {
+                let _ = fs::rename(&tmp_av, &target_avatar);
+            }
+        } else {
+            let _ = fs::rename(&old_avatar, &target_avatar);
+        }
     }
     Ok(())
 }

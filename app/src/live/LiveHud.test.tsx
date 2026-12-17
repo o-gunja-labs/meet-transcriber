@@ -18,9 +18,15 @@ const mockApi = vi.hoisted(() => ({
   getLiveChat: vi.fn(),
   getLiveSummary: vi.fn(),
   listHarnessCommands: vi.fn(),
+  getLiveDnd: vi.fn(),
   setLiveDnd: vi.fn(),
   getLiveYolo: vi.fn(),
   setLiveYolo: vi.fn(),
+  getLiveBriefings: vi.fn(),
+  getLiveAgenda: vi.fn(),
+  setLiveAgenda: vi.fn(),
+  toggleLiveAgendaItem: vi.fn(),
+  captureLiveSlide: vi.fn(),
   askLiveAssistant: vi.fn(),
   clickLiveButton: vi.fn(),
   reactLiveMessage: vi.fn(),
@@ -95,9 +101,18 @@ describe("LiveHud E2E interactions", () => {
       ],
       mcp_servers: [{ name: "vb-jira-tasks", status: "configured" }],
     });
+    mockApi.getLiveDnd.mockResolvedValue(false);
     mockApi.setLiveDnd.mockResolvedValue(undefined);
     mockApi.getLiveYolo.mockResolvedValue(false);
     mockApi.setLiveYolo.mockImplementation(async (on: boolean) => on);
+    mockApi.getLiveBriefings.mockResolvedValue([]);
+    mockApi.getLiveAgenda.mockResolvedValue([]);
+    mockApi.setLiveAgenda.mockImplementation(async (items: unknown[]) => items);
+    mockApi.toggleLiveAgendaItem.mockResolvedValue([]);
+    mockApi.captureLiveSlide.mockResolvedValue({
+      slide: { id: "sl1", filename: "slide_001_10s.png", at_s: 10, manual: true, caption: null },
+      path: "/tmp/slide_001_10s.png",
+    });
     mockApi.clickLiveButton.mockResolvedValue({ id: "m2", kind: "assistant", text: "Проверил SMDEV-123" });
     mockApi.reactLiveMessage.mockResolvedValue(null);
     mockApi.refreshLiveSummary.mockResolvedValue({

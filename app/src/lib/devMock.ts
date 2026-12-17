@@ -1,4 +1,7 @@
 import type {
+  ActionItem,
+  ActionItemsFilter,
+  AgendaItem,
   AudioDevices,
   AudioPermissions,
   BootstrapPayload,
@@ -16,6 +19,8 @@ import type {
   RecordingSummary,
   ReplacementRule,
   Settings,
+  SlideCapture,
+  SpeakerBriefing,
   SpeakerPanelData,
   VoiceProfile,
   WatcherSnapshot,
@@ -235,6 +240,7 @@ let settings: Settings = {
     skip_bluetooth_mic: true,
     opus_bitrate_kbps: 64,
     auto_stop_silence_minutes: 15,
+    auto_slides: false,
   },
   auto_record: {
     enabled: true,
@@ -1077,8 +1083,6 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         tasks: [],
         open_questions: [],
       } as T;
-    case "set_live_dnd":
-      return undefined as T;
     case "react_live_message":
       return null as T;
     case "clear_assistant_chat":
@@ -1313,7 +1317,288 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
     case "pty_resize":
     case "pty_kill":
       return undefined as T;
+    case "list_action_items": {
+      const f = (args?.filter ?? {}) as ActionItemsFilter;
+      const status = f.status ?? "open";
+      const scope = f.scope ?? "all";
+      const q = (f.q ?? "").trim().toLowerCase();
+      const whoFilter = (f.who ?? "").trim().toLowerCase();
+      const groupFilter = (f.group_id ?? "").trim();
+      const out = mockActionItems.filter((item) => {
+        if (status !== "all" && item.status !== status) return false;
+        const isMine =
+          item.who.toLowerCase().includes("вы") ||
+          item.who.toLowerCase().includes("андрей сивуха");
+        if (scope === "mine" && !isMine) return false;
+        if (scope === "others" && isMine) return false;
+        if (whoFilter && !item.who.toLowerCase().includes(whoFilter)) return false;
+        if (groupFilter && item.group_id !== groupFilter) return false;
+        if (
+          q &&
+          !`${item.what} ${item.who} ${item.recording_title} ${item.due ?? ""}`
+            .toLowerCase()
+            .includes(q)
+        ) {
+          return false;
+        }
+        return true;
+      });
+      return out as T;
+    }
+    case "set_action_item_status": {
+      const id = String(args?.id ?? "");
+      const status = String(args?.status ?? "open");
+      mockActionItems = mockActionItems.map((it) =>
+        it.id === id ? { ...it, status } : it,
+      );
+      return undefined as T;
+    }
+    case "add_manual_action_item": {
+      const item: ActionItem = {
+        id: `m_${Date.now().toString(36)}`,
+        recording_id: String(args?.recordingId ?? ""),
+        recording_title: args?.recordingId ? "Архитектурный синк" : "Личная задача",
+        recording_started_at: new Date().toISOString(),
+        group_id: (args?.groupId as string | null) ?? null,
+        who: String(args?.who ?? "Вы").trim() || "Вы",
+        what: String(args?.what ?? "").trim(),
+        due: (args?.due as string | null) ?? null,
+        at_s: null,
+        status: "open",
+        is_manual: true,
+        created_at: new Date().toISOString(),
+      };
+      mockActionItems = [item, ...mockActionItems];
+      return item as T;
+    }
+    case "delete_manual_action_item": {
+      const id = String(args?.id ?? "");
+      const before = mockActionItems.length;
+      mockActionItems = mockActionItems.filter((it) => it.id !== id);
+      return (mockActionItems.length !== before) as T;
+    }
+    case "get_live_briefings":
+      return mockLiveBriefings as T;
+    case "get_speaker_briefing": {
+      const name = String(args?.name ?? "").toLowerCase();
+      return (mockLiveBriefings.find((b) => b.speaker.toLowerCase() === name) ?? null) as T;
+    }
+    case "capture_live_slide": {
+      const idx = mockLiveSlides.length + 1;
+      const at_s = Math.round(mockRecordingState.elapsed_s || 145);
+      const slide: SlideCapture = {
+        id: `slide_${Date.now().toString(36)}`,
+        filename: `slide_${String(idx).padStart(3, "0")}_${at_s}s.png`,
+        at_s,
+        manual: true,
+        caption: (args?.caption as string | null) ?? "Снимок экрана",
+      };
+      mockLiveSlides = [...mockLiveSlides, slide];
+      return { slide, path: `/tmp/meet-slides/${slide.filename}` } as T;
+    }
+    case "get_live_slides":
+      return mockLiveSlides as T;
+    case "get_live_auto_slides":
+      return mockAutoSlides as T;
+    case "set_live_auto_slides":
+      mockAutoSlides = Boolean(args?.on);
+      return mockAutoSlides as T;
+    case "get_recording_slides":
+      return mockRecordingSlides as T;
+    case "get_live_agenda":
+      return mockLiveAgenda as T;
+    case "set_live_agenda":
+      mockLiveAgenda = Array.isArray(args?.items)
+        ? (args.items as AgendaItem[])
+        : [];
+      return mockLiveAgenda as T;
+    case "toggle_live_agenda_item": {
+      const id = String(args?.id ?? "");
+      const done = Boolean(args?.done);
+      mockLiveAgenda = mockLiveAgenda.map((item) =>
+        item.id === id
+          ? { ...item, done, at_s: done ? item.at_s ?? 132 : null }
+          : item,
+      );
+      return mockLiveAgenda as T;
+    }
+    case "get_recording_agenda":
+      return mockRecordingAgenda as T;
+    case "save_recording_agenda":
+      mockRecordingAgenda = Array.isArray(args?.items)
+        ? (args.items as AgendaItem[])
+        : [];
+      return undefined as T;
+    case "get_live_dnd":
+      return Boolean((window as unknown as { __meetDnd?: boolean }).__meetDnd) as T;
+    case "set_live_dnd":
+      (window as unknown as { __meetDnd?: boolean }).__meetDnd = Boolean(args?.dnd);
+      return undefined as T;
+    case "open_recording_in_main_window":
+      return undefined as T;
+    case "save_text_file":
+      return false as T;
+    case "relabel_recording_segments":
+      return Array.isArray(args?.indices) ? (args.indices.length as T) : (0 as T);
     default:
       return undefined as T;
   }
 }
+
+let mockActionItems: ActionItem[] = [
+  {
+    id: "t_101",
+    recording_id: "2026-12-16_12-00",
+    recording_title: "Ежедневный стендап и обсуждение трассировок",
+    recording_started_at: isoDaysAgo(0, 10, 0),
+    group_id: "work",
+    who: "Вы",
+    what: "Разобрать проблемы трансляции в SQL по Иннотеху и передать баги в разработку",
+    due: "Сегодня",
+    at_s: 366,
+    status: "open",
+    is_manual: false,
+    created_at: isoDaysAgo(0, 10, 0),
+  },
+  {
+    id: "t_102",
+    recording_id: "2026-12-16_12-00",
+    recording_title: "Ежедневный стендап и обсуждение трассировок",
+    recording_started_at: isoDaysAgo(0, 10, 0),
+    group_id: "work",
+    who: "Андрей Алейников",
+    what: "Проверить сборку Meet 1.0 на Windows 26H2 на живом звонке в Дионе",
+    due: "До пятницы",
+    at_s: 422,
+    status: "open",
+    is_manual: false,
+    created_at: isoDaysAgo(0, 10, 0),
+  },
+  {
+    id: "t_103",
+    recording_id: "2026-12-15_16-30",
+    recording_title: "Ревью архитектуры хранилища и ClickHouse",
+    recording_started_at: isoDaysAgo(1, 16, 30),
+    group_id: "work",
+    who: "Егор",
+    what: "Замерить время агрегаций после переноса витрины в ClickHouse",
+    due: "Завтра",
+    at_s: 815,
+    status: "open",
+    is_manual: false,
+    created_at: isoDaysAgo(1, 16, 30),
+  },
+  {
+    id: "t_104",
+    recording_id: "2026-12-15_16-30",
+    recording_title: "Ревью архитектуры хранилища и ClickHouse",
+    recording_started_at: isoDaysAgo(1, 16, 30),
+    group_id: "work",
+    who: "Вы",
+    what: "Добавить настройку слова-обращения и вернуть режим YOLO в живом ассистенте",
+    due: null,
+    at_s: 210,
+    status: "done",
+    is_manual: false,
+    created_at: isoDaysAgo(1, 16, 30),
+  },
+];
+
+const mockLiveBriefings: SpeakerBriefing[] = [
+  {
+    speaker: "Андрей Алейников",
+    role: "Архитектор решений",
+    detected_at_s: 14,
+    recent_meetings: [
+      {
+        id: "2026-12-16_12-00",
+        title: "Ежедневный стендап и обсуждение трассировок",
+        started_at: isoDaysAgo(0, 10, 0),
+        snippet: "Проверили новый экран живой встречи, защиту от случайных срабатываний и режим YOLO.",
+      },
+      {
+        id: "2026-12-15_16-30",
+        title: "Ревью архитектуры хранилища и ClickHouse",
+        started_at: isoDaysAgo(1, 16, 30),
+        snippet: "Согласовали перенос тяжёлых агрегаций на витрину ClickHouse.",
+      },
+    ],
+    open_tasks: [mockActionItems[1]],
+  },
+];
+
+let mockAutoSlides = false;
+let mockLiveSlides: SlideCapture[] = [
+  {
+    id: "sl_1",
+    filename: "slide_001_42s.png",
+    at_s: 42,
+    manual: false,
+    caption: "Схема пайплайна сбора трассировок",
+  },
+  {
+    id: "sl_2",
+    filename: "slide_002_118s.png",
+    at_s: 118,
+    manual: true,
+    caption: "График задержек OpenSearch vs ClickHouse",
+  },
+];
+
+const mockRecordingSlides: SlideCapture[] = [
+  {
+    id: "rsl_1",
+    filename: "slide_001_65s.png",
+    at_s: 65,
+    manual: false,
+    caption: "Архитектура контура трассировок",
+  },
+  {
+    id: "rsl_2",
+    filename: "slide_002_310s.png",
+    at_s: 310,
+    manual: true,
+    caption: "План пилота и сроки релиза",
+  },
+];
+
+let mockLiveAgenda: AgendaItem[] = [
+  {
+    id: "ag_1",
+    text: "Проверить статус по медленным агрегациям в OpenSearch",
+    done: true,
+    at_s: 74,
+    note: "Перенесли тяжёлый join на витрину ClickHouse",
+  },
+  {
+    id: "ag_2",
+    text: "Согласовать дату выпуска v1.0.0-rc.6 и план теста на Windows",
+    done: false,
+    at_s: null,
+    note: null,
+  },
+  {
+    id: "ag_3",
+    text: "Определить ответственного за обновление документации пилота",
+    done: false,
+    at_s: null,
+    note: null,
+  },
+];
+
+let mockRecordingAgenda: AgendaItem[] = [
+  {
+    id: "rag_1",
+    text: "Демонстрация нового экрана живой встречи",
+    done: true,
+    at_s: 120,
+    note: "Показали ленту реплик, брифинг и скиллы",
+  },
+  {
+    id: "rag_2",
+    text: "Границы автономности и режим YOLO",
+    done: true,
+    at_s: 390,
+    note: "Решили оставить YOLO сессионным с защитой от чужих реплик",
+  },
+];

@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   ArrowDownToLine,
   AudioLines,
+  ListChecks,
   Megaphone,
   Mic,
   RefreshCw,
@@ -11,16 +12,17 @@ import {
   Square,
   Users,
 } from "lucide-react";
-import { formatDuration } from "../lib/format";
 import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore, type AppSection } from "../lib/store";
+import { RecordingElapsed } from "./RecordingLiveTelemetry";
 import { Button } from "./ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 interface Props {
   isMac: boolean;
   syncing: boolean;
+  openTasksCount?: number;
   hasUnreadWhatsNew?: boolean;
   availableUpdateVersion?: string | null;
   onSync: () => void;
@@ -44,10 +46,17 @@ const TOP_NAV_ITEMS: {
     icon: AudioLines,
   },
   {
-    id: "voices",
-    label: "Голоса",
+    id: "tasks",
+    label: "Задачи",
     shortcutMac: "⌘2",
     shortcutWin: "Ctrl+2",
+    icon: ListChecks,
+  },
+  {
+    id: "voices",
+    label: "Голоса",
+    shortcutMac: "⌘3",
+    shortcutWin: "Ctrl+3",
     icon: Users,
   },
 ];
@@ -59,6 +68,7 @@ const TOP_NAV_ITEMS: {
 export function AppRail({
   isMac,
   syncing,
+  openTasksCount = 0,
   hasUnreadWhatsNew,
   availableUpdateVersion,
   onSync,
@@ -75,7 +85,7 @@ export function AppRail({
   const settingsActive = section === "settings";
   const hasCallDetected = !recording.active && watcher.in_call;
   const recordTooltip = recording.active
-    ? `Остановить запись (${formatDuration(recording.elapsed_s)})`
+    ? "Остановить запись"
     : hasCallDetected
       ? `Обнаружен звонок${watcher.active_app ? ` (${watcher.active_app})` : ""}, нажмите для записи`
       : `Начать запись (${isMac ? "⌘R" : "Ctrl+R"})`;
@@ -116,9 +126,7 @@ export function AppRail({
         </Tooltip>
 
         {recording.active && (
-          <span className="font-mono text-[10px] font-semibold tabular-nums text-rose-500">
-            {formatDuration(recording.elapsed_s)}
-          </span>
+          <RecordingElapsed className="font-mono text-[10px] font-semibold tabular-nums text-rose-500" />
         )}
 
         <div className="my-1 h-px w-6 bg-separator/70" />
@@ -135,7 +143,7 @@ export function AppRail({
                     variant={active ? "secondary" : "ghost"}
                     aria-label={item.label}
                     aria-current={active ? "page" : undefined}
-                    className={`h-9 w-9 rounded-xl transition-all ${
+                    className={`relative h-9 w-9 rounded-xl transition-all ${
                       active
                         ? "meet-glass-pill border text-foreground"
                         : "text-muted hover:text-foreground"
@@ -143,6 +151,14 @@ export function AppRail({
                     onClick={() => setSection(item.id)}
                   >
                     <Icon className="h-[18px] w-[18px]" />
+                    {item.id === "tasks" && openTasksCount > 0 && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] font-bold leading-none text-white"
+                      >
+                        {openTasksCount > 99 ? "99+" : openTasksCount}
+                      </span>
+                    )}
                   </Button>
                 </TooltipTrigger>
                 <TooltipContent side="right">

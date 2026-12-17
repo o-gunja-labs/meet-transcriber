@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { memo, useCallback, useMemo, type ReactNode } from "react";
 import { api } from "../lib/ipc";
 import { playClock } from "../lib/store";
 
@@ -21,18 +21,26 @@ function parseTimecode(a: string, b: string, c?: string): number {
  * Безопасный рендерер Markdown с кликабельными таймкодами [MM:SS] / [H:MM:SS],
  * таблицами, списками, цитатами и кодом.
  */
-export function MarkdownView({ content, className = "", onSeekTimecode }: Props) {
-  const seek = (sec: number) => {
-    if (onSeekTimecode) {
-      onSeekTimecode(sec);
-    } else {
-      playClock.seek(sec);
-    }
-  };
+export const MarkdownView = memo(function MarkdownView({
+  content,
+  className = "",
+  onSeekTimecode,
+}: Props) {
+  const seek = useCallback(
+    (sec: number) => {
+      if (onSeekTimecode) {
+        onSeekTimecode(sec);
+      } else {
+        playClock.seek(sec);
+      }
+    },
+    [onSeekTimecode],
+  );
 
-  const lines = content.replace(/\r\n/g, "\n").split("\n");
-  const blocks: ReactNode[] = [];
-  let i = 0;
+  const blocks = useMemo(() => {
+    const lines = content.replace(/\r\n/g, "\n").split("\n");
+    const blocks: ReactNode[] = [];
+    let i = 0;
 
   while (i < lines.length) {
     const line = lines[i];
@@ -255,10 +263,12 @@ export function MarkdownView({ content, className = "", onSeekTimecode }: Props)
         {renderInline(para.join(" "), seek)}
       </p>,
     );
-  }
+    }
+    return blocks;
+  }, [content, seek]);
 
   return <div className={`space-y-2.5 ${className}`}>{blocks}</div>;
-}
+});
 
 function renderInline(text: string, onSeek: (sec: number) => void): ReactNode[] {
   const tokenRe =

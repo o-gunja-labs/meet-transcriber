@@ -1,4 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  lazy,
+  memo,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import {
@@ -60,20 +71,33 @@ import { api } from "../../lib/ipc";
 import { linkJiraMarkdown } from "../../lib/jira";
 import { useJobsStore } from "../../lib/jobsStore";
 import { playClock, usePlayTime, useUiStore, type CardTab } from "../../lib/store";
-import type { Chapter, Segment } from "../../lib/types";
-import { AgentTab } from "./AgentTab";
+import type { Chapter, Segment, WordTiming } from "../../lib/types";
 import { AssistantTab } from "./AssistantTab";
 import { AudioPlayer } from "./AudioPlayer";
-import { ImproveDialog } from "./ImproveDialog";
-import { RediarizeDialog } from "./RediarizeDialog";
-import { SpeakersDrawer } from "./SpeakersDrawer";
-import { TextFixDialog } from "./TextFixDialog";
+import { SlidesStrip } from "./SlidesStrip";
+
+const AgentTab = lazy(() =>
+  import("./AgentTab").then((m) => ({ default: m.AgentTab })),
+);
+const ImproveDialog = lazy(() =>
+  import("./ImproveDialog").then((m) => ({ default: m.ImproveDialog })),
+);
+const RediarizeDialog = lazy(() =>
+  import("./RediarizeDialog").then((m) => ({ default: m.RediarizeDialog })),
+);
+const SpeakersDrawer = lazy(() =>
+  import("./SpeakersDrawer").then((m) => ({ default: m.SpeakersDrawer })),
+);
+const TextFixDialog = lazy(() =>
+  import("./TextFixDialog").then((m) => ({ default: m.TextFixDialog })),
+);
 
 interface Props {
   recordingId: string;
   mediaPort: number;
   mediaToken: string;
   voiceThreshold?: number;
+  isMac?: boolean;
 }
 
 interface SearchMatch {
@@ -114,7 +138,15 @@ function sanitizeFilename(name: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-function downloadBlob(content: string, filename: string, mime: string) {
+async function saveTextOrDownload(content: string, filename: string, mime: string) {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    try {
+      await api.saveTextFile(filename, content);
+      return;
+    } catch {
+      // fallback на браузерное скачивание
+    }
+  }
   const blob = new Blob([content], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -124,6 +156,88 @@ function downloadBlob(content: string, filename: string, mime: string) {
   a.click();
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/** Сверяет, не устарел ли кэш `words.json` после ручной правки текста / TextFix / Improve. */
+function wordsMatchSegmentText(words: WordTiming[] | undefined, segText: string): boolean {
+  if (!words || words.length === 0) return false;
+  const joined = words
+    .map((w) => w.text)
+    .join("")
+    .replace(/\s+/g, " ")
+    .trim();
+  const actual = segText.replace(/\s+/g, " ").trim();
+  return joined === actual;
+}
+
+/** Изолированный 10 Гц компонент пословной караоке-подсветки только для 1 текущей реплики. */
+const ActiveSegmentWords = memo(function ActiveSegmentWords({
+  words,
+}: {
+  words: WordTiming[];
+}) {
+  const playTime = usePlayTime();
+  return (
+    <p className="text-[14.5px] leading-[1.68] text-foreground/92">
+      {words.map((w, wi) => {
+        const activeWord = playTime >= w.start - 0.04 && playTime <= w.end + 0.08;
+        return (
+          <span
+            key={wi}
+            onClick={(e) => {
+              e.stopPropagation();
+              playClock.seek(w.start);
+            }}
+            className={`rounded-xs transition-colors hover:bg-accent/15 ${
+              activeWord ? "bg-accent/24 font-medium text-foreground" : ""
+            }`}
+          >
+            {w.text}
+          </span>
+        );
+      })}
+    </p>
+  );
+});
+
+/** Возвращает индекс проигрываемого сегмента через бинарный поиск — без 10 Гц ререндеров карточки. */
+function useActiveSegmentIdx(
+  visibleSegments: { idx: number; seg: Segment }[],
+  enabled: boolean,
+): number {
+  const visibleRef = useRef(visibleSegments);
+  visibleRef.current = visibleSegments;
+  const enabledRef = useRef(enabled);
+  enabledRef.current = enabled;
+
+  const getSnapshot = useCallback(() => {
+    if (!enabledRef.current) return -1;
+    const t = playClock.getTime();
+    if (t <= 0) return -1;
+    const arr = visibleRef.current;
+    if (arr.length === 0) return -1;
+    let lo = 0;
+    let hi = arr.length - 1;
+    let cand = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (arr[mid].seg.start <= t) {
+        cand = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (cand >= 0) {
+      const item = arr[cand];
+      if (t >= item.seg.start && t <= item.seg.end + 0.15) {
+        return item.idx;
+      }
+    }
+    return -1;
+  }, []);
+
+  return useSyncExternalStore(playClock.subscribe, getSnapshot, () => -1);
 }
 
 function renderHighlightedText(
@@ -170,9 +284,14 @@ export function RecordingCard({
   mediaPort,
   mediaToken,
   voiceThreshold = 0.72,
+  isMac = true,
 }: Props) {
   const qc = useQueryClient();
   const cardTab = useUiStore((s) => s.cardTab);
+  const [agentOpened, setAgentOpened] = useState(cardTab === "agent");
+  useEffect(() => {
+    if (cardTab === "agent") setAgentOpened(true);
+  }, [cardTab]);
   const setCardTab = useUiStore((s) => s.setCardTab);
   const onlyImportant = useUiStore((s) => s.onlyImportant);
   const setOnlyImportant = useUiStore((s) => s.setOnlyImportant);
@@ -186,6 +305,8 @@ export function RecordingCard({
   const [titleDraft, setTitleDraft] = useState("");
   const [editingSegIdx, setEditingSegIdx] = useState<number | null>(null);
   const [segDraft, setSegDraft] = useState("");
+  const [relabelSegIdx, setRelabelSegIdx] = useState<number | null>(null);
+  const [relabelDraft, setRelabelDraft] = useState("");
   const [copiedSegIdx, setCopiedSegIdx] = useState<number | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [assistantQuote, setAssistantQuote] = useState<string | null>(null);
@@ -217,6 +338,18 @@ export function RecordingCard({
   });
   const jiraExport = bootstrapQ.data?.settings?.export;
 
+  const { data: recordingSlides = [] } = useQuery({
+    queryKey: ["recording-slides", recordingId],
+    queryFn: () => api.getRecordingSlides(recordingId),
+    staleTime: 30_000,
+  });
+
+  const { data: recordingAgenda = [] } = useQuery({
+    queryKey: ["recording-agenda", recordingId],
+    queryFn: () => api.getRecordingAgenda(recordingId),
+    staleTime: 30_000,
+  });
+
   const transcribeMut = useMutation({
     mutationFn: () => api.transcribeRecording(recordingId),
     onSuccess: (job) => useJobsStore.getState().upsertJob(job),
@@ -224,7 +357,10 @@ export function RecordingCard({
 
   const refreshCard = () => {
     qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recording-slides", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recording-agenda", recordingId] });
     qc.invalidateQueries({ queryKey: ["recordings"] });
+    qc.invalidateQueries({ queryKey: ["action-items"] });
   };
 
   const summaryMut = useMutation({
@@ -326,6 +462,18 @@ export function RecordingCard({
       setEditingSegIdx(null);
       refreshCard();
     },
+  });
+
+  const relabelSegMut = useMutation({
+    mutationFn: (p: { index: number; speaker: string }) =>
+      api.relabelRecordingSegments(recordingId, [p.index], p.speaker.trim()),
+    onSuccess: (_count, vars) => {
+      setRelabelSegIdx(null);
+      setRelabelDraft("");
+      refreshCard();
+      showToast(`Спикер реплики изменён на «${vars.speaker.trim()}»`, "success");
+    },
+    onError: (e) => showToast(`Не удалось сменить спикера: ${String(e)}`, "error"),
   });
 
   const deleteRecMut = useMutation({
@@ -471,7 +619,7 @@ export function RecordingCard({
     if (!analysis) return 0;
     let count = 0;
     for (const val of Object.values(analysis.importance)) {
-      if (val >= 0.7) count++;
+      if (val >= 0.65) count++;
     }
     return count;
   }, [analysis]);
@@ -623,15 +771,7 @@ export function RecordingCard({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [cardTab, openTextFixWithSelection, segments.length]);
 
-  const playTime = usePlayTime();
-
-  const activePlayingSegIdx = useMemo(() => {
-    if (playTime <= 0 || cardTab !== "transcript") return -1;
-    const hit = visibleSegments.find(
-      ({ seg }) => playTime >= seg.start && playTime <= seg.end + 0.15,
-    );
-    return hit ? hit.idx : -1;
-  }, [cardTab, playTime, visibleSegments]);
+  const activePlayingSegIdx = useActiveSegmentIdx(visibleSegments, cardTab === "transcript");
 
   const lastFollowedIdxRef = useRef(-1);
   useEffect(() => {
@@ -715,7 +855,7 @@ export function RecordingCard({
       lines.push(`[${formatMmSs(seg.start)}] ${spk}: ${seg.text}`);
       lines.push("");
     }
-    downloadBlob(
+    void saveTextOrDownload(
       lines.join("\n"),
       `${sanitizeFilename(summary.title, recordingId)}.md`,
       "text/markdown;charset=utf-8",
@@ -726,7 +866,7 @@ export function RecordingCard({
     const text = segments
       .map((seg) => `[${formatMmSs(seg.start)}] ${seg.speaker || "Собеседник"}: ${seg.text}`)
       .join("\n");
-    downloadBlob(
+    void saveTextOrDownload(
       text ? `${text}\n` : "",
       `${sanitizeFilename(summary.title, recordingId)}.txt`,
       "text/plain;charset=utf-8",
@@ -742,7 +882,7 @@ export function RecordingCard({
         return `${i + 1}\n${start} --> ${end}\n${spk}: ${seg.text}`;
       })
       .join("\n\n");
-    downloadBlob(
+    void saveTextOrDownload(
       srt ? `${srt}\n` : "",
       `${sanitizeFilename(summary.title, recordingId)}.srt`,
       "application/x-subrip;charset=utf-8",
@@ -1368,7 +1508,9 @@ export function RecordingCard({
                       Найти
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom">Поиск по тексту расшифровки (⌘F)</TooltipContent>
+                  <TooltipContent side="bottom">
+                    Поиск по тексту расшифровки ({isMac ? "⌘F" : "Ctrl+F"})
+                  </TooltipContent>
                 </Tooltip>
                 <Tooltip>
                   <TooltipTrigger asChild>
@@ -1382,7 +1524,9 @@ export function RecordingCard({
                       Заменить слово
                     </Button>
                   </TooltipTrigger>
-                  <TooltipContent side="bottom">Массовая замена слова по всей встрече (⌘E)</TooltipContent>
+                  <TooltipContent side="bottom">
+                    Массовая замена слова по всей встрече ({isMac ? "⌘E" : "Ctrl+E"})
+                  </TooltipContent>
                 </Tooltip>
               </div>
             )}
@@ -1695,8 +1839,7 @@ export function RecordingCard({
               <div className="mx-auto max-w-[740px] pb-8">
                 <div className="flex w-full flex-col">
                   {visibleSegments.map(({ idx, seg, chapter, sameAsPrevSpeaker }, rowIdx) => {
-                    const isPlayingNow =
-                      playTime >= seg.start && playTime <= seg.end + 0.15;
+                    const isPlayingNow = activePlayingSegIdx === idx;
                     const rawPt = analysis?.phrase_types[String(idx)];
                     const pt = isVisiblePhraseType(rawPt)
                       ? normalizePhraseType(rawPt)
@@ -1704,10 +1847,12 @@ export function RecordingCard({
                     const ptMeta = pt ? PHRASE_TYPE_LABELS[pt] : undefined;
                     const importance = analysis?.importance[String(idx)] ?? 0;
                     const hasBadges = Boolean(
-                      ptMeta || importance >= 0.7 || seg.overlap || seg.uncertain,
+                      ptMeta || importance >= 0.65 || seg.overlap || seg.uncertain,
                     );
                     const segWords = detail.words?.[idx];
+                    const hasFreshWords = wordsMatchSegmentText(segWords, seg.text);
                     const isEditingSeg = editingSegIdx === idx;
+                    const isRelabelingSeg = relabelSegIdx === idx;
                     const spkName = seg.speaker || "Собеседник";
                     const spkRole = roleBySpeaker.get(spkName);
                     const isCurrentSearchRow = currentMatch?.segIdx === idx;
@@ -1719,7 +1864,7 @@ export function RecordingCard({
                       <div
                         key={`${recordingId}-${idx}`}
                         data-seg-idx={idx}
-                        className={
+                        className={`meet-cv-row ${
                           chapter
                             ? rowIdx === 0
                               ? "pb-0.5 pt-0"
@@ -1729,7 +1874,7 @@ export function RecordingCard({
                               : rowIdx === 0
                                 ? "pb-0.5 pt-0"
                                 : "pb-0.5 pt-4"
-                        }
+                        }`}
                       >
                         {chapter && (
                           <div className="mb-3.5 flex items-center gap-3 rounded-xl border border-border/55 bg-surface-secondary/45 px-3.5 py-2.5">
@@ -1788,7 +1933,7 @@ export function RecordingCard({
 
                         <div
                           onClick={() => {
-                            if (!isEditingSeg) playClock.seek(seg.start);
+                            if (!isEditingSeg && !isRelabelingSeg) playClock.seek(seg.start);
                           }}
                           className={`group relative cursor-pointer rounded-xl border px-2.5 transition-colors ${
                             hasBadges || isPlayingNow || isCurrentSearchRow
@@ -1799,7 +1944,7 @@ export function RecordingCard({
                               ? "border-accent/35 bg-accent/10"
                               : isCurrentSearchRow
                                 ? "border-amber-500/40 bg-amber-500/10"
-                                : importance >= 0.7
+                                : importance >= 0.65
                                   ? "border-amber-500/22 bg-amber-500/[0.06] hover:bg-amber-500/[0.1]"
                                   : "border-transparent hover:bg-surface-secondary/55"
                           }`}
@@ -1817,7 +1962,7 @@ export function RecordingCard({
                                   {ptMeta.label}
                                 </span>
                               )}
-                              {importance >= 0.7 && (
+                              {importance >= 0.65 && (
                                 <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/14 px-1.5 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                                   <Sparkles className="h-2.5 w-2.5" />
                                   Важное
@@ -1836,72 +1981,73 @@ export function RecordingCard({
                             </div>
                           )}
 
-                          {/* Плавающая пилюля действий при наведении */}
-                          <div className="absolute right-2 top-1 flex items-center gap-0.5 rounded-lg border border-border/60 bg-surface/95 p-0.5 opacity-0 shadow-sm backdrop-blur-xs transition-opacity group-hover:opacity-100">
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  aria-label="Копировать реплику"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    navigator.clipboard?.writeText(seg.text).catch(() => {});
-                                    setCopiedSegIdx(idx);
-                                    setTimeout(
-                                      () =>
-                                        setCopiedSegIdx((cur) =>
-                                          cur === idx ? null : cur,
-                                        ),
-                                      1200,
-                                    );
-                                  }}
-                                  className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-                                >
-                                  {copiedSegIdx === idx ? (
-                                    <Check className="h-3 w-3 text-emerald-500" />
-                                  ) : (
-                                    <Copy className="h-3 w-3" />
-                                  )}
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="top">Копировать реплику</TooltipContent>
-                            </Tooltip>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  aria-label="Править текст реплики"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setSegDraft(seg.text);
-                                    setEditingSegIdx(idx);
-                                  }}
-                                  className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="top">Править текст</TooltipContent>
-                            </Tooltip>
-                            <Tooltip>
-                              <TooltipTrigger asChild>
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setAssistantQuote(
-                                      `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
-                                    );
-                                    setCardTab("assistant");
-                                  }}
-                                  className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-secondary hover:text-accent"
-                                >
-                                  <Sparkles className="h-3 w-3" />
-                                  Спросить
-                                </button>
-                              </TooltipTrigger>
-                              <TooltipContent side="top">Спросить ассистента об этой реплике</TooltipContent>
-                            </Tooltip>
+                          {/* Плавающая пилюля действий при наведении (без тяжёлых Radix Tooltip в строках) */}
+                          <div className="absolute right-2 top-1 flex items-center gap-0.5 rounded-lg border border-border/60 bg-surface/95 p-0.5 opacity-0 shadow-sm transition-opacity group-hover:opacity-100">
+                            <button
+                              type="button"
+                              title="Копировать реплику"
+                              aria-label="Копировать реплику"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                navigator.clipboard?.writeText(seg.text).catch(() => {});
+                                setCopiedSegIdx(idx);
+                                setTimeout(
+                                  () =>
+                                    setCopiedSegIdx((cur) => (cur === idx ? null : cur)),
+                                  1200,
+                                );
+                              }}
+                              className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+                            >
+                              {copiedSegIdx === idx ? (
+                                <Check className="h-3 w-3 text-emerald-500" />
+                              ) : (
+                                <Copy className="h-3 w-3" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              title="Править текст реплики"
+                              aria-label="Править текст реплики"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRelabelSegIdx(null);
+                                setSegDraft(seg.text);
+                                setEditingSegIdx(idx);
+                              }}
+                              className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Сменить спикера этой реплики"
+                              aria-label="Сменить спикера этой реплики"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingSegIdx(null);
+                                setRelabelDraft("");
+                                setRelabelSegIdx((cur) => (cur === idx ? null : idx));
+                              }}
+                              className="rounded-md p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+                            >
+                              <Users className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              title="Спросить ассистента об этой реплике"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setAssistantQuote(
+                                  `[${formatDuration(seg.start)}] ${seg.speaker}: ${seg.text}`,
+                                );
+                                setCardTab("assistant");
+                              }}
+                              className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-secondary hover:text-accent"
+                            >
+                              <Sparkles className="h-3 w-3" />
+                              Спросить
+                            </button>
                           </div>
 
                           <div className="grid grid-cols-[48px_minmax(0,1fr)] items-baseline gap-3.5">
@@ -1940,7 +2086,7 @@ export function RecordingCard({
                             </div>
 
                             {/* Правая колонка: текст реплики */}
-                            <div className="min-w-0 pr-16">
+                            <div className="min-w-0 pr-28">
                               {isEditingSeg ? (
                                 <form
                                   onClick={(e) => e.stopPropagation()}
@@ -1991,35 +2137,99 @@ export function RecordingCard({
                                     activeOccInSeg,
                                   )}
                                 </p>
-                              ) : segWords && segWords.length > 0 ? (
-                                <p className="text-[14.5px] leading-[1.68] text-foreground/92">
-                                  {segWords.map((w, wi) => {
-                                    const activeWord =
-                                      isPlayingNow &&
-                                      playTime >= w.start - 0.04 &&
-                                      playTime <= w.end + 0.08;
-                                    return (
+                              ) : hasFreshWords && segWords ? (
+                                isPlayingNow ? (
+                                  <ActiveSegmentWords words={segWords} />
+                                ) : (
+                                  <p className="text-[14.5px] leading-[1.68] text-foreground/92">
+                                    {segWords.map((w, wi) => (
                                       <span
                                         key={wi}
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           playClock.seek(w.start);
                                         }}
-                                        className={`rounded-xs transition-colors hover:bg-accent/15 ${
-                                          activeWord
-                                            ? "bg-accent/24 font-medium text-foreground"
-                                            : ""
-                                        }`}
+                                        className="rounded-xs transition-colors hover:bg-accent/15"
                                       >
                                         {w.text}
                                       </span>
-                                    );
-                                  })}
-                                </p>
+                                    ))}
+                                  </p>
+                                )
                               ) : (
                                 <p className="text-[14.5px] leading-[1.68] text-foreground/92">
                                   {seg.text}
                                 </p>
+                              )}
+                              {isRelabelingSeg && (
+                                <form
+                                  onClick={(e) => e.stopPropagation()}
+                                  onSubmit={(e) => {
+                                    e.preventDefault();
+                                    const next = relabelDraft.trim();
+                                    if (next && next !== spkName) {
+                                      relabelSegMut.mutate({ index: idx, speaker: next });
+                                    }
+                                  }}
+                                  className="mt-2 space-y-1.5 rounded-xl border border-accent/35 bg-surface px-2.5 py-2 shadow-xs"
+                                >
+                                  <div className="flex items-center justify-between gap-2">
+                                    <span className="text-[11px] font-medium text-muted">
+                                      Переназначить спикера этой реплики
+                                    </span>
+                                    <button
+                                      type="button"
+                                      aria-label="Закрыть смену спикера"
+                                      onClick={() => setRelabelSegIdx(null)}
+                                      className="rounded-md p-0.5 text-muted hover:bg-surface-secondary hover:text-foreground"
+                                    >
+                                      <X className="h-3.5 w-3.5" />
+                                    </button>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    {summary.speakers.map((sp) => (
+                                      <button
+                                        key={sp}
+                                        type="button"
+                                        disabled={relabelSegMut.isPending}
+                                        onClick={() => {
+                                          if (sp === spkName) {
+                                            setRelabelSegIdx(null);
+                                            return;
+                                          }
+                                          relabelSegMut.mutate({ index: idx, speaker: sp });
+                                        }}
+                                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                          sp === spkName
+                                            ? "bg-accent text-accent-foreground"
+                                            : "bg-surface-secondary text-foreground hover:bg-accent/15 hover:text-accent"
+                                        }`}
+                                      >
+                                        {sp}
+                                      </button>
+                                    ))}
+                                    <input
+                                      type="text"
+                                      value={relabelDraft}
+                                      onChange={(e) => setRelabelDraft(e.target.value)}
+                                      onKeyDown={(e) => {
+                                        if (e.key === "Escape") setRelabelSegIdx(null);
+                                      }}
+                                      placeholder="Другое имя…"
+                                      className="h-6 w-32 rounded-md border border-border bg-surface-secondary/60 px-2 text-[11.5px] text-foreground outline-none focus:border-accent"
+                                    />
+                                    {relabelDraft.trim() && (
+                                      <Button
+                                        size="sm"
+                                        type="submit"
+                                        disabled={relabelSegMut.isPending}
+                                        className="h-6 rounded-md px-2 text-[11px]"
+                                      >
+                                        Назначить
+                                      </Button>
+                                    )}
+                                  </div>
+                                </form>
                               )}
                             </div>
                           </div>
@@ -2057,6 +2267,79 @@ export function RecordingCard({
                       >
                         <X className="h-3.5 w-3.5" />
                       </button>
+                    </div>
+                  )}
+
+                  {recordingSlides.length > 0 && (
+                    <div className="rounded-2xl border border-border/65 bg-surface-secondary/25 p-4">
+                      <SlidesStrip
+                        slides={recordingSlides}
+                        recordingId={recordingId}
+                        mediaPort={mediaPort}
+                        mediaToken={mediaToken}
+                        onSeek={(atS) => {
+                          playClock.seekFor(recordingId, atS);
+                          setCardTab("transcript");
+                        }}
+                        onAskAboutSlide={(slide) => {
+                          setAssistantQuote(
+                            `Слайд ${slide.filename} (${formatMmSs(slide.at_s)})${slide.caption ? `: ${slide.caption}` : ""}`,
+                          );
+                          setCardTab("assistant");
+                        }}
+                      />
+                    </div>
+                  )}
+
+                  {recordingAgenda.length > 0 && (
+                    <div className="rounded-2xl border border-border/65 bg-surface p-4 shadow-xs">
+                      <div className="mb-2.5 flex items-center justify-between text-xs">
+                        <span className="font-semibold text-foreground">Повестка встречи</span>
+                        <span className="font-mono text-[11px] tabular-nums text-muted">
+                          {recordingAgenda.filter((a) => a.done).length} из {recordingAgenda.length}
+                        </span>
+                      </div>
+                      <ul className="space-y-1.5">
+                        {recordingAgenda.map((item) => (
+                          <li
+                            key={item.id}
+                            className="flex items-start gap-2 rounded-xl border border-border/50 bg-surface-secondary/30 px-3 py-2 text-xs"
+                          >
+                            <span
+                              className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded-full ${
+                                item.done
+                                  ? "bg-emerald-500 text-white"
+                                  : "border border-border bg-surface text-transparent"
+                              }`}
+                            >
+                              <Check className="h-2.5 w-2.5 stroke-[3]" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className={item.done ? "text-foreground/85" : "text-foreground"}>
+                                {item.text}
+                              </div>
+                              {(item.note || typeof item.at_s === "number") && (
+                                <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-muted">
+                                  {typeof item.at_s === "number" && (
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        playClock.seekFor(recordingId, item.at_s!);
+                                        setCardTab("transcript");
+                                      }}
+                                      className="inline-flex items-center gap-0.5 rounded bg-accent/12 px-1.5 py-0.5 font-mono text-[10px] text-accent hover:bg-accent/20"
+                                    >
+                                      <Play className="h-2 w-2 fill-current" />
+                                      {formatMmSs(item.at_s)}
+                                    </button>
+                                  )}
+                                  {item.note && <span>{item.note}</span>}
+                                </div>
+                              )}
+                            </div>
+                          </li>
+                        ))}
+                      </ul>
                     </div>
                   )}
 
@@ -2179,9 +2462,24 @@ export function RecordingCard({
           </div>
         )}
 
-        {cardTab === "agent" && (
-          <div key={`agent-${recordingId}`} className="meet-panel-enter flex min-h-0 flex-1 flex-col">
-            <AgentTab recordingId={recordingId} />
+        {agentOpened && (
+          <div
+            key={`agent-${recordingId}`}
+            className={
+              cardTab === "agent"
+                ? "meet-panel-enter flex min-h-0 flex-1 flex-col"
+                : "hidden"
+            }
+          >
+            <Suspense
+              fallback={
+                <div className="flex flex-1 items-center justify-center">
+                  <Spinner size="md" />
+                </div>
+              }
+            >
+              <AgentTab recordingId={recordingId} />
+            </Suspense>
           </div>
         )}
 
@@ -2199,43 +2497,53 @@ export function RecordingCard({
         )}
       </main>
 
-      <SpeakersDrawer
-        recordingId={recordingId}
-        open={speakersOpen}
-        hasAudio={summary.has_audio}
-        segments={segments}
-        onOpenRediarize={() => setRediarizeOpen(true)}
-        onClose={() => setSpeakersOpen(false)}
-      />
+      <Suspense fallback={null}>
+        {speakersOpen && (
+          <SpeakersDrawer
+            recordingId={recordingId}
+            open={speakersOpen}
+            hasAudio={summary.has_audio}
+            segments={segments}
+            onOpenRediarize={() => setRediarizeOpen(true)}
+            onClose={() => setSpeakersOpen(false)}
+          />
+        )}
 
-      <TextFixDialog
-        open={textFixOpen}
-        recordingId={recordingId}
-        segments={segments}
-        hasAudio={summary.has_audio}
-        initialFind={textFixInitial}
-        onOpenChange={setTextFixOpen}
-        onApplied={refreshCard}
-      />
+        {textFixOpen && (
+          <TextFixDialog
+            open={textFixOpen}
+            recordingId={recordingId}
+            segments={segments}
+            hasAudio={summary.has_audio}
+            initialFind={textFixInitial}
+            onOpenChange={setTextFixOpen}
+            onApplied={refreshCard}
+          />
+        )}
 
-      <RediarizeDialog
-        open={rediarizeOpen}
-        recordingId={recordingId}
-        defaultThreshold={voiceThreshold}
-        currentSpeakerCount={summary.speakers.length}
-        hasAudio={summary.has_audio}
-        segments={segments}
-        onOpenChange={setRediarizeOpen}
-        onUpdated={refreshCard}
-      />
+        {rediarizeOpen && (
+          <RediarizeDialog
+            open={rediarizeOpen}
+            recordingId={recordingId}
+            defaultThreshold={voiceThreshold}
+            currentSpeakerCount={summary.speakers.length}
+            hasAudio={summary.has_audio}
+            segments={segments}
+            onOpenChange={setRediarizeOpen}
+            onUpdated={refreshCard}
+          />
+        )}
 
-      <ImproveDialog
-        open={improveOpen}
-        recordingId={recordingId}
-        hasAudio={summary.has_audio}
-        onOpenChange={setImproveOpen}
-        onApplied={refreshCard}
-      />
+        {improveOpen && (
+          <ImproveDialog
+            open={improveOpen}
+            recordingId={recordingId}
+            hasAudio={summary.has_audio}
+            onOpenChange={setImproveOpen}
+            onApplied={refreshCard}
+          />
+        )}
+      </Suspense>
 
       <ConfirmDialog
         open={resummaryConfirmOpen}

@@ -111,6 +111,29 @@ function buildImportanceCurve(
   return { areaPath: area, linePath: line };
 }
 
+function findSegmentAtTime(segments: Segment[], t: number): Segment | null {
+  if (segments.length === 0) return null;
+  let lo = 0;
+  let hi = segments.length - 1;
+  let candidate = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (segments[mid].start <= t) {
+      candidate = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (candidate >= 0) {
+    const seg = segments[candidate];
+    if (t <= seg.end + 0.5) return seg;
+    if (candidate + 1 < segments.length) return segments[candidate + 1];
+    return seg;
+  }
+  return segments[0];
+}
+
 export function AudioPlayer({
   recordingId,
   durationFallback,
@@ -131,9 +154,9 @@ export function AudioPlayer({
   const audioRef = useRef<HTMLAudioElement>(null);
   const barRef = useRef<HTMLDivElement>(null);
   const pendingRestoreRef = useRef<{ time: number; resume: boolean } | null>(null);
-  const currentTime = usePlayTime();
 
   const [playing, setPlaying] = useState(false);
+  const [trackLoading, setTrackLoading] = useState(false);
   const [muted, setMuted] = useState(false);
   const [volume, setVolume] = useState(1);
   const [duration, setDuration] = useState(durationFallback);
@@ -141,29 +164,50 @@ export function AudioPlayer({
   const [scrubbing, setScrubbing] = useState(false);
   const [hoverInfo, setHoverInfo] = useState<{ pct: number; time: number } | null>(null);
 
+  // Безопасная дорожка: на однодорожечных/импортированных записях не запрашиваем несуществующий mic/sys
+  const effectiveTrackMode: TrackMode =
+    trackMode === "mic" && !tracks.mic
+      ? "both"
+      : trackMode === "sys" && !tracks.sys && !tracks.source
+        ? "both"
+        : trackMode;
+
   const src = useMemo(
-    () => audioUrl(mediaPort, mediaToken, recordingId, trackMode),
-    [mediaPort, mediaToken, recordingId, trackMode],
+    () => audioUrl(mediaPort, mediaToken, recordingId, effectiveTrackMode),
+    [mediaPort, mediaToken, recordingId, effectiveTrackMode],
   );
 
+  // Сброс только при смене recordingId (не при refetch durationFallback!)
   useEffect(() => {
-    setDuration(durationFallback);
     setPlaying(false);
+    setTrackLoading(false);
     pendingRestoreRef.current = null;
-    playClock.reset();
-  }, [recordingId, durationFallback]);
+    playClock.reset(recordingId);
+  }, [recordingId]);
+
+  useEffect(() => {
+    setDuration((prev) => {
+      const elDur = audioRef.current?.duration;
+      if (elDur && Number.isFinite(elDur) && elDur > 0) return elDur;
+      return durationFallback > 0 ? durationFallback : prev;
+    });
+  }, [durationFallback]);
 
   useEffect(() => {
     return playClock.onSeek((sec) => {
       const el = audioRef.current;
       if (!el) return;
-      el.currentTime = Math.max(0, sec);
-      playClock.setTime(el.currentTime);
-      if (el.paused) {
-        el.play().catch(() => {});
+      if (el.readyState >= 1) {
+        const clamped = Math.max(0, sec);
+        el.currentTime = clamped;
+        playClock.setTime(clamped);
+        playClock.consumeSeek(recordingId);
+        if (el.paused) {
+          el.play().catch(() => {});
+        }
       }
     });
-  }, []);
+  }, [recordingId]);
 
   const seekFromClientX = useCallback(
     (clientX: number) => {
@@ -244,29 +288,17 @@ export function AudioPlayer({
     });
   }, [analysis, duration, segments]);
 
-  const activeChapter = useMemo(() => {
-    for (let i = chapterSpans.length - 1; i >= 0; i--) {
-      if (chapterSpans[i].start <= currentTime + 0.4) {
-        return chapterSpans[i];
-      }
-    }
-    return chapterSpans[0] ?? null;
-  }, [chapterSpans, currentTime]);
-
   const importanceCurve = useMemo(
     () => buildImportanceCurve(analysis, segments, duration),
     [analysis, segments, duration],
   );
 
-  // Превью главы и реплики под курсором при наведении на полосу
+  // Превью главы и реплики под курсором при наведении на полосу (бинарный поиск O(log N))
   const hoverPreview = useMemo(() => {
     if (!hoverInfo) return null;
     const t = hoverInfo.time;
     const ch = chapterSpans.find((c) => t >= c.start && t <= c.end) ?? null;
-    const seg =
-      segments.find((s) => t >= s.start && t <= s.end + 0.5) ??
-      segments.find((s) => s.start >= t) ??
-      null;
+    const seg = findSegmentAtTime(segments, t);
     return {
       time: t,
       pct: hoverInfo.pct,
@@ -428,18 +460,17 @@ export function AudioPlayer({
   };
 
   const handleTrackSwitch = (mode: TrackMode) => {
-    if (mode === trackMode) return;
+    if (mode === effectiveTrackMode) return;
     const el = audioRef.current;
-    if (el) {
+    if (!pendingRestoreRef.current) {
       pendingRestoreRef.current = {
-        time: el.currentTime,
-        resume: !el.paused,
+        time: el && el.readyState >= 1 ? el.currentTime : playClock.getTime(),
+        resume: Boolean(el && !el.paused),
       };
     }
+    setTrackLoading(true);
     setTrackMode(mode);
   };
-
-  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
 
   const trackButtons: { id: TrackMode; label: string; available: boolean }[] = [
     { id: "both", label: "Обе", available: tracks.playback || (tracks.sys && tracks.mic) },
@@ -461,18 +492,30 @@ export function AudioPlayer({
         onLoadedMetadata={(e) => {
           const el = e.currentTarget;
           const d = el.duration;
+          setTrackLoading(false);
           if (Number.isFinite(d) && d > 0) setDuration(d);
           el.playbackRate = SPEEDS[speedIdx];
           el.muted = muted;
           el.volume = volume;
+          const pendingSeek = playClock.consumeSeek(recordingId);
           if (pendingRestoreRef.current) {
             const { time, resume } = pendingRestoreRef.current;
             pendingRestoreRef.current = null;
-            el.currentTime = Math.min(time, Number.isFinite(d) ? d : time);
+            const target = Math.min(time, Number.isFinite(d) ? d : time);
+            el.currentTime = target;
+            playClock.setTime(target);
             if (resume) el.play().catch(() => {});
+          } else if (pendingSeek !== null) {
+            const target = Math.min(Math.max(0, pendingSeek), Number.isFinite(d) ? d : pendingSeek);
+            el.currentTime = target;
+            playClock.setTime(target);
+            el.play().catch(() => {});
           }
         }}
+        onError={() => setTrackLoading(false)}
         onTimeUpdate={(e) => {
+          // Не затираем позицию нулём, пока новая дорожка ещё грузится
+          if (pendingRestoreRef.current) return;
           const el = e.currentTarget;
           const t = el.currentTime;
           if (onlyImportant && !el.paused && importantIntervals.length > 0) {
@@ -516,7 +559,7 @@ export function AudioPlayer({
         aria-label="Позиция воспроизведения"
         aria-valuemin={0}
         aria-valuemax={Math.round(duration)}
-        aria-valuenow={Math.round(currentTime)}
+        aria-valuenow={Math.round(playClock.getTime())}
         onMouseDown={(e) => {
           e.preventDefault();
           setScrubbing(true);
@@ -593,75 +636,13 @@ export function AudioPlayer({
           </div>
         )}
 
-        {/* Сама полоса: сегменты глав с зазорами или цельная дорожка */}
-        {chapterSpans.length > 1 ? (
-          <div className="relative h-1 w-full transition-all group-hover:h-1.5">
-            {chapterSpans.map((ch) => {
-              const segFill =
-                progressPct <= ch.leftPct
-                  ? 0
-                  : progressPct >= ch.leftPct + ch.widthPct
-                    ? 100
-                    : ((progressPct - ch.leftPct) / ch.widthPct) * 100;
-              const segHover =
-                hoverInfo && hoverInfo.pct > ch.leftPct
-                  ? Math.min(100, ((hoverInfo.pct - ch.leftPct) / ch.widthPct) * 100)
-                  : 0;
-              return (
-                <div
-                  key={ch.index}
-                  style={{
-                    left: `${ch.leftPct}%`,
-                    width: `calc(${ch.widthPct}% - 2px)`,
-                  }}
-                  className="absolute inset-y-0 overflow-hidden rounded-full bg-surface-tertiary"
-                >
-                  {segHover > 0 && (
-                    <div
-                      style={{ width: `${segHover}%` }}
-                      className="absolute inset-y-0 left-0 bg-muted/35"
-                    />
-                  )}
-                  {segFill > 0 && (
-                    <div
-                      style={{ width: `${segFill}%` }}
-                      className="absolute inset-y-0 left-0 bg-accent"
-                    />
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="relative h-1 w-full overflow-hidden rounded-full bg-surface-tertiary transition-all group-hover:h-1.5">
-            {importantRanges.map((r, i) => (
-              <div
-                key={i}
-                style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }}
-                className="absolute inset-y-0 bg-amber-400/65"
-              />
-            ))}
-            {hoverInfo && (
-              <div
-                style={{ width: `${hoverInfo.pct}%` }}
-                className="absolute inset-y-0 left-0 bg-muted/30"
-              />
-            )}
-            <div
-              style={{ width: `${progressPct}%` }}
-              className="absolute inset-y-0 left-0 rounded-full bg-accent"
-            />
-          </div>
-        )}
-
-        {/* Бегунок (thumb) */}
-        <div
-          style={{ left: `${progressPct}%` }}
-          className={`pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow-sm ring-2 ring-surface transition-transform ${
-            scrubbing
-              ? "scale-125 opacity-100"
-              : "scale-75 opacity-0 group-hover:scale-110 group-hover:opacity-100"
-          }`}
+        {/* Сама полоса и бегунок — изолированный 10 Гц подкомпонент */}
+        <PlayerProgressVisual
+          duration={duration}
+          chapterSpans={chapterSpans}
+          importantRanges={importantRanges}
+          hoverInfo={hoverInfo}
+          scrubbing={scrubbing}
         />
       </div>
 
@@ -737,58 +718,11 @@ export function AudioPlayer({
             </div>
           </div>
 
-          <span className="ml-1 shrink-0 font-mono text-[11.5px] tabular-nums text-muted">
-            <span className="text-foreground/90">{formatDuration(currentTime)}</span>
-            <span className="mx-1 opacity-45">/</span>
-            <span>{formatDuration(duration)}</span>
-          </span>
+          <PlayerTimeDisplay duration={duration} loading={trackLoading} />
 
-          {/* Текущая глава + выпадающий список всех глав */}
-          {chapterSpans.length > 0 && activeChapter && (
-            <DropdownMenu>
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <DropdownMenuTrigger asChild>
-                    <button
-                      type="button"
-                      aria-label="Перейти к главе"
-                      className="ml-1 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-foreground/85 transition-colors hover:bg-surface-secondary"
-                    >
-                      <ListVideo className="h-3.5 w-3.5 shrink-0 text-muted" />
-                      <span className="hidden max-w-[160px] truncate @[700px]:inline @[860px]:max-w-[240px]">
-                        {activeChapter.title}
-                      </span>
-                      <ChevronRight className="hidden h-3 w-3 shrink-0 text-muted @[700px]:inline" />
-                    </button>
-                  </DropdownMenuTrigger>
-                </TooltipTrigger>
-                <TooltipContent side="top">
-                  Главы встречи ({activeChapter.fullTitle})
-                </TooltipContent>
-              </Tooltip>
-              <DropdownMenuContent side="top" align="start" className="w-72 max-h-72 overflow-y-auto">
-                {chapterSpans.map((ch) => (
-                  <DropdownMenuItem
-                    key={ch.index}
-                    onSelect={() => playClock.seek(ch.start)}
-                    className="justify-between gap-2"
-                  >
-                    <span
-                      className={`truncate ${
-                        ch.index === activeChapter.index
-                          ? "font-semibold text-accent"
-                          : ""
-                      }`}
-                    >
-                      {ch.index + 1}. {ch.fullTitle}
-                    </span>
-                    <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">
-                      {formatDuration(ch.start)}
-                    </span>
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
+          {/* Текущая глава + выпадающий список всех глав (изолированный подкомпонент) */}
+          {chapterSpans.length > 0 && (
+            <PlayerActiveChapterMenu chapterSpans={chapterSpans} />
           )}
         </div>
 
@@ -839,7 +773,7 @@ export function AudioPlayer({
                           type="button"
                           onClick={() => handleTrackSwitch(b.id)}
                           className={`rounded-md px-1.5 py-0.5 transition-colors @[640px]:px-2 ${
-                            trackMode === b.id
+                            effectiveTrackMode === b.id
                               ? "bg-surface font-medium text-foreground shadow-2xs"
                               : "text-muted hover:text-foreground"
                           }`}
@@ -878,7 +812,7 @@ export function AudioPlayer({
                           onSelect={() => handleTrackSwitch(b.id)}
                         >
                           <span className="flex-1">{b.label}</span>
-                          {trackMode === b.id && (
+                          {effectiveTrackMode === b.id && (
                             <Check className="h-3.5 w-3.5 text-accent" />
                           )}
                         </DropdownMenuItem>
@@ -911,5 +845,171 @@ export function AudioPlayer({
         </div>
       </div>
     </footer>
+  );
+}
+
+function PlayerProgressVisual({
+  duration,
+  chapterSpans,
+  importantRanges,
+  hoverInfo,
+  scrubbing,
+}: {
+  duration: number;
+  chapterSpans: ChapterSpan[];
+  importantRanges: { start: number; leftPct: number; widthPct: number }[];
+  hoverInfo: { pct: number; time: number } | null;
+  scrubbing: boolean;
+}) {
+  const currentTime = usePlayTime();
+  const progressPct = duration > 0 ? Math.min(100, (currentTime / duration) * 100) : 0;
+
+  return (
+    <>
+      {chapterSpans.length > 1 ? (
+        <div className="relative h-1 w-full transition-all group-hover:h-1.5">
+          {chapterSpans.map((ch) => {
+            const segFill =
+              progressPct <= ch.leftPct
+                ? 0
+                : progressPct >= ch.leftPct + ch.widthPct
+                  ? 1
+                  : (progressPct - ch.leftPct) / ch.widthPct;
+            const segHover =
+              hoverInfo && hoverInfo.pct > ch.leftPct
+                ? Math.min(1, (hoverInfo.pct - ch.leftPct) / ch.widthPct)
+                : 0;
+            return (
+              <div
+                key={ch.index}
+                style={{
+                  left: `${ch.leftPct}%`,
+                  width: `calc(${ch.widthPct}% - 2px)`,
+                }}
+                className="absolute inset-y-0 overflow-hidden rounded-full bg-surface-tertiary"
+              >
+                {segHover > 0 && (
+                  <div
+                    style={{ transform: `scaleX(${segHover})` }}
+                    className="absolute inset-0 origin-left bg-muted/35"
+                  />
+                )}
+                {segFill > 0 && (
+                  <div
+                    style={{ transform: `scaleX(${segFill})` }}
+                    className="absolute inset-0 origin-left bg-accent will-change-transform"
+                  />
+                )}
+              </div>
+            );
+          })}
+        </div>
+      ) : (
+        <div className="relative h-1 w-full overflow-hidden rounded-full bg-surface-tertiary transition-all group-hover:h-1.5">
+          {importantRanges.map((r, i) => (
+            <div
+              key={i}
+              style={{ left: `${r.leftPct}%`, width: `${r.widthPct}%` }}
+              className="absolute inset-y-0 bg-amber-400/65"
+            />
+          ))}
+          {hoverInfo && (
+            <div
+              style={{ transform: `scaleX(${hoverInfo.pct / 100})` }}
+              className="absolute inset-0 origin-left bg-muted/30"
+            />
+          )}
+          <div
+            style={{ transform: `scaleX(${progressPct / 100})` }}
+            className="absolute inset-0 origin-left rounded-full bg-accent will-change-transform"
+          />
+        </div>
+      )}
+
+      <div
+        style={{ left: `${progressPct}%` }}
+        className={`pointer-events-none absolute top-1/2 h-3 w-3 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent shadow-sm ring-2 ring-surface transition-transform ${
+          scrubbing
+            ? "scale-125 opacity-100"
+            : "scale-75 opacity-0 group-hover:scale-110 group-hover:opacity-100"
+        }`}
+      />
+    </>
+  );
+}
+
+function PlayerTimeDisplay({
+  duration,
+  loading,
+}: {
+  duration: number;
+  loading: boolean;
+}) {
+  const currentTime = usePlayTime();
+  return (
+    <span className="ml-1 shrink-0 font-mono text-[11.5px] tabular-nums text-muted">
+      <span className={loading ? "animate-pulse text-accent" : "text-foreground/90"}>
+        {formatDuration(currentTime)}
+      </span>
+      <span className="mx-1 opacity-45">/</span>
+      <span>{formatDuration(duration)}</span>
+    </span>
+  );
+}
+
+function PlayerActiveChapterMenu({ chapterSpans }: { chapterSpans: ChapterSpan[] }) {
+  const currentTime = usePlayTime();
+  let activeChapter = chapterSpans[0];
+  for (let i = chapterSpans.length - 1; i >= 0; i--) {
+    if (chapterSpans[i].start <= currentTime + 0.4) {
+      activeChapter = chapterSpans[i];
+      break;
+    }
+  }
+  if (!activeChapter) return null;
+
+  return (
+    <DropdownMenu>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <DropdownMenuTrigger asChild>
+            <button
+              type="button"
+              aria-label="Перейти к главе"
+              className="ml-1 flex min-w-0 items-center gap-1 rounded-lg px-2 py-1 text-xs text-foreground/85 transition-colors hover:bg-surface-secondary"
+            >
+              <ListVideo className="h-3.5 w-3.5 shrink-0 text-muted" />
+              <span className="hidden max-w-[160px] truncate @[700px]:inline @[860px]:max-w-[240px]">
+                {activeChapter.title}
+              </span>
+              <ChevronRight className="hidden h-3 w-3 shrink-0 text-muted @[700px]:inline" />
+            </button>
+          </DropdownMenuTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top">
+          Главы встречи ({activeChapter.fullTitle})
+        </TooltipContent>
+      </Tooltip>
+      <DropdownMenuContent side="top" align="start" className="max-h-72 w-72 overflow-y-auto">
+        {chapterSpans.map((ch) => (
+          <DropdownMenuItem
+            key={ch.index}
+            onSelect={() => playClock.seek(ch.start)}
+            className="justify-between gap-2"
+          >
+            <span
+              className={`truncate ${
+                ch.index === activeChapter.index ? "font-semibold text-accent" : ""
+              }`}
+            >
+              {ch.index + 1}. {ch.fullTitle}
+            </span>
+            <span className="shrink-0 font-mono text-[10.5px] tabular-nums text-muted">
+              {formatDuration(ch.start)}
+            </span>
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

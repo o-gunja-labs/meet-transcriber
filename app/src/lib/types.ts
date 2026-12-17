@@ -224,6 +224,7 @@ export interface Settings {
     skip_bluetooth_mic: boolean;
     opus_bitrate_kbps: number;
     auto_stop_silence_minutes: number;
+    auto_slides: boolean;
   };
   auto_record: {
     enabled: boolean;
@@ -633,4 +634,64 @@ export interface KbRelocateResult {
   moved: number;
   skipped: number;
   errors: string[];
+}
+
+export interface ActionItem {
+  id: string;
+  recording_id: string;
+  recording_title: string;
+  recording_started_at: string;
+  group_id: string | null;
+  who: string;
+  what: string;
+  due: string | null;
+  at_s: number | null;
+  status: "open" | "done" | "dismissed" | string;
+  is_manual: boolean;
+  created_at: string;
+}
+
+export interface ActionItemsFilter {
+  status?: "open" | "done" | "dismissed" | "all" | null;
+  scope?: "all" | "mine" | "others" | null;
+  who?: string | null;
+  group_id?: string | null;
+  q?: string | null;
+  owner_name?: string | null;
+}
+
+export interface BriefingMeeting {
+  id: string;
+  title: string;
+  started_at: string;
+  snippet: string | null;
+}
+
+export interface SpeakerBriefing {
+  speaker: string;
+  role: string | null;
+  recent_meetings: BriefingMeeting[];
+  open_tasks: ActionItem[];
+  detected_at_s: number;
+}
+
+export interface SlideCapture {
+  id: string;
+  filename: string;
+  at_s: number;
+  manual: boolean;
+  caption: string | null;
+}
+
+export interface CapturedSlideResponse {
+  slide: SlideCapture;
+  path: string;
+}
+
+export interface AgendaItem {
+  id: string;
+  text: string;
+  done: boolean;
+  at_s: number | null;
+  note: string | null;
 }

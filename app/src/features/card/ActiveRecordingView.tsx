@@ -5,6 +5,7 @@ import {
   Bell,
   BellOff,
   BookmarkCheck,
+  Camera,
   Check,
   CheckCircle2,
   CircleHelp,
@@ -15,6 +16,7 @@ import {
   Lightbulb,
   ListChecks,
   Mic,
+  Monitor,
   Paperclip,
   Pin,
   RefreshCw,
@@ -31,6 +33,11 @@ import {
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { MeetRingMark } from "../../components/MeetRingMark";
+import {
+  AutoStopSilenceBanner,
+  LiveTrackMeter,
+  RecordingElapsed,
+} from "../../components/RecordingLiveTelemetry";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
@@ -45,16 +52,24 @@ import {
   type SlashSuggestion,
 } from "../../lib/slash";
 import type {
+  AgendaItem,
   ChatEntry,
   ConsentRequestPayload,
   HarnessCommand,
   LiveSegment,
   LiveSummaryState,
   LiveToolCall,
+  SlideCapture,
+  SpeakerBriefing,
   ToolEventPayload,
 } from "../../lib/types";
+import { LiveAgendaPanel } from "./LiveAgendaPanel";
+import { LiveBriefingStrip } from "./LiveBriefingStrip";
+import { SlidesStrip } from "./SlidesStrip";
 
 interface Props {
+  mediaPort: number;
+  mediaToken: string;
   autoStopMinutes: number;
   onStopped: (recordingId: string | null) => void;
 }
@@ -71,12 +86,18 @@ function fileBasename(p: string): string {
   return parts[parts.length - 1] || p;
 }
 
-export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
+export function ActiveRecordingView({
+  mediaPort,
+  mediaToken,
+  autoStopMinutes,
+  onStopped,
+}: Props) {
   const rec = useRecordingStore((s) => s.recording);
 
   const [title, setTitle] = useState(rec.title ?? "");
   const [busyStop, setBusyStop] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [stopTempOpen, setStopTempOpen] = useState(false);
   const [clearChatOpen, setClearChatOpen] = useState(false);
   const [yolo, setYolo] = useState(false);
   const [yoloConfirmOpen, setYoloConfirmOpen] = useState(false);
@@ -84,8 +105,15 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
   const [segments, setSegments] = useState<LiveSegment[]>([]);
   const [chat, setChat] = useState<ChatEntry[]>([]);
   const [liveSummary, setLiveSummary] = useState<LiveSummaryState | null>(null);
-  const [rightTab, setRightTab] = useState<"chat" | "summary">("chat");
-  const [mobileTab, setMobileTab] = useState<"transcript" | "chat" | "summary">("transcript");
+  const [slides, setSlides] = useState<SlideCapture[]>([]);
+  const [autoSlides, setAutoSlides] = useState(false);
+  const [capturingSlide, setCapturingSlide] = useState(false);
+  const [briefings, setBriefings] = useState<SpeakerBriefing[]>([]);
+  const [agenda, setAgenda] = useState<AgendaItem[]>([]);
+  const [rightTab, setRightTab] = useState<"chat" | "summary" | "agenda">("chat");
+  const [mobileTab, setMobileTab] = useState<"transcript" | "chat" | "summary" | "agenda">(
+    "transcript",
+  );
   const [dnd, setDnd] = useState(false);
 
   const [input, setInput] = useState("");
@@ -115,6 +143,11 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
     api.getLiveChat().then(setChat).catch(() => {});
     api.getLiveSummary().then(setLiveSummary).catch(() => {});
     api.getLiveYolo().then(setYolo).catch(() => {});
+    api.getLiveDnd().then(setDnd).catch(() => {});
+    api.getLiveSlides().then(setSlides).catch(() => {});
+    api.getLiveAutoSlides().then(setAutoSlides).catch(() => {});
+    api.getLiveBriefings().then(setBriefings).catch(() => {});
+    api.getLiveAgenda().then(setAgenda).catch(() => {});
     api
       .listHarnessCommands(null)
       .then((res) => {
@@ -143,14 +176,35 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
           setSegments([]);
           setChat([]);
           setLiveSummary(null);
+          setSlides([]);
+          setBriefings([]);
           setStreamingText("");
           setLiveTools([]);
           setConsents([]);
           setProactiveThinking(false);
           setYolo(false);
+          api.getLiveAgenda().then(setAgenda).catch(() => {});
         });
         const uYolo = await listen<boolean>("live:yolo_updated", (e) => {
           setYolo(Boolean(e.payload));
+        });
+        const uDnd = await listen<boolean>("live:dnd_updated", (e) => {
+          setDnd(Boolean(e.payload));
+        });
+        const uSlide = await listen<SlideCapture>("live:slide_captured", (e) => {
+          if (!e.payload) return;
+          setSlides((prev) =>
+            prev.some((s) => s.id === e.payload.id) ? prev : [...prev, e.payload],
+          );
+        });
+        const uAutoSlides = await listen<boolean>("live:auto_slides_updated", (e) => {
+          setAutoSlides(Boolean(e.payload));
+        });
+        const uBrief = await listen<SpeakerBriefing[]>("live:briefing_updated", (e) => {
+          if (Array.isArray(e.payload)) setBriefings(e.payload);
+        });
+        const uAgenda = await listen<AgendaItem[]>("live:agenda_updated", (e) => {
+          if (Array.isArray(e.payload)) setAgenda(e.payload);
         });
         const uChat = await listen("live:chat_updated", () => {
           setStreamingText("");
@@ -213,7 +267,23 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             prev.some((c) => c.request_id === p.request_id) ? prev : [...prev, p],
           );
         });
-        const list = [uSeg, uRel, uReset, uYolo, uChat, uSummary, uPro, uChunk, uTool, uConsent];
+        const list = [
+          uSeg,
+          uRel,
+          uReset,
+          uYolo,
+          uDnd,
+          uSlide,
+          uAutoSlides,
+          uBrief,
+          uAgenda,
+          uChat,
+          uSummary,
+          uPro,
+          uChunk,
+          uTool,
+          uConsent,
+        ];
         if (cancelled) {
           list.forEach((fn) => fn());
         } else {
@@ -235,7 +305,7 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
   }, [segments.length]);
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+    chatEndRef.current?.scrollIntoView({ behavior: streamingText ? "auto" : "smooth" });
   }, [chat.length, streamingText, liveTools.length, consents.length]);
 
   const slashSuggestions: SlashSuggestion[] = useMemo(
@@ -246,13 +316,6 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
   useEffect(() => {
     setSlashIdx(0);
   }, [slashSuggestions.length, input]);
-
-  const silenceLimitS = autoStopMinutes > 0 ? autoStopMinutes * 60 : 0;
-  const silentForS = rec.silent_for_s ?? 0;
-  const autoStopRemainingS =
-    silenceLimitS > 0 && rec.elapsed_s >= 60 ? silenceLimitS - silentForS : null;
-  const showAutoStopBanner =
-    autoStopRemainingS !== null && autoStopRemainingS > 0 && autoStopRemainingS <= 60;
 
   const handleStop = async (discard: boolean) => {
     if (busyStop) return;
@@ -284,8 +347,7 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
     setAttachments([]);
 
     if (trimmed === "/clear") {
-      await api.clearLiveChat().catch(() => {});
-      setChat([]);
+      setClearChatOpen(true);
       return;
     }
 
@@ -379,6 +441,44 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
     if (path && !attachments.includes(path)) {
       setAttachments((prev) => [...prev, path]);
     }
+  };
+
+  const handleCaptureScreen = async () => {
+    if (capturingSlide) return;
+    setCapturingSlide(true);
+    setErr(null);
+    try {
+      const res = await api.captureLiveSlide(null);
+      setSlides((prev) =>
+        prev.some((s) => s.id === res.slide.id) ? prev : [...prev, res.slide],
+      );
+      if (res.path && !attachments.includes(res.path)) {
+        setAttachments((prev) => [...prev, res.path]);
+      }
+      setRightTab("chat");
+      setMobileTab("chat");
+      setTimeout(() => inputRef.current?.focus(), 40);
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setCapturingSlide(false);
+    }
+  };
+
+  const handleToggleAutoSlides = async () => {
+    const next = !autoSlides;
+    setAutoSlides(next);
+    await api.setLiveAutoSlides(next).catch(() => {});
+  };
+
+  const handleSaveAgenda = (items: AgendaItem[]) => {
+    setAgenda(items);
+    api.setLiveAgenda(items).then(setAgenda).catch(() => {});
+  };
+
+  const handleToggleAgenda = (id: string, done: boolean) => {
+    setAgenda((prev) => prev.map((it) => (it.id === id ? { ...it, done } : it)));
+    api.toggleLiveAgendaItem(id, done).then(setAgenda).catch(() => {});
   };
 
   const handlePaste = async (e: ClipboardEvent<HTMLTextAreaElement>) => {
@@ -886,6 +986,23 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             <TooltipContent side="top">Прикрепить файл или вставьте скриншот</TooltipContent>
           </Tooltip>
 
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                disabled={capturingSlide}
+                onClick={handleCaptureScreen}
+                aria-label="Снять экран для ассистента"
+                className="mb-0.5 shrink-0 rounded-lg p-1 text-muted transition-colors hover:bg-surface-secondary hover:text-accent disabled:opacity-50"
+              >
+                <Camera className={`h-3.5 w-3.5 ${capturingSlide ? "animate-pulse text-accent" : ""}`} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top">
+              Снять экран и прикрепить к вопросу ассистенту
+            </TooltipContent>
+          </Tooltip>
+
           <textarea
             ref={inputRef}
             rows={1}
@@ -958,6 +1075,22 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             }`}
           >
             Сводка
+          </button>
+          <button
+            type="button"
+            onClick={() => setRightTab("agenda")}
+            className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+              rightTab === "agenda"
+                ? "bg-surface text-foreground shadow-2xs"
+                : "text-muted hover:text-foreground"
+            }`}
+          >
+            <span>Повестка</span>
+            {agenda.length > 0 && (
+              <span className="rounded bg-accent/15 px-1 font-mono text-[10px] tabular-nums text-accent">
+                {agenda.filter((a) => a.done).length}/{agenda.length}
+              </span>
+            )}
           </button>
         </div>
 
@@ -1033,7 +1166,17 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
         </div>
       </div>
 
-      {rightTab === "chat" ? chatPane : summaryPane}
+      {rightTab === "chat" ? (
+        chatPane
+      ) : rightTab === "summary" ? (
+        summaryPane
+      ) : (
+        <LiveAgendaPanel
+          items={agenda}
+          onSaveItems={handleSaveAgenda}
+          onToggleItem={handleToggleAgenda}
+        />
+      )}
     </section>
   );
 
@@ -1061,20 +1204,22 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
               <div className="mt-1 flex flex-wrap items-center gap-3 px-1.5 text-[11.5px] text-muted">
                 <span className="inline-flex items-center gap-1.5 font-mono font-semibold tabular-nums text-rose-600 dark:text-rose-400">
                   <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500" />
-                  {formatDuration(rec.elapsed_s)}
+                  <RecordingElapsed />
                 </span>
 
-                <TrackMeter
+                <LiveTrackMeter
+                  kind="mic"
                   icon={<Mic className="h-3 w-3" />}
                   label="Вы"
-                  level={rec.mic_level}
                   ok={rec.mic_ok}
+                  barWidthClass="w-14"
                 />
-                <TrackMeter
+                <LiveTrackMeter
+                  kind="sys"
                   icon={<Volume2 className="h-3 w-3" />}
                   label="Собеседники"
-                  level={rec.sys_level}
                   ok={rec.sys_ok}
+                  barWidthClass="w-14"
                 />
 
                 {rec.auto_started && rec.call_app && (
@@ -1112,6 +1257,29 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
               <TooltipTrigger asChild>
                 <Button
                   size="sm"
+                  variant={autoSlides ? "secondary" : "ghost"}
+                  onClick={handleToggleAutoSlides}
+                  className={`h-8 gap-1.5 rounded-xl px-2.5 text-xs ${
+                    autoSlides
+                      ? "border border-accent/35 bg-accent/12 text-accent hover:bg-accent/20"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  <Monitor className="h-3.5 w-3.5" />
+                  <span className="hidden xl:inline">Автослайды</span>
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom" className="max-w-xs">
+                {autoSlides
+                  ? "Автозахват слайдов включён: Meet сохраняет экран при заметном изменении картинки"
+                  : "Включить автозахват слайдов экрана (сохраняет кадры при смене слайдов)"}
+              </TooltipContent>
+            </Tooltip>
+
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="sm"
                   variant="secondary"
                   onClick={() => api.openLiveHud().catch(() => {})}
                   className="h-8 gap-1.5 rounded-xl px-3 text-xs"
@@ -1130,7 +1298,10 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
               size="sm"
               variant="destructive"
               disabled={busyStop}
-              onClick={() => handleStop(false)}
+              onClick={() => {
+                if (rec.temporary) setStopTempOpen(true);
+                else handleStop(false);
+              }}
               className="h-8 gap-1.5 rounded-xl px-3.5 text-xs font-medium"
             >
               <Square className="h-3 w-3 fill-current" />
@@ -1165,27 +1336,45 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
           </div>
         )}
 
-        {/* Баннер автозавершения по тишине */}
-        {showAutoStopBanner && autoStopRemainingS !== null && (
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/12 px-3.5 py-2 text-xs text-amber-900 dark:text-amber-200">
-            <div className="flex items-center gap-2">
-              <Clock className="h-3.5 w-3.5 shrink-0" />
-              <span>
-                На дорожках давно нет речи. Запись завершится и сохранится через{" "}
-                <strong className="font-mono tabular-nums">
-                  {Math.max(1, Math.ceil(autoStopRemainingS))} с
-                </strong>
-                .
-              </span>
-            </div>
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => api.extendRecordingSilence().catch(() => {})}
-              className="h-7 rounded-lg px-2.5 text-xs"
-            >
-              Не останавливать
-            </Button>
+        {/* Баннер автозавершения по тишине (изолированный 1 Гц компонент) */}
+        <AutoStopSilenceBanner autoStopMinutes={autoStopMinutes} />
+        {/* Брифинг по голосу и лента слайдов */}
+        {(briefings.length > 0 || slides.length > 0) && (
+          <div className="mt-2.5 space-y-2">
+            {briefings.length > 0 && (
+              <LiveBriefingStrip
+                briefings={briefings}
+                onAskAboutSpeaker={(prompt) => {
+                  setRightTab("chat");
+                  setMobileTab("chat");
+                  sendMessage(prompt).catch(() => {});
+                }}
+              />
+            )}
+            {slides.length > 0 && (
+              <SlidesStrip
+                slides={slides}
+                recordingId="live"
+                mediaPort={mediaPort}
+                mediaToken={mediaToken}
+                compact
+                onAskAboutSlide={(slide) => {
+                  setRightTab("chat");
+                  setMobileTab("chat");
+                  if (rec.folder) {
+                    const sep = rec.folder.includes("\\") ? "\\" : "/";
+                    const slidePath = `${rec.folder}${sep}slides${sep}${slide.filename}`;
+                    setAttachments((prev) =>
+                      prev.includes(slidePath) ? prev : [...prev, slidePath],
+                    );
+                  }
+                  setInput(
+                    `Посмотри на приложенный слайд (${formatDuration(slide.at_s)}) и поясни главное: `,
+                  );
+                  setTimeout(() => inputRef.current?.focus(), 40);
+                }}
+              />
+            )}
           </div>
         )}
       </header>
@@ -1197,6 +1386,12 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             ["transcript", `Расшифровка (${segments.length})`],
             ["chat", "Ассистент"],
             ["summary", "Сводка"],
+            [
+              "agenda",
+              agenda.length > 0
+                ? `Повестка (${agenda.filter((a) => a.done).length}/${agenda.length})`
+                : "Повестка",
+            ],
           ] as const
         ).map(([id, label]) => (
           <button
@@ -1233,6 +1428,15 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
             {summaryPane}
           </section>
         )}
+        {mobileTab === "agenda" && (
+          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
+            <LiveAgendaPanel
+              items={agenda}
+              onSaveItems={handleSaveAgenda}
+              onToggleItem={handleToggleAgenda}
+            />
+          </section>
+        )}
       </div>
 
       <ConfirmDialog
@@ -1261,6 +1465,20 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
       />
 
       <ConfirmDialog
+        open={stopTempOpen}
+        onOpenChange={setStopTempOpen}
+        title="Завершить временную встречу?"
+        description="Временная встреча не сохраняется в библиотеке. Вы можете удалить её или сначала нажать «Сохранить в библиотеку»."
+        confirmLabel="Завершить без сохранения"
+        destructive
+        pending={busyStop}
+        onConfirm={() => {
+          setStopTempOpen(false);
+          handleStop(false);
+        }}
+      />
+
+      <ConfirmDialog
         open={yoloConfirmOpen}
         onOpenChange={setYoloConfirmOpen}
         title="Включить YOLO до конца встречи?"
@@ -1273,34 +1491,6 @@ export function ActiveRecordingView({ autoStopMinutes, onStopped }: Props) {
           setYolo(next);
         }}
       />
-    </div>
-  );
-}
-
-function TrackMeter({
-  icon,
-  label,
-  level,
-  ok,
-}: {
-  icon: React.ReactNode;
-  label: string;
-  level: number;
-  ok: boolean;
-}) {
-  const pct = Math.min(100, Math.round(Math.sqrt(Math.max(0, level)) * 115));
-  return (
-    <div className="flex items-center gap-1.5 text-[11px]">
-      <span className={ok ? "text-foreground/75" : "text-amber-500"}>{icon}</span>
-      <span className="hidden text-muted xl:inline">{label}</span>
-      <div className="h-1.5 w-14 overflow-hidden rounded-full bg-surface-secondary">
-        <div
-          className={`h-full rounded-full transition-[width] duration-75 ${
-            ok ? "bg-emerald-500" : "bg-amber-500/70"
-          }`}
-          style={{ width: `${Math.max(ok ? 6 : 0, pct)}%` }}
-        />
-      </div>
     </div>
   );
 }

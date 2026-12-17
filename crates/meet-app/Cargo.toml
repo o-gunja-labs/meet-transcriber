@@ -22,6 +22,7 @@ meet-llm.workspace = true
 meet-ml.workspace = true
 meet-store.workspace = true
 opus-pure.workspace = true
+png = "0.18"
 portable-pty = "0.9"
 serde.workspace = true
 serde_json.workspace = true
@@ -45,4 +46,3 @@ block2 = "0.6"
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSEvent", "NSImage", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3", features = ["NSData"] }
-png = "0.18"

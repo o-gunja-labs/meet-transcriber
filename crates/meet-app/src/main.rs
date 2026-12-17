@@ -8,6 +8,7 @@ mod jobs;
 mod media;
 mod pty;
 mod recorder;
+mod screen;
 mod system;
 mod windows;
 
@@ -99,7 +100,7 @@ fn main() {
 
     let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
     let media_srv = rt
-        .block_on(media::start_media_server(store.clone()))
+        .block_on(media::start_media_server(store.clone(), recorder.clone()))
         .expect("Не удалось запустить локальный медиа-сервер");
 
     {
@@ -145,6 +146,10 @@ fn main() {
         .plugin(
             tauri_plugin_window_state::Builder::new()
                 .with_denylist(&[windows::HUD_LABEL, windows::TRAY_LABEL])
+                .with_state_flags(
+                    tauri_plugin_window_state::StateFlags::all()
+                        - tauri_plugin_window_state::StateFlags::VISIBLE,
+                )
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
@@ -256,6 +261,7 @@ fn main() {
             commands::clear_assistant_chat,
             commands::list_recording_speakers,
             commands::rename_recording_speaker,
+            commands::relabel_recording_segments,
             commands::undo_speaker_edit,
             commands::edit_segment_text,
             commands::export_to_kb,
@@ -271,11 +277,14 @@ fn main() {
             commands::pick_chat_attachment,
             commands::save_pasted_image,
             commands::show_main_window,
+            commands::open_recording_in_main_window,
+            commands::save_text_file,
             commands::hide_tray_panel,
             commands::get_live_segments,
             commands::get_live_chat,
             commands::get_live_summary,
             commands::list_harness_commands,
+            commands::get_live_dnd,
             commands::set_live_dnd,
             commands::get_live_yolo,
             commands::set_live_yolo,
@@ -327,6 +336,22 @@ fn main() {
             commands::pty_write,
             commands::pty_resize,
             commands::pty_kill,
+            commands::list_action_items,
+            commands::set_action_item_status,
+            commands::add_manual_action_item,
+            commands::delete_manual_action_item,
+            commands::get_live_briefings,
+            commands::get_speaker_briefing,
+            commands::capture_live_slide,
+            commands::get_live_slides,
+            commands::get_live_auto_slides,
+            commands::set_live_auto_slides,
+            commands::get_recording_slides,
+            commands::get_live_agenda,
+            commands::set_live_agenda,
+            commands::toggle_live_agenda_item,
+            commands::get_recording_agenda,
+            commands::save_recording_agenda,
         ])
         .setup(|app| {
             let st = app.state::<AppState>();
