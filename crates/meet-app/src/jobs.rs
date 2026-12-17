@@ -3,8 +3,8 @@
 
 use meet_core::{AppPaths, Settings};
 use meet_ml::models::{
-    DownloadProgress, ModelStatus, MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD,
-    MODEL_WESPEAKER_R34,
+    DownloadProgress, ModelStatus, MODEL_GIGAAM_V4, MODEL_GTCRN_DENOISER, MODEL_PYANNOTE_SEG,
+    MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
 };
 use meet_ml::{MlEngine, TranscribeOptions};
 use meet_store::Store;
@@ -292,12 +292,64 @@ impl JobManager {
                                     let cfg = meet_llm::LlmConfig::from(&llm_settings);
                                     if llm_settings.auto_improve {
                                         let lex = meet_llm::load_lexicon_for_llm(&data_dir_ai);
-                                        if let Err(e) = meet_llm::improve_transcript(&folder, &cfg, lex.as_deref()) {
-                                            tracing::warn!(
-                                                recording_id = %rec_id,
-                                                error = %e,
-                                                "Фоновое авто-улучшение расшифровки завершилось ошибкой"
-                                            );
+                                        match meet_llm::preview_improve_transcript(
+                                            &folder,
+                                            &cfg,
+                                            lex.as_deref(),
+                                            "terms",
+                                        ) {
+                                            Ok(edits) if !edits.is_empty() => {
+                                                let pairs: Vec<(usize, String)> = edits
+                                                    .into_iter()
+                                                    .map(|e| (e.index, e.new_text))
+                                                    .collect();
+                                                let indices: Vec<usize> =
+                                                    pairs.iter().map(|(idx, _)| *idx).collect();
+                                                match meet_llm::apply_improve_edits(&folder, &pairs)
+                                                {
+                                                    Ok(out) if out > 0 => {
+                                                        meet_store::speakers::invalidate_words_for_indices(
+                                                            &folder, &indices,
+                                                        );
+                                                        if let Ok(raw) = std::fs::read_to_string(
+                                                            folder.join("transcript.json"),
+                                                        ) {
+                                                            if let Ok(tr) = serde_json::from_str::<
+                                                                meet_core::Transcript,
+                                                            >(
+                                                                &raw
+                                                            ) {
+                                                                meet_store::speakers::sync_transcript_markdown(
+                                                                    &folder,
+                                                                    &tr.segments,
+                                                                );
+                                                            }
+                                                        }
+                                                        let _ = store_ai.reindex_id(&rec_id);
+                                                        emit_event(
+                                                            &app_ai,
+                                                            "library:updated",
+                                                            &rec_id,
+                                                        );
+                                                    }
+                                                    Ok(_) => {}
+                                                    Err(e) => {
+                                                        tracing::warn!(
+                                                            recording_id = %rec_id,
+                                                            error = %e,
+                                                            "Ошибка применения фоновых правок расшифровки"
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                            Ok(_) => {}
+                                            Err(e) => {
+                                                tracing::warn!(
+                                                    recording_id = %rec_id,
+                                                    error = %e,
+                                                    "Фоновое авто-улучшение расшифровки завершилось ошибкой"
+                                                );
+                                            }
                                         }
                                     }
                                     if llm_settings.auto_analysis {
@@ -516,6 +568,9 @@ impl JobManager {
             hotwords,
             skip_diarization: false,
             num_speakers,
+            denoise_mode: settings.asr.denoise.clone(),
+            decoding_mode: settings.asr.decoding_mode.clone(),
+            speaker_aware_chunking: settings.asr.speaker_aware_chunking,
         };
 
         self.tx
@@ -637,6 +692,7 @@ impl JobManager {
     pub fn default_model_ids() -> Vec<String> {
         vec![
             MODEL_SILERO_VAD.into(),
+            MODEL_GTCRN_DENOISER.into(),
             MODEL_GIGAAM_V4.into(),
             MODEL_PYANNOTE_SEG.into(),
             MODEL_WESPEAKER_R34.into(),

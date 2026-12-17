@@ -155,6 +155,7 @@ fn corpus_offline_pipeline_benchmark() {
         hotwords: Some("ClickHouse, OpenSearch, Smart Monitor, GitLab, Jira, S3, K8s".into()),
         skip_diarization: false,
         num_speakers: None,
+        ..Default::default()
     };
 
     println!("\n=== OFFLINE PIPELINE BENCHMARK (read-only копии в tempdir) ===");

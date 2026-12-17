@@ -239,6 +239,9 @@ export interface Settings {
     preset: AsrPreset;
     language: string;
     accelerator: "auto" | "gpu" | "cpu";
+    decoding_mode?: "hybrid" | "beam" | "fast";
+    denoise?: "auto" | "always" | "off";
+    speaker_aware_chunking?: boolean;
     voice_threshold: number;
     mic_dedupe: boolean;
     mic_speakers: boolean;

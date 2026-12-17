@@ -78,7 +78,12 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
   });
 
   const selectedModel = models.find((m) => m.id === settings.asr.preset);
+  const denoiserModel = models.find((m) => m.id === "gtcrn-denoiser");
   const showLanguagePicker = MULTILINGUAL_PRESETS.has(settings.asr.preset);
+  const supportsDecodingMode =
+    settings.asr.preset === "gigaam-v4" || settings.asr.preset === "gigaam-v3";
+  const denoiseMode = settings.asr.denoise ?? "auto";
+  const decodingMode = settings.asr.decoding_mode ?? "hybrid";
 
   useEffect(() => {
     if (hotwords !== undefined) setHotwordsDraft(hotwords);
@@ -216,6 +221,126 @@ export function RecognitionSettings({ settings, onPatch }: Props) {
               />
             </div>
           )}
+
+          {supportsDecodingMode && (
+            <div className="flex items-center justify-between gap-4 py-3">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Режим точности декодирования</span>
+                  <InfoTip text="«Гибрид» делает быстрый первый проход и перепроверяет сложные фрагменты через beam search со словарём терминов (почти качество полного beam в 2.5–3 раза быстрее). «Точный» проверяет всю встречу в beam search. «Быстрый» использует только greedy." />
+                </div>
+                <div className="text-[11px] text-muted">
+                  Баланс скорости и качества терминов для GigaAM RNN-T
+                </div>
+              </div>
+              <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
+                {(
+                  [
+                    ["hybrid", "Гибрид"],
+                    ["beam", "Точный"],
+                    ["fast", "Быстрый"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onPatch({ asr: { decoding_mode: id } })}
+                    className={`rounded-lg px-2.5 py-1 transition-colors ${
+                      decodingMode === id
+                        ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                        : "text-muted hover:text-foreground"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2.5 py-3">
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-1.5 text-xs font-medium">
+                  <span>Нейрошумоподавление (GTCRN)</span>
+                  <InfoTip text="Лёгкая локальная нейросеть (523 КБ) очищает вентилятор, гул и эхо комнаты перед распознаванием. В режиме «Авто» включается только на шумных дорожках и не замедляет чистые записи." />
+                </div>
+                <div className="text-[11px] text-muted">
+                  Повышает разборчивость речи с ноутбучного микрофона и в шумной комнате
+                </div>
+              </div>
+              <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
+                {(
+                  [
+                    ["auto", "Авто"],
+                    ["always", "Всегда"],
+                    ["off", "Выкл"],
+                  ] as const
+                ).map(([id, label]) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => onPatch({ asr: { denoise: id } })}
+                    className={`rounded-lg px-2.5 py-1 transition-colors ${
+                      denoiseMode === id
+                        ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                        : "text-muted hover:text-foreground"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {denoiseMode !== "off" && denoiserModel && !denoiserModel.installed && (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 px-3 py-2 text-xs">
+                <span className="text-amber-800 dark:text-amber-300">
+                  Модель шумоподавления GTCRN (523 КБ) ещё не скачана
+                </span>
+                <Button
+                  size="sm"
+                  variant="default"
+                  className="h-7 shrink-0 gap-1.5 rounded-lg px-2.5 text-xs"
+                  onClick={() => api.downloadModel(denoiserModel.id)}
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Скачать (1 МБ)
+                </Button>
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Нарезка аудио по смене спикеров</span>
+                <InfoTip text="Использует границы реплик из Pyannote, чтобы не смешивать разных говорящих в одном фрагменте распознавания — меньше ошибок на стыках реплик." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Разводит голоса разных собеседников по отдельным чанкам
+              </div>
+            </div>
+            <Switch
+              checked={settings.asr.speaker_aware_chunking ?? true}
+              onCheckedChange={(v) => onPatch({ asr: { speaker_aware_chunking: v } })}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Авто-вычитка терминов через ИИ</span>
+                <InfoTip text="После расшифровки ИИ точечно исправляет названия проектов, имена коллег и технические термины по вашему словарю, не меняя смысл фраз." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Доводит сложные аббревиатуры и имена в фоне после расшифровки
+              </div>
+            </div>
+            <Switch
+              checked={settings.llm.auto_improve}
+              onCheckedChange={(v) => onPatch({ llm: { auto_improve: v } })}
+            />
+          </div>
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>

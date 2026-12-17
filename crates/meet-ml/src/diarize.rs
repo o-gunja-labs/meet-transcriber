@@ -290,8 +290,8 @@ impl Diarizer {
             by_spk.entry(t.speaker).or_default().push(t);
         }
 
-        let mut centroids = HashMap::new();
-        let mut weights = HashMap::new();
+        // Сначала планируем чистые клипы для всех спикеров, затем извлекаем эмбеддинги параллельно на CPU.
+        let mut jobs: Vec<(i32, usize, usize, f64)> = Vec::new();
         for (spk_id, list) in by_spk {
             // 1. Вычитаем пересечения с другими спикерами, чтобы не загрязнять центроид нахлёстами
             let mut solo_spans: Vec<(f64, f64)> = Vec::new();
@@ -338,11 +338,7 @@ impl Diarizer {
                 0.35
             };
             let min_samples = (min_dur * TARGET_SAMPLE_RATE as f64) as usize;
-
-            let mut clip_embs: Vec<Vec<f32>> = Vec::new();
-            let mut clip_weights: Vec<f64> = Vec::new();
-            let mut weight_sum = 0.0f64;
-            let mut used_s = 0.0f64;
+            let mut planned_s = 0.0f64;
 
             for (s, e) in clips {
                 let dur = e - s;
@@ -354,22 +350,68 @@ impl Diarizer {
                 if i1 <= i0 + min_samples.min(5600) {
                     continue;
                 }
-                if let Some(emb) = self.extract_embedding(&pcm[i0..i1]) {
-                    let w = dur.min(CENTROID_CLIP_MAX_S);
-                    clip_embs.push(emb);
-                    clip_weights.push(w);
-                    weight_sum += w;
-                    used_s += dur;
-                    if used_s >= CENTROID_TOTAL_MAX_S {
-                        break;
-                    }
+                jobs.push((spk_id, i0, i1, dur.min(CENTROID_CLIP_MAX_S)));
+                planned_s += dur;
+                if planned_s >= CENTROID_TOTAL_MAX_S {
+                    break;
                 }
             }
+        }
 
+        if jobs.is_empty() {
+            return (HashMap::new(), HashMap::new());
+        }
+
+        // На CPU извлекаем эмбеддинги параллельно (до 4 потоков), на GPU/ANE — в 1 поток без конкуренции
+        let total = jobs.len();
+        let workers = if self.uses_gpu() {
+            1
+        } else {
+            (perf_cores() as usize).clamp(1, 4).min(total)
+        };
+        let results: Vec<std::sync::Mutex<Option<Vec<f32>>>> =
+            (0..total).map(|_| std::sync::Mutex::new(None)).collect();
+
+        if workers > 1 && total >= 3 {
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let jobs_ref = &jobs;
+                    let res_ref = &results;
+                    s.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if idx >= total {
+                            break;
+                        }
+                        let (_, i0, i1, _) = jobs_ref[idx];
+                        let emb = self.extract_embedding(&pcm[i0..i1]);
+                        *res_ref[idx].lock().unwrap() = emb;
+                    });
+                }
+            });
+        } else {
+            for (idx, &(_, i0, i1, _)) in jobs.iter().enumerate() {
+                *results[idx].lock().unwrap() = self.extract_embedding(&pcm[i0..i1]);
+            }
+        }
+
+        let mut grouped: HashMap<i32, (Vec<Vec<f32>>, Vec<f64>)> = HashMap::new();
+        for ((spk_id, _, _, w), slot) in jobs.into_iter().zip(results) {
+            if let Some(emb) = slot.into_inner().unwrap() {
+                let entry = grouped.entry(spk_id).or_default();
+                entry.0.push(emb);
+                entry.1.push(w);
+            }
+        }
+
+        let mut centroids = HashMap::new();
+        let mut weights = HashMap::new();
+        for (spk_id, (clip_embs, clip_weights)) in grouped {
+            let weight_sum: f64 = clip_weights.iter().sum();
             if clip_embs.is_empty() || weight_sum <= 0.0 {
                 continue;
             }
-
             // При ≥ 3 клипах используем робастный центроид с отсечением выбросов (кашель, смех, остатки нахлёста)
             let centroid = if clip_embs.len() >= 3 {
                 compute_clean_centroid(&clip_embs)
@@ -405,6 +447,41 @@ impl Diarizer {
         l2_normalize(&mut emb);
         Some(emb)
     }
+}
+
+/// Извлечь отсортированный список моментов смены спикера (секунды) из ходов диаризации `DiarTurn`
+/// для Speaker-Aware DP-нарезки ASR.
+pub fn extract_speaker_boundaries(turns: &[DiarTurn]) -> Vec<f64> {
+    if turns.len() < 2 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<&DiarTurn> = turns
+        .iter()
+        .filter(|t| (t.end - t.start) >= 0.7)
+        .collect();
+    sorted.sort_by(|a, b| {
+        a.start
+            .partial_cmp(&b.start)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut out: Vec<f64> = Vec::new();
+    for pair in sorted.windows(2) {
+        let prev = pair[0];
+        let cur = pair[1];
+        if prev.speaker == cur.speaker {
+            continue;
+        }
+        // Берём середину паузы между спикерами (или точку стыка при нахлёсте)
+        let boundary = if cur.start >= prev.end {
+            0.5 * (prev.end + cur.start)
+        } else {
+            cur.start
+        };
+        if out.last().is_none_or(|&last| (boundary - last).abs() >= 0.6) {
+            out.push(boundary);
+        }
+    }
+    out
 }
 
 fn normalize_diar_provider(raw: &str) -> String {

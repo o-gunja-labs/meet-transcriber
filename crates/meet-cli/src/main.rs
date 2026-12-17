@@ -13,7 +13,10 @@ use meet_llm::{
     apply_improve_edits, ask_assistant, detect_providers, generate_analysis, generate_summary,
     generate_title, load_lexicon_for_llm, preview_improve_transcript, LlmConfig,
 };
-use meet_ml::models::{MODEL_GIGAAM_V4, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34};
+use meet_ml::models::{
+    MODEL_GIGAAM_V4, MODEL_GTCRN_DENOISER, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD,
+    MODEL_WESPEAKER_R34,
+};
 use meet_ml::{MlEngine, TranscribeOptions};
 use meet_store::Store;
 use serde::{Deserialize, Serialize};
@@ -284,6 +287,7 @@ fn main() -> Result<()> {
             let ids: Vec<&str> = if target == "default" {
                 vec![
                     MODEL_SILERO_VAD,
+                    MODEL_GTCRN_DENOISER,
                     MODEL_GIGAAM_V4,
                     MODEL_PYANNOTE_SEG,
                     MODEL_WESPEAKER_R34,
@@ -722,6 +726,11 @@ fn run_transcribe_folder(
         hotwords,
         skip_diarization: has_flag(args, "--no-diarize"),
         num_speakers,
+        denoise_mode: flag_value(args, "--denoise").unwrap_or_else(|| settings.asr.denoise.clone()),
+        decoding_mode: flag_value(args, "--mode")
+            .unwrap_or_else(|| settings.asr.decoding_mode.clone()),
+        speaker_aware_chunking: settings.asr.speaker_aware_chunking
+            && !has_flag(args, "--no-speaker-chunking"),
     };
     let voices_dir = settings.voices_dir(paths);
     let stats = engine.transcribe_recording(folder, &voices_dir, &opts, |p| {
@@ -780,7 +789,7 @@ enum WorkerRequest {
     Transcribe {
         recording_dir: String,
         voices_dir: String,
-        options: TranscribeOptions,
+        options: Box<TranscribeOptions>,
     },
     Shutdown,
 }

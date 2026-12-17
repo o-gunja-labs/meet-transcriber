@@ -71,6 +71,7 @@ pub enum ModelError {
 }
 
 pub const MODEL_SILERO_VAD: &str = "silero-vad-v5";
+pub const MODEL_GTCRN_DENOISER: &str = "gtcrn-denoiser";
 pub const MODEL_GIGAAM_V4: &str = "gigaam-v4";
 pub const MODEL_GIGAAM_V4_CTC: &str = "gigaam-v4-ctc";
 pub const MODEL_GIGAAM_V3: &str = "gigaam-v3";
@@ -285,6 +286,22 @@ pub const CATALOGUE: &[ModelSpec] = &[
         url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad_v5.onnx",
         is_tar_bz2: false,
         marker_rel: "silero_vad_v5.onnx",
+        extra_files: &[],
+    },
+    ModelSpec {
+        id: MODEL_GTCRN_DENOISER,
+        title: "Шумоподавление речи (GTCRN)",
+        group: "vad",
+        family: "system",
+        language: "any",
+        speed: "ultra",
+        tags: &["Шумодав", "523 КБ", "Адаптивный"],
+        description: "Лёгкий нейросетевой шумодав: убирает гул, клавиатуру и эхо комнаты на шумных записях перед распознаванием",
+        size_mb: 1,
+        required: false,
+        url: "https://github.com/k2-fsa/sherpa-onnx/releases/download/speech-enhancement-models/gtcrn_simple.onnx",
+        is_tar_bz2: false,
+        marker_rel: "gtcrn_simple.onnx",
         extra_files: &[],
     },
     ModelSpec {
@@ -730,10 +747,11 @@ mod tests {
 
         let dir = tempdir().unwrap();
         let list = list_models(dir.path());
-        assert_eq!(list.len(), 12);
+        assert_eq!(list.len(), 13);
         assert!(list.iter().any(|m| m.id == MODEL_GIGAAM_V4_CTC && m.family == "gigaam"));
         assert!(list.iter().any(|m| m.id == MODEL_PARAKEET_TDT_V3 && m.family == "parakeet"));
         assert!(list.iter().any(|m| m.id == MODEL_WHISPER_TURBO_RU && m.family == "whisper"));
+        assert!(list.iter().any(|m| m.id == MODEL_GTCRN_DENOISER && m.family == "system"));
     }
 
     #[test]

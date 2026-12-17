@@ -302,14 +302,25 @@ pub fn interleave_and_merge(items: Vec<AttributedSegment>) -> Vec<AttributedSegm
             })
     });
 
-    // 4. Склеиваем подряд идущие реплики одного спикера на одной дорожке с паузой <= 1.2 с
+    // 4. Склеиваем подряд идущие реплики одного спикера на одной дорожке:
+    //    при паузе <= 1.2 с всегда, а если предыдущая фраза оборвалась без знака конца предложения — до 2.0 с.
     let mut merged: Vec<AttributedSegment> = Vec::with_capacity(expanded.len());
     for item in expanded {
         if let Some(prev) = merged.last_mut() {
             let gap = item.seg.start - prev.seg.end;
             let same_speaker = prev.seg.speaker == item.seg.speaker;
             let same_track = prev.seg.track == item.seg.track;
-            if same_speaker && same_track && gap <= 1.2 && (item.seg.end - prev.seg.start) <= 25.0 {
+            let prev_ended_sentence = prev
+                .seg
+                .text
+                .trim_end()
+                .ends_with(['.', '?', '!', '…']);
+            let max_merge_gap = if prev_ended_sentence { 1.2 } else { 2.0 };
+            if same_speaker
+                && same_track
+                && gap <= max_merge_gap
+                && (item.seg.end - prev.seg.start) <= 25.0
+            {
                 prev.seg.end = prev.seg.end.max(item.seg.end);
                 prev.seg.overlap |= item.seg.overlap;
                 if !item.seg.text.is_empty() {

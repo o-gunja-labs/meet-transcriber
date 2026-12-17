@@ -5,6 +5,7 @@
 
 pub mod asr;
 pub mod audio;
+pub mod denoise;
 pub mod diarize;
 pub mod live_voices;
 pub mod mic_split;
@@ -12,18 +13,22 @@ pub mod models;
 pub mod post;
 pub mod translit;
 
-use crate::asr::{condition_audio_for_asr, AsrEngine, AsrError, RawSegment, TrackVadInput};
+use crate::asr::{
+    condition_audio_for_asr, AsrEngine, AsrError, DecodingMode, RawSegment, TrackAsrInput,
+};
 use crate::audio::{decode_to_mono_16k, AudioDecodeError, TARGET_SAMPLE_RATE};
+use crate::denoise::{assess_track_noise, DenoiseMode, SpeechDenoiser};
 use crate::diarize::{
-    assign_speaker_for_span, build_diarization_result_from_cached, extract_voice_embeddings_batch,
-    has_speaker_overlap, split_embeddings_weighted, split_segment_by_speaker, DiarError, DiarTurn,
-    DiarizationResult, DiarizeOptions, Diarizer,
+    assign_speaker_for_span, build_diarization_result_from_cached, extract_speaker_boundaries,
+    extract_voice_embeddings_batch, has_speaker_overlap, split_embeddings_weighted,
+    split_segment_by_speaker, DiarError, DiarTurn, DiarizationResult, DiarizeOptions, Diarizer,
 };
 use crate::mic_split::split_mic_segments;
 use crate::models::{
     delete_model, download_model, has_cuda_driver, list_models, preset_model_id, DownloadProgress,
     ModelError, ModelStatus, MODEL_GIGAAM_V3, MODEL_GIGAAM_V3_CTC, MODEL_GIGAAM_V4,
-    MODEL_GIGAAM_V4_CTC, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD, MODEL_WESPEAKER_R34,
+    MODEL_GIGAAM_V4_CTC, MODEL_GTCRN_DENOISER, MODEL_PYANNOTE_SEG, MODEL_SILERO_VAD,
+    MODEL_WESPEAKER_R34,
 };
 use crate::post::{
     dedupe_mic_echo_with_pcm, interleave_and_merge, read_words_json, write_transcript_markdown,
@@ -70,6 +75,14 @@ fn default_true() -> bool {
     true
 }
 
+fn default_denoise_mode() -> String {
+    "auto".to_string()
+}
+
+fn default_decoding_mode() -> String {
+    "hybrid".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TranscribeOptions {
     pub preset: String,
@@ -85,6 +98,15 @@ pub struct TranscribeOptions {
     /// Явное число спикеров (`--speakers N`); `None` — автоопределение.
     #[serde(default)]
     pub num_speakers: Option<i32>,
+    /// Режим нейросетевого шумоподавления GTCRN (`"auto"` | `"always"` | `"off"`).
+    #[serde(default = "default_denoise_mode")]
+    pub denoise_mode: String,
+    /// Режим декодирования GigaAM (`"hybrid"` | `"beam"` | `"fast"`).
+    #[serde(default = "default_decoding_mode")]
+    pub decoding_mode: String,
+    /// Умная Speaker-Aware DP-нарезка по границам смены спикеров из Pyannote.
+    #[serde(default = "default_true")]
+    pub speaker_aware_chunking: bool,
 }
 
 impl Default for TranscribeOptions {
@@ -99,6 +121,9 @@ impl Default for TranscribeOptions {
             hotwords: None,
             skip_diarization: false,
             num_speakers: None,
+            denoise_mode: default_denoise_mode(),
+            decoding_mode: default_decoding_mode(),
+            speaker_aware_chunking: true,
         }
     }
 }
@@ -150,6 +175,7 @@ pub struct MlEngine {
     models_dir: PathBuf,
     asr: Option<AsrEngine>,
     diar: Option<Diarizer>,
+    denoiser: Option<SpeechDenoiser>,
     asr_provider: String,
     diar_seg_provider: String,
     diar_emb_provider: String,
@@ -162,6 +188,7 @@ impl MlEngine {
             models_dir: models_dir.into(),
             asr: None,
             diar: None,
+            denoiser: None,
             asr_provider: "cpu".to_string(),
             diar_seg_provider: "cpu".to_string(),
             diar_emb_provider: "cpu".to_string(),
@@ -389,6 +416,14 @@ impl MlEngine {
                 )?);
             }
         }
+        let denoise_mode = DenoiseMode::parse(&opts.denoise_mode);
+        let decoding_mode = DecodingMode::parse(&opts.decoding_mode);
+        if denoise_mode != DenoiseMode::Off
+            && self.denoiser.is_none()
+            && models::model_path(&self.models_dir, MODEL_GTCRN_DENOISER).is_ok()
+        {
+            self.denoiser = SpeechDenoiser::load(&self.models_dir);
+        }
         let load_s = t_load.elapsed().as_secs_f64();
 
         if is_cancelled(cancel_ref) {
@@ -444,10 +479,15 @@ impl MlEngine {
             return Err(MlError::Cancelled);
         }
 
-        // 3–4. Однократный Silero VAD (~0.15 с), затем параллельный конвейер:
-        // единая LPT-очередь ASR (`sys` + `mic`, CPU) || VAD-компактизированная диаризация (`sys` или `mic` в комнате).
+        // 3–4. Однократный Silero VAD (~0.15 с), адаптивное нейрошумоподавление GTCRN,
+        // затем конвейер диаризации и ASR (с Speaker-Aware DP-нарезкой и гибридным Beam Search).
         let asr = self.asr.as_ref().unwrap();
         let diar_opt = if need_diar { self.diar.as_ref() } else { None };
+        let denoiser_opt = if denoise_mode != DenoiseMode::Off {
+            self.denoiser.as_ref()
+        } else {
+            None
+        };
         let diar_opts = DiarizeOptions {
             voice_threshold: opts.voice_threshold,
             owner_name: Some(opts.owner_name.clone()),
@@ -456,7 +496,7 @@ impl MlEngine {
 
         // 3. Подготовка копий аудио для VAD + ASR (High-Pass 70 Гц + мягкая нормализация тихой речи).
         // Сырые `sys_pcm`/`mic_pcm` сохраняются нетронутыми для анти-эхо и диаризации.
-        let (sys_asr_pcm, mic_asr_pcm) = std::thread::scope(|s| {
+        let (mut sys_asr_pcm, mut mic_asr_pcm) = std::thread::scope(|s| {
             let mic_h = s.spawn(|| condition_audio_for_asr(&mic_pcm));
             let sys_c = condition_audio_for_asr(&sys_pcm);
             let mic_c = mic_h.join().unwrap_or_default();
@@ -464,6 +504,58 @@ impl MlEngine {
         });
 
         let (sys_vad, mic_vad) = asr.detect_speech_spans_pair(&sys_asr_pcm, &mic_asr_pcm);
+        if is_cancelled(cancel_ref) {
+            return Err(MlError::Cancelled);
+        }
+
+        // 3.5. Адаптивное нейросетевое шумоподавление GTCRN только на шумных речевых островах
+        // (на чистых дорожках при `DenoiseMode::Auto` — 0 мс оверхеда и 0 копирований).
+        if let Some(denoiser) = denoiser_opt {
+            let need_sys = !sys_asr_pcm.is_empty()
+                && !sys_vad.is_empty()
+                && (denoise_mode == DenoiseMode::Always
+                    || assess_track_noise(&sys_asr_pcm).is_noisy());
+            let need_mic = !mic_asr_pcm.is_empty()
+                && !mic_vad.is_empty()
+                && (denoise_mode == DenoiseMode::Always
+                    || assess_track_noise(&mic_asr_pcm).is_noisy());
+            if need_sys || need_mic {
+                on_progress(ProgressUpdate {
+                    stage: "denoise".into(),
+                    percent: 10,
+                    message: "Очищаю аудио от фонового шума…".into(),
+                    text_ready: false,
+                });
+                let (sys_clean, mic_clean) = std::thread::scope(|s| {
+                    let mic_h = if need_mic {
+                        let m_ref = &mic_asr_pcm;
+                        let mv_ref = &mic_vad;
+                        Some(s.spawn(move || {
+                            denoiser.denoise_speech_spans(m_ref, mv_ref, DenoiseMode::Always)
+                        }))
+                    } else {
+                        None
+                    };
+                    let sc = if need_sys {
+                        Some(denoiser.denoise_speech_spans(
+                            &sys_asr_pcm,
+                            &sys_vad,
+                            DenoiseMode::Always,
+                        ))
+                    } else {
+                        None
+                    };
+                    let mc = mic_h.and_then(|h| h.join().ok());
+                    (sc, mc)
+                });
+                if let Some((pcm_out, true)) = sys_clean {
+                    sys_asr_pcm = pcm_out;
+                }
+                if let Some((pcm_out, true)) = mic_clean {
+                    mic_asr_pcm = pcm_out;
+                }
+            }
+        }
         if is_cancelled(cancel_ref) {
             return Err(MlError::Cancelled);
         }
@@ -478,79 +570,69 @@ impl MlEngine {
             (sys_pcm.as_slice(), sys_vad.as_slice())
         };
 
-        let run_diar_parallel =
-            run_primary_diar && diar_opt.map(|d| d.uses_gpu()).unwrap_or(false);
-        let asr_pct_atomic = std::sync::atomic::AtomicU8::new(0);
-        let diar_pct_atomic = std::sync::atomic::AtomicU8::new(0);
-        let diar_done_atomic = AtomicBool::new(!run_primary_diar);
-        let (diar_tx, diar_rx) = std::sync::mpsc::channel::<(i32, i32)>();
-
-        let calc_pct = |ap: u8, dp: u8| -> u8 {
-            if run_primary_diar {
-                (10 + (ap as u32 * 52 + dp as u32 * 35) / 100).min(97) as u8
-            } else {
-                (10 + (ap as u32 * 87) / 100).min(97) as u8
-            }
-        };
+        let is_gigaam = matches!(
+            preset_model_id(&opts.preset),
+            MODEL_GIGAAM_V4 | MODEL_GIGAAM_V4_CTC | MODEL_GIGAAM_V3 | MODEL_GIGAAM_V3_CTC
+        );
 
         let ((sys_segs, mic_segs, echo_dropped, asr_s), (diar_res, diar_s)) =
-            std::thread::scope(|s| -> Result<_, MlError> {
-                // Если доступен GPU/ANE (CoreML на Apple Silicon или CUDA на NVIDIA) — запускаем
-                // диаризацию параллельно с ASR на разных вычислительных блоках.
-                // Если машина работает на чистом CPU (Windows/Linux без GPU) — выполняем фазы
-                // последовательно: обе получают 100% ядер без конкуренции, а текст готов уже через ~7 с.
-                let diar_handle = if run_diar_parallel {
-                    diar_opt.map(|diar| {
-                        let opts_ref = &diar_opts;
-                        let diar_pct_ref = &diar_pct_atomic;
-                        let diar_done_ref = &diar_done_atomic;
-                        let tx = diar_tx;
-                        s.spawn(move || {
-                            let t0 = Instant::now();
-                            let res = diar.diarize_with_vad(
-                                diar_pcm_ref,
-                                Some(diar_vad_ref),
-                                voices_dir,
-                                opts_ref,
-                                |done, total| {
-                                    let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
-                                    diar_pct_ref.store(p.min(100), Ordering::Relaxed);
-                                    let _ = tx.send((done, total));
-                                },
-                            );
-                            diar_pct_ref.store(100, Ordering::Relaxed);
-                            diar_done_ref.store(true, Ordering::Release);
-                            drop(tx);
-                            (res, t0.elapsed().as_secs_f64())
-                        })
-                    })
-                } else {
-                    drop(diar_tx);
-                    None
-                };
+            if run_primary_diar && opts.speaker_aware_chunking {
+                // Speaker-Aware режим: сначала быстрая диаризация (Pyannote + параллельный WeSpeaker),
+                // затем передаём границы смены спикеров в DP-нарезчик ASR — разные голоса не смешиваются
+                // внутри одного чанка, а на CPU нет конкуренции потоков между фазами.
+                let diar = diar_opt.unwrap();
+                let t_diar = Instant::now();
+                let dr = diar.diarize_with_vad(
+                    diar_pcm_ref,
+                    Some(diar_vad_ref),
+                    voices_dir,
+                    &diar_opts,
+                    |done, total| {
+                        let dp = ((done as f64 / total.max(1) as f64) * 32.0) as u8;
+                        on_progress(ProgressUpdate {
+                            stage: "diarize".into(),
+                            percent: (10 + dp).min(42),
+                            message: format!("Определяю голоса спикеров ({done}/{total})…"),
+                            text_ready: false,
+                        });
+                    },
+                )?;
+                let diar_s = t_diar.elapsed().as_secs_f64();
+                if is_cancelled(cancel_ref) {
+                    return Err(MlError::Cancelled);
+                }
 
-                // Основной поток: единая LPT-очередь ASR для `sys` и `mic`
+                let speaker_bounds = extract_speaker_boundaries(&dr.turns);
                 let t_asr = Instant::now();
-                let mut tracks_input: Vec<TrackVadInput<'_>> = Vec::with_capacity(2);
+                let mut tracks_input: Vec<TrackAsrInput<'_>> = Vec::with_capacity(2);
                 if !sys_asr_pcm.is_empty() && !sys_vad.is_empty() {
-                    tracks_input.push(("sys", sys_asr_pcm.as_slice(), sys_vad.clone()));
+                    tracks_input.push(TrackAsrInput {
+                        track: "sys",
+                        pcm: sys_asr_pcm.as_slice(),
+                        spans: sys_vad.clone(),
+                        speaker_boundaries: if room_only_diar { &[] } else { &speaker_bounds },
+                    });
                 }
                 if !mic_asr_pcm.is_empty() && !mic_vad.is_empty() {
-                    tracks_input.push(("mic", mic_asr_pcm.as_slice(), mic_vad.clone()));
+                    tracks_input.push(TrackAsrInput {
+                        track: "mic",
+                        pcm: mic_asr_pcm.as_slice(),
+                        spans: mic_vad.clone(),
+                        speaker_boundaries: if room_only_diar { &speaker_bounds } else { &[] },
+                    });
                 }
 
                 let mut by_track = if !tracks_input.is_empty() {
-                    match asr.transcribe_tracks_with_vad_cancellable(
+                    match asr.transcribe_tracks_with_options(
                         &tracks_input,
                         opts.hotwords.as_deref(),
+                        decoding_mode,
                         cancel_ref,
                         |done, total| {
-                            let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
-                            asr_pct_atomic.store(p.min(100), Ordering::Relaxed);
-                            let dp = diar_pct_atomic.load(Ordering::Relaxed);
+                            let ap = ((done as f64 / total.max(1) as f64) * 55.0) as u8;
                             on_progress(ProgressUpdate {
                                 stage: "asr".into(),
-                                percent: calc_pct(p.min(100), dp),
+                                percent: (42 + ap).min(97),
                                 message: format!("Распознаю речь ({done}/{total})…"),
                                 text_ready: false,
                             });
@@ -566,12 +648,6 @@ impl MlEngine {
                 let mut sys_segs = by_track.remove("sys").unwrap_or_default();
                 let mut raw_mic_segs = by_track.remove("mic").unwrap_or_default();
 
-                // Обратная транслитерация латинских терминов из `hotwords.txt` после GigaAM
-                // (обновляет и `seg.text`, и `seg.words`, включая многословные фразы до `split_segment_by_speaker`)
-                let is_gigaam = matches!(
-                    preset_model_id(&opts.preset),
-                    MODEL_GIGAAM_V4 | MODEL_GIGAAM_V4_CTC | MODEL_GIGAAM_V3 | MODEL_GIGAAM_V3_CTC
-                );
                 if is_gigaam {
                     if let Some(hw) = opts.hotwords.as_deref().filter(|s| !s.trim().is_empty()) {
                         let rules = build_translit_rules(hw);
@@ -579,8 +655,6 @@ impl MlEngine {
                         apply_rules_to_raw_segments(&mut raw_mic_segs, &rules);
                     }
                 }
-
-                asr_pct_atomic.store(100, Ordering::Relaxed);
                 let asr_s = t_asr.elapsed().as_secs_f64();
 
                 let (mic_segs, echo_dropped) = if opts.mic_dedupe && has_sys_speech {
@@ -589,101 +663,216 @@ impl MlEngine {
                     (raw_mic_segs, 0)
                 };
 
-                // Если диаризация ещё идёт — сразу публикуем черновик с текстом (`text_ready: true`).
-                // Если диаризация на GPU/ANE уже успела завершиться, сразу переходим к финальной сборке.
-                if run_primary_diar && !diar_done_atomic.load(Ordering::Acquire) {
-                    let mut text_first = Vec::new();
-                    for seg_raw in &sys_segs {
-                        text_first.push(AttributedSegment {
-                            seg: Segment {
-                                start: seg_raw.start,
-                                end: seg_raw.end,
-                                speaker: "Собеседник".into(),
-                                text: seg_raw.text.clone(),
-                                uncertain: seg_raw.avg_confidence < 0.55,
-                                overlap: false,
-                                track: Some("sys".into()),
-                                extra: Default::default(),
-                            },
-                            words: seg_raw.words.clone(),
-                        });
-                    }
-                    for m in &mic_segs {
-                        text_first.push(AttributedSegment {
-                            seg: Segment {
-                                start: m.start,
-                                end: m.end,
-                                speaker: opts.owner_name.clone(),
-                                text: m.text.clone(),
-                                uncertain: m.avg_confidence < 0.55,
-                                overlap: false,
-                                track: Some("mic".into()),
-                                extra: Default::default(),
-                            },
-                            words: m.words.clone(),
-                        });
-                    }
-                    let merged_first = interleave_and_merge(text_first);
-                    let _ = write_transcript_outputs(
-                        recording_dir,
-                        &merged_first,
-                        &[],
-                        &opts.preset,
-                        Some("text"),
-                    );
-                    let dp = diar_pct_atomic.load(Ordering::Relaxed);
-                    on_progress(ProgressUpdate {
-                        stage: "diarize".into(),
-                        percent: calc_pct(100, dp),
-                        message: "Текст готов — завершаю разделение спикеров…".into(),
-                        text_ready: true,
-                    });
-                }
+                ((sys_segs, mic_segs, echo_dropped, asr_s), (Some(dr), diar_s))
+            } else {
+                let run_diar_parallel =
+                    run_primary_diar && diar_opt.map(|d| d.uses_gpu()).unwrap_or(false);
+                let asr_pct_atomic = std::sync::atomic::AtomicU8::new(0);
+                let diar_pct_atomic = std::sync::atomic::AtomicU8::new(0);
+                let diar_done_atomic = AtomicBool::new(!run_primary_diar);
+                let (diar_tx, diar_rx) = std::sync::mpsc::channel::<(i32, i32)>();
 
-                let (diar_res, diar_s) = match diar_handle {
-                    Some(h) => {
-                        // Дочитываем живые тики прогресса диаризации в вызывающем потоке
-                        while let Ok((done, total)) = diar_rx.recv() {
-                            if !diar_done_atomic.load(Ordering::Relaxed) {
-                                let dp = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
-                                on_progress(ProgressUpdate {
-                                    stage: "diarize".into(),
-                                    percent: calc_pct(100, dp.min(100)),
-                                    message: format!("Определяю голоса спикеров ({done}/{total})…"),
-                                    text_ready: false,
-                                });
-                            }
-                        }
-                        let (r, elapsed) =
-                            h.join().unwrap_or((Err(DiarError::RunFailed), 0.0));
-                        (Some(r?), elapsed)
+                let calc_pct = |ap: u8, dp: u8| -> u8 {
+                    if run_primary_diar {
+                        (10 + (ap as u32 * 52 + dp as u32 * 35) / 100).min(97) as u8
+                    } else {
+                        (10 + (ap as u32 * 87) / 100).min(97) as u8
                     }
-                    None if run_primary_diar => {
-                        // Чистый CPU-режим: отдаём диаризации все производительные ядра без конкуренции с ASR
-                        let diar = diar_opt.unwrap();
-                        let t0 = Instant::now();
-                        let res = diar.diarize_with_vad(
-                            diar_pcm_ref,
-                            Some(diar_vad_ref),
-                            voices_dir,
-                            &diar_opts,
-                            |done, total| {
-                                let dp = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
-                                on_progress(ProgressUpdate {
-                                    stage: "diarize".into(),
-                                    percent: calc_pct(100, dp.min(100)),
-                                    message: format!("Определяю голоса спикеров ({done}/{total})…"),
-                                    text_ready: false,
-                                });
-                            },
-                        )?;
-                        (Some(res), t0.elapsed().as_secs_f64())
-                    }
-                    None => (None, 0.0),
                 };
 
-                Ok(((sys_segs, mic_segs, echo_dropped, asr_s), (diar_res, diar_s)))
-            })?;
+                std::thread::scope(|s| -> Result<_, MlError> {
+                    let diar_handle = if run_diar_parallel {
+                        diar_opt.map(|diar| {
+                            let opts_ref = &diar_opts;
+                            let diar_pct_ref = &diar_pct_atomic;
+                            let diar_done_ref = &diar_done_atomic;
+                            let tx = diar_tx;
+                            s.spawn(move || {
+                                let t0 = Instant::now();
+                                let res = diar.diarize_with_vad(
+                                    diar_pcm_ref,
+                                    Some(diar_vad_ref),
+                                    voices_dir,
+                                    opts_ref,
+                                    |done, total| {
+                                        let p =
+                                            ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                        diar_pct_ref.store(p.min(100), Ordering::Relaxed);
+                                        let _ = tx.send((done, total));
+                                    },
+                                );
+                                diar_pct_ref.store(100, Ordering::Relaxed);
+                                diar_done_ref.store(true, Ordering::Release);
+                                drop(tx);
+                                (res, t0.elapsed().as_secs_f64())
+                            })
+                        })
+                    } else {
+                        drop(diar_tx);
+                        None
+                    };
+
+                    let t_asr = Instant::now();
+                    let mut tracks_input: Vec<TrackAsrInput<'_>> = Vec::with_capacity(2);
+                    if !sys_asr_pcm.is_empty() && !sys_vad.is_empty() {
+                        tracks_input.push(TrackAsrInput {
+                            track: "sys",
+                            pcm: sys_asr_pcm.as_slice(),
+                            spans: sys_vad.clone(),
+                            speaker_boundaries: &[],
+                        });
+                    }
+                    if !mic_asr_pcm.is_empty() && !mic_vad.is_empty() {
+                        tracks_input.push(TrackAsrInput {
+                            track: "mic",
+                            pcm: mic_asr_pcm.as_slice(),
+                            spans: mic_vad.clone(),
+                            speaker_boundaries: &[],
+                        });
+                    }
+
+                    let mut by_track = if !tracks_input.is_empty() {
+                        match asr.transcribe_tracks_with_options(
+                            &tracks_input,
+                            opts.hotwords.as_deref(),
+                            decoding_mode,
+                            cancel_ref,
+                            |done, total| {
+                                let p = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                asr_pct_atomic.store(p.min(100), Ordering::Relaxed);
+                                let dp = diar_pct_atomic.load(Ordering::Relaxed);
+                                on_progress(ProgressUpdate {
+                                    stage: "asr".into(),
+                                    percent: calc_pct(p.min(100), dp),
+                                    message: format!("Распознаю речь ({done}/{total})…"),
+                                    text_ready: false,
+                                });
+                            },
+                        ) {
+                            Ok(v) => v,
+                            Err(AsrError::Cancelled) => return Err(MlError::Cancelled),
+                            Err(e) => return Err(MlError::Asr(e)),
+                        }
+                    } else {
+                        HashMap::new()
+                    };
+                    let mut sys_segs = by_track.remove("sys").unwrap_or_default();
+                    let mut raw_mic_segs = by_track.remove("mic").unwrap_or_default();
+
+                    if is_gigaam {
+                        if let Some(hw) = opts.hotwords.as_deref().filter(|s| !s.trim().is_empty())
+                        {
+                            let rules = build_translit_rules(hw);
+                            apply_rules_to_raw_segments(&mut sys_segs, &rules);
+                            apply_rules_to_raw_segments(&mut raw_mic_segs, &rules);
+                        }
+                    }
+
+                    asr_pct_atomic.store(100, Ordering::Relaxed);
+                    let asr_s = t_asr.elapsed().as_secs_f64();
+
+                    let (mic_segs, echo_dropped) = if opts.mic_dedupe && has_sys_speech {
+                        dedupe_mic_echo_with_pcm(&sys_segs, raw_mic_segs, &sys_pcm, &mic_pcm)
+                    } else {
+                        (raw_mic_segs, 0)
+                    };
+
+                    if run_primary_diar && !diar_done_atomic.load(Ordering::Acquire) {
+                        let mut text_first = Vec::new();
+                        for seg_raw in &sys_segs {
+                            text_first.push(AttributedSegment {
+                                seg: Segment {
+                                    start: seg_raw.start,
+                                    end: seg_raw.end,
+                                    speaker: "Собеседник".into(),
+                                    text: seg_raw.text.clone(),
+                                    uncertain: seg_raw.avg_confidence < 0.55,
+                                    overlap: false,
+                                    track: Some("sys".into()),
+                                    extra: Default::default(),
+                                },
+                                words: seg_raw.words.clone(),
+                            });
+                        }
+                        for m in &mic_segs {
+                            text_first.push(AttributedSegment {
+                                seg: Segment {
+                                    start: m.start,
+                                    end: m.end,
+                                    speaker: opts.owner_name.clone(),
+                                    text: m.text.clone(),
+                                    uncertain: m.avg_confidence < 0.55,
+                                    overlap: false,
+                                    track: Some("mic".into()),
+                                    extra: Default::default(),
+                                },
+                                words: m.words.clone(),
+                            });
+                        }
+                        let merged_first = interleave_and_merge(text_first);
+                        let _ = write_transcript_outputs(
+                            recording_dir,
+                            &merged_first,
+                            &[],
+                            &opts.preset,
+                            Some("text"),
+                        );
+                        let dp = diar_pct_atomic.load(Ordering::Relaxed);
+                        on_progress(ProgressUpdate {
+                            stage: "diarize".into(),
+                            percent: calc_pct(100, dp),
+                            message: "Текст готов — завершаю разделение спикеров…".into(),
+                            text_ready: true,
+                        });
+                    }
+
+                    let (diar_res, diar_s) = match diar_handle {
+                        Some(h) => {
+                            while let Ok((done, total)) = diar_rx.recv() {
+                                if !diar_done_atomic.load(Ordering::Relaxed) {
+                                    let dp = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                    on_progress(ProgressUpdate {
+                                        stage: "diarize".into(),
+                                        percent: calc_pct(100, dp.min(100)),
+                                        message: format!(
+                                            "Определяю голоса спикеров ({done}/{total})…"
+                                        ),
+                                        text_ready: false,
+                                    });
+                                }
+                            }
+                            let (r, elapsed) =
+                                h.join().unwrap_or((Err(DiarError::RunFailed), 0.0));
+                            (Some(r?), elapsed)
+                        }
+                        None if run_primary_diar => {
+                            let diar = diar_opt.unwrap();
+                            let t0 = Instant::now();
+                            let res = diar.diarize_with_vad(
+                                diar_pcm_ref,
+                                Some(diar_vad_ref),
+                                voices_dir,
+                                &diar_opts,
+                                |done, total| {
+                                    let dp = ((done as f64 / total.max(1) as f64) * 100.0) as u8;
+                                    on_progress(ProgressUpdate {
+                                        stage: "diarize".into(),
+                                        percent: calc_pct(100, dp.min(100)),
+                                        message: format!(
+                                            "Определяю голоса спикеров ({done}/{total})…"
+                                        ),
+                                        text_ready: false,
+                                    });
+                                },
+                            )?;
+                            (Some(res), t0.elapsed().as_secs_f64())
+                        }
+                        None => (None, 0.0),
+                    };
+
+                    Ok(((sys_segs, mic_segs, echo_dropped, asr_s), (diar_res, diar_s)))
+                })?
+            };
 
         if is_cancelled(cancel_ref) {
             return Err(MlError::Cancelled);

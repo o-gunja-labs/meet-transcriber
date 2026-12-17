@@ -19,7 +19,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use thiserror::Error;
 use uuid::Uuid;
@@ -108,6 +108,33 @@ pub enum AsrError {
 pub type SpeechSpans = Vec<(f64, f64)>;
 pub type TrackVadInput<'a> = (&'a str, &'a [f32], SpeechSpans);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecodingMode {
+    /// Быстрый проход greedy + автоматическая перепроверка сложных/неуверенных чанков через modified_beam_search.
+    Hybrid,
+    /// Максимальная точность: modified_beam_search на всех чанках (для GigaAM RNN-T).
+    Beam,
+    /// Максимальная скорость: только greedy_search (~130× RT).
+    Fast,
+}
+
+impl DecodingMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "beam" | "accurate" | "quality" => DecodingMode::Beam,
+            "fast" | "greedy" => DecodingMode::Fast,
+            _ => DecodingMode::Hybrid,
+        }
+    }
+}
+
+pub struct TrackAsrInput<'a> {
+    pub track: &'a str,
+    pub pcm: &'a [f32],
+    pub spans: SpeechSpans,
+    pub speaker_boundaries: &'a [f64],
+}
+
 #[derive(Debug, Clone)]
 pub struct RawSegment {
     pub start: f64,
@@ -144,7 +171,8 @@ pub struct AsrEngine {
     model_threads_override: Option<i32>,
     vad: VoiceActivityDetector,
     mic_vad: Mutex<Option<VoiceActivityDetector>>,
-    recognizer_cache: Mutex<CachedRecognizer>,
+    greedy_recognizer: OfflineRecognizer,
+    beam_cache: Mutex<Option<CachedRecognizer>>,
 }
 
 impl AsrEngine {
@@ -202,36 +230,16 @@ impl AsrEngine {
             HashMap::new()
         };
 
-        // Если переданы initial_hotwords — сразу готовим временный файл hotwords,
-        // чтобы не загружать 248 МБ ONNX-модель дважды подряд.
-        let mut init_hw_hash = 0u64;
-        let mut init_hw_file: Option<PathBuf> = None;
-        if supports_hotwords {
-            if let Some(raw_hw) = initial_hotwords {
-                let lines = tokenize_hotwords(raw_hw, &tokens_vocab);
-                if !lines.is_empty() {
-                    let content = lines.join("\n");
-                    let hash = fnv1a_64(content.as_bytes()).max(1);
-                    let tmp_path = std::env::temp_dir().join(format!(
-                        "meet-hotwords-{}-{hash:016x}.txt",
-                        Uuid::new_v4().simple()
-                    ));
-                    if fs::write(&tmp_path, content).is_ok() {
-                        init_hw_hash = hash;
-                        init_hw_file = Some(tmp_path);
-                    }
-                }
-            }
-        }
-
+        let _ = initial_hotwords;
         let requested = normalize_provider(provider);
-        let (recognizer, active_provider) = if requested != "cpu" {
+        let (greedy_recognizer, active_provider) = if requested != "cpu" {
             match build_recognizer(
                 models_dir,
                 preset,
                 language,
                 &requested,
-                init_hw_file.as_deref(),
+                None,
+                false,
                 model_threads_override,
             ) {
                 Ok(rec) => (rec, requested),
@@ -241,7 +249,8 @@ impl AsrEngine {
                         preset,
                         language,
                         "cpu",
-                        init_hw_file.as_deref(),
+                        None,
+                        false,
                         model_threads_override,
                     )?,
                     "cpu".to_string(),
@@ -254,7 +263,8 @@ impl AsrEngine {
                     preset,
                     language,
                     "cpu",
-                    init_hw_file.as_deref(),
+                    None,
+                    false,
                     model_threads_override,
                 )?,
                 "cpu".to_string(),
@@ -273,11 +283,8 @@ impl AsrEngine {
             model_threads_override,
             vad,
             mic_vad: Mutex::new(None),
-            recognizer_cache: Mutex::new(CachedRecognizer {
-                recognizer,
-                hotwords_hash: init_hw_hash,
-                hotwords_temp_file: init_hw_file,
-            }),
+            greedy_recognizer,
+            beam_cache: Mutex::new(None),
         })
     }
 
@@ -394,6 +401,37 @@ impl AsrEngine {
         tracks: &[TrackVadInput<'_>],
         hotwords: Option<&str>,
         cancel: Option<&AtomicBool>,
+        on_progress: F,
+    ) -> Result<HashMap<String, Vec<RawSegment>>, AsrError>
+    where
+        F: FnMut(usize, usize),
+    {
+        let mode = if hotwords.is_some_and(|s| !s.trim().is_empty()) {
+            DecodingMode::Hybrid
+        } else {
+            DecodingMode::Fast
+        };
+        let inputs: Vec<TrackAsrInput<'_>> = tracks
+            .iter()
+            .map(|(name, pcm, spans)| TrackAsrInput {
+                track: name,
+                pcm,
+                spans: spans.clone(),
+                speaker_boundaries: &[],
+            })
+            .collect();
+        self.transcribe_tracks_with_options(&inputs, hotwords, mode, cancel, on_progress)
+    }
+
+    /// Расширенное распознавание нескольких дорожек с поддержкой Speaker-Aware DP-нарезки
+    /// и режимов декодирования `Hybrid` (быстрый greedy + перепроверка сложных чанков в beam search),
+    /// `Beam` (максимальная точность) и `Fast` (только greedy).
+    pub fn transcribe_tracks_with_options<F>(
+        &self,
+        tracks: &[TrackAsrInput<'_>],
+        hotwords: Option<&str>,
+        decoding_mode: DecodingMode,
+        cancel: Option<&AtomicBool>,
         mut on_progress: F,
     ) -> Result<HashMap<String, Vec<RawSegment>>, AsrError>
     where
@@ -403,7 +441,6 @@ impl AsrEngine {
             return Err(AsrError::Cancelled);
         }
 
-        // Подготавливаем кэшированный recognizer с токенизированными hotwords (только для GigaAM RNN-T)
         let tokenized_hw = if self.supports_hotwords {
             hotwords
                 .map(|raw| tokenize_hotwords(raw, &self.tokens_vocab))
@@ -412,17 +449,21 @@ impl AsrEngine {
         } else {
             None
         };
-        self.ensure_recognizer_for_hotwords(tokenized_hw.as_deref());
 
         let profile = self.family.chunk_profile();
         let mut items: Vec<(String, usize, VadChunk<'_>)> = Vec::new();
-        for (track_name, pcm, spans) in tracks {
-            if pcm.is_empty() || spans.is_empty() {
+        for inp in tracks {
+            if inp.pcm.is_empty() || inp.spans.is_empty() {
                 continue;
             }
-            let track_chunks = build_smart_chunks(spans.clone(), pcm, profile);
+            let track_chunks = build_smart_chunks_with_speakers(
+                inp.spans.clone(),
+                inp.pcm,
+                profile,
+                inp.speaker_boundaries,
+            );
             for (local_idx, chunk) in track_chunks.into_iter().enumerate() {
-                items.push(((*track_name).to_string(), local_idx, chunk));
+                items.push((inp.track.to_string(), local_idx, chunk));
             }
         }
         let total = items.len();
@@ -430,102 +471,97 @@ impl AsrEngine {
             return Ok(HashMap::new());
         }
 
-        let cache = self.recognizer_cache.lock().unwrap();
-        let recognizer = &cache.recognizer;
-
-        let default_workers = if self.is_whisper {
-            if self.provider == "cpu" && perf_cores() >= 6 {
-                2
-            } else {
-                1
-            }
-        } else if self.provider == "cuda" {
-            // На NVIDIA GPU держим 2 параллельных потока декодирования без всплесков VRAM
-            2
-        } else if cache.hotwords_hash != 0 {
-            // При hotwords (beam search) используем до 8 воркеров, но не перегреваем тонкие ноутбуки
-            let cap = ((logical_cores() as usize) * 3 / 4).clamp(2, 8);
-            cap.min((perf_cores() as usize).max(4))
+        let greedy_workers = self.worker_count(false, total);
+        let beam_workers = self.worker_count(true, total);
+        let effective_mode = if !self.supports_hotwords {
+            DecodingMode::Fast
+        } else if decoding_mode == DecodingMode::Hybrid && total <= 6 {
+            // Короткая встреча: сразу декодируем всё в beam search (~1–2 с)
+            DecodingMode::Beam
         } else {
-            // В greedy оптимально число P-ядер (2..=10): ускоряет 8–12-ядерные Mac Pro/Max и Ryzen/Core i9
-            (perf_cores() as usize).clamp(2, 10)
+            decoding_mode
         };
-        let env_workers = std::env::var("MEET_ASR_WORKERS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&w| (1..=16).contains(&w));
-        let workers = env_workers.unwrap_or(default_workers).min(total);
-        let use_parallel_decode = workers > 1 && total >= 3;
 
         let mut results_per_item: Vec<Option<DecodedChunk>> = (0..total).map(|_| None).collect();
 
-        if use_parallel_decode {
-            // LPT-планирование (Longest Processing Time first): самые длинные чанки
-            // уходят в работу первыми, чтобы исключить длинный хвост ожидания в конце.
-            let mut order: Vec<usize> = (0..total).collect();
-            order.sort_by(|&a, &b| items[b].2.samples.len().cmp(&items[a].2.samples.len()));
+        match effective_mode {
+            DecodingMode::Fast => {
+                let all_indices: Vec<usize> = (0..total).collect();
+                decode_chunk_indices(
+                    &self.greedy_recognizer,
+                    &items,
+                    &all_indices,
+                    self.is_whisper,
+                    greedy_workers,
+                    cancel,
+                    &mut results_per_item,
+                    &mut on_progress,
+                )?;
+            }
+            DecodingMode::Beam => {
+                self.ensure_beam_recognizer(tokenized_hw.as_deref());
+                let beam_guard = self.beam_cache.lock().unwrap();
+                let recognizer = beam_guard
+                    .as_ref()
+                    .map(|c| &c.recognizer)
+                    .unwrap_or(&self.greedy_recognizer);
+                let all_indices: Vec<usize> = (0..total).collect();
+                decode_chunk_indices(
+                    recognizer,
+                    &items,
+                    &all_indices,
+                    self.is_whisper,
+                    beam_workers,
+                    cancel,
+                    &mut results_per_item,
+                    &mut on_progress,
+                )?;
+            }
+            DecodingMode::Hybrid => {
+                // Проход 1: быстрый greedy_search на всех чанках (честно заполняет avg_conf)
+                let all_indices: Vec<usize> = (0..total).collect();
+                decode_chunk_indices(
+                    &self.greedy_recognizer,
+                    &items,
+                    &all_indices,
+                    self.is_whisper,
+                    greedy_workers,
+                    cancel,
+                    &mut results_per_item,
+                    |done, tot| on_progress((done * 75) / tot.max(1), 100),
+                )?;
 
-            let next_pos = std::sync::atomic::AtomicUsize::new(0);
-            let (tx, rx) = std::sync::mpsc::channel::<()>();
-            let slots: Vec<Mutex<Option<Option<DecodedChunk>>>> =
-                (0..total).map(|_| Mutex::new(None)).collect();
-
-            std::thread::scope(|s| {
-                let next_pos_ref = &next_pos;
-                let order_ref = &order;
-                let items_ref = &items;
-                let slots_ref = &slots;
-                let is_whisper = self.is_whisper;
-                for _ in 0..workers {
-                    let tx_w = tx.clone();
-                    s.spawn(move || {
-                        let mut padded_buf: Vec<f32> = Vec::new();
-                        loop {
-                            if is_cancelled(cancel) {
-                                break;
+                // Отбираем сложные / неуверенные чанки для перепроверки через modified_beam_search
+                let retry_indices = select_hybrid_beam_candidates(
+                    &items,
+                    &results_per_item,
+                    tokenized_hw.is_some(),
+                );
+                if !retry_indices.is_empty() && !is_cancelled(cancel) {
+                    self.ensure_beam_recognizer(tokenized_hw.as_deref());
+                    let beam_guard = self.beam_cache.lock().unwrap();
+                    if let Some(ref cached) = *beam_guard {
+                        let mut beam_results: Vec<Option<DecodedChunk>> =
+                            (0..total).map(|_| None).collect();
+                        let w = self.worker_count(true, retry_indices.len());
+                        decode_chunk_indices(
+                            &cached.recognizer,
+                            &items,
+                            &retry_indices,
+                            self.is_whisper,
+                            w,
+                            cancel,
+                            &mut beam_results,
+                            |done, tot| on_progress(75 + (done * 25) / tot.max(1), 100),
+                        )?;
+                        for idx in retry_indices {
+                            if let Some(better) = beam_results[idx].take() {
+                                results_per_item[idx] = Some(better);
                             }
-                            let pos = next_pos_ref.fetch_add(1, Ordering::Relaxed);
-                            if pos >= total {
-                                break;
-                            }
-                            let idx = order_ref[pos];
-                            let (_, _, ref chunk) = items_ref[idx];
-                            let decoded = decode_chunk_raw(
-                                recognizer,
-                                chunk,
-                                is_whisper,
-                                &mut padded_buf,
-                            );
-                            *slots_ref[idx].lock().unwrap() = Some(decoded);
-                            let _ = tx_w.send(());
                         }
-                    });
+                    }
                 }
-                drop(tx);
-                let mut done = 0usize;
-                while rx.recv().is_ok() {
-                    done += 1;
-                    on_progress(done, total);
-                }
-            });
-
-            if is_cancelled(cancel) {
-                return Err(AsrError::Cancelled);
-            }
-            for (idx, slot) in slots.into_iter().enumerate() {
-                if let Some(decoded) = slot.into_inner().unwrap() {
-                    results_per_item[idx] = decoded;
-                }
-            }
-        } else {
-            let mut padded_buf: Vec<f32> = Vec::new();
-            for (idx, (_, _, chunk)) in items.iter().enumerate() {
-                if is_cancelled(cancel) {
-                    return Err(AsrError::Cancelled);
-                }
-                results_per_item[idx] =
-                    decode_chunk_raw(recognizer, chunk, self.is_whisper, &mut padded_buf);
-                on_progress(idx + 1, total);
+                on_progress(100, 100);
             }
         }
 
@@ -545,7 +581,29 @@ impl AsrEngine {
         Ok(out_by_track)
     }
 
-    fn ensure_recognizer_for_hotwords(&self, tokenized: Option<&str>) {
+    fn worker_count(&self, is_beam: bool, total: usize) -> usize {
+        let default_workers = if self.is_whisper {
+            if self.provider == "cpu" && perf_cores() >= 6 {
+                2
+            } else {
+                1
+            }
+        } else if self.provider == "cuda" {
+            2
+        } else if is_beam {
+            let cap = ((logical_cores() as usize) * 3 / 4).clamp(2, 8);
+            cap.min((perf_cores() as usize).max(4))
+        } else {
+            (perf_cores() as usize).clamp(2, 10)
+        };
+        let env_workers = std::env::var("MEET_ASR_WORKERS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&w| (1..=16).contains(&w));
+        env_workers.unwrap_or(default_workers).min(total.max(1))
+    }
+
+    fn ensure_beam_recognizer(&self, tokenized: Option<&str>) {
         if !self.supports_hotwords {
             return;
         }
@@ -554,55 +612,45 @@ impl AsrEngine {
             _ => 0,
         };
 
-        let mut cache = self.recognizer_cache.lock().unwrap();
-        if cache.hotwords_hash == desired_hash {
+        let mut guard = self.beam_cache.lock().unwrap();
+        if guard.as_ref().is_some_and(|c| c.hotwords_hash == desired_hash) {
             return;
         }
 
-        if desired_hash == 0 {
-            if let Ok(rec) = build_recognizer(
-                &self.models_dir,
-                &self.preset,
-                &self.language,
-                &self.provider,
-                None,
-                self.model_threads_override,
-            ) {
-                if let Some(old) = cache.hotwords_temp_file.take() {
-                    let _ = fs::remove_file(old);
-                }
-                cache.recognizer = rec;
-                cache.hotwords_hash = 0;
+        let tmp_path = if desired_hash != 0 {
+            let content = tokenized.unwrap();
+            let p = std::env::temp_dir().join(format!(
+                "meet-hotwords-{}-{desired_hash:016x}.txt",
+                Uuid::new_v4().simple()
+            ));
+            if fs::write(&p, content).is_err() {
+                return;
             }
-            return;
-        }
-
-        let content = tokenized.unwrap();
-        let tmp_path = std::env::temp_dir().join(format!(
-            "meet-hotwords-{}-{desired_hash:016x}.txt",
-            Uuid::new_v4().simple()
-        ));
-        if fs::write(&tmp_path, content).is_err() {
-            return;
-        }
+            Some(p)
+        } else {
+            None
+        };
 
         match build_recognizer(
             &self.models_dir,
             &self.preset,
             &self.language,
             &self.provider,
-            Some(&tmp_path),
+            tmp_path.as_deref(),
+            true,
             self.model_threads_override,
         ) {
             Ok(rec) => {
-                if let Some(old) = cache.hotwords_temp_file.replace(tmp_path) {
-                    let _ = fs::remove_file(old);
-                }
-                cache.recognizer = rec;
-                cache.hotwords_hash = desired_hash;
+                *guard = Some(CachedRecognizer {
+                    recognizer: rec,
+                    hotwords_hash: desired_hash,
+                    hotwords_temp_file: tmp_path,
+                });
             }
             Err(_) => {
-                let _ = fs::remove_file(&tmp_path);
+                if let Some(p) = tmp_path {
+                    let _ = fs::remove_file(p);
+                }
             }
         }
     }
@@ -653,9 +701,9 @@ impl AsrEngine {
             keep_from: None,
             keep_until: None,
         };
-        let cache = self.recognizer_cache.lock().unwrap();
         let mut padded_buf = Vec::new();
-        let Some(dec) = decode_chunk_raw(&cache.recognizer, &chunk, self.is_whisper, &mut padded_buf)
+        let Some(dec) =
+            decode_chunk_raw(&self.greedy_recognizer, &chunk, self.is_whisper, &mut padded_buf)
         else {
             return Vec::new();
         };
@@ -1047,6 +1095,145 @@ fn decode_chunk_raw(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decode_chunk_indices<F>(
+    recognizer: &OfflineRecognizer,
+    items: &[(String, usize, VadChunk<'_>)],
+    indices: &[usize],
+    is_whisper: bool,
+    workers: usize,
+    cancel: Option<&AtomicBool>,
+    out_slots: &mut [Option<DecodedChunk>],
+    mut on_tick: F,
+) -> Result<(), AsrError>
+where
+    F: FnMut(usize, usize),
+{
+    let total = indices.len();
+    if total == 0 {
+        return Ok(());
+    }
+    if is_cancelled(cancel) {
+        return Err(AsrError::Cancelled);
+    }
+
+    // LPT-сортировка: длинные чанки запускаются первыми, исключая хвостовое ожидание на последнем воркере.
+    let mut order: Vec<usize> = indices.to_vec();
+    order.sort_by(|&a, &b| items[b].2.samples.len().cmp(&items[a].2.samples.len()));
+
+    if workers > 1 && total >= 3 {
+        let next_pos = AtomicUsize::new(0);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+
+        let per_worker: Vec<Vec<(usize, Option<DecodedChunk>)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let tx_w = tx.clone();
+                let next_ref = &next_pos;
+                let order_ref = &order;
+                handles.push(s.spawn(move || {
+                    let mut local = Vec::new();
+                    let mut padded_buf = Vec::new();
+                    loop {
+                        if is_cancelled(cancel) {
+                            break;
+                        }
+                        let pos = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if pos >= order_ref.len() {
+                            break;
+                        }
+                        let idx = order_ref[pos];
+                        let dec = decode_chunk_raw(
+                            recognizer,
+                            &items[idx].2,
+                            is_whisper,
+                            &mut padded_buf,
+                        );
+                        local.push((idx, dec));
+                        let _ = tx_w.send(());
+                    }
+                    local
+                }));
+            }
+            drop(tx);
+
+            let mut done = 0usize;
+            while rx.recv().is_ok() {
+                done += 1;
+                on_tick(done, total);
+            }
+
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+
+        if is_cancelled(cancel) {
+            return Err(AsrError::Cancelled);
+        }
+        for batch in per_worker {
+            for (idx, dec) in batch {
+                out_slots[idx] = dec;
+            }
+        }
+    } else {
+        let mut padded_buf = Vec::new();
+        for (done_idx, &idx) in order.iter().enumerate() {
+            if is_cancelled(cancel) {
+                return Err(AsrError::Cancelled);
+            }
+            out_slots[idx] =
+                decode_chunk_raw(recognizer, &items[idx].2, is_whisper, &mut padded_buf);
+            on_tick(done_idx + 1, total);
+        }
+    }
+    Ok(())
+}
+
+/// Отобрать самые сложные / неуверенные чанки после быстрого прохода `greedy_search`
+/// для точной перепроверки через `modified_beam_search` (с поддержкой `hotwords`).
+/// Ограничено 35% чанков (макс. 28), чтобы гибридный режим давал качество почти полного beam
+/// при скорости в 2.5–3× выше.
+fn select_hybrid_beam_candidates(
+    items: &[(String, usize, VadChunk<'_>)],
+    results: &[Option<DecodedChunk>],
+    has_hotwords: bool,
+) -> Vec<usize> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut scored: Vec<(u8, f32, usize)> = Vec::new();
+    for (idx, ((_, _, chunk), dec_opt)) in items.iter().zip(results.iter()).enumerate() {
+        let Some(dec) = dec_opt.as_ref() else {
+            continue;
+        };
+        let dur = (chunk.end - chunk.start).max(0.0);
+        let word_cnt = dec.text.split_whitespace().count();
+        let has_punct = dec.text.contains(['.', '?', '!', '…']);
+        let priority = if dec.avg_conf < 0.80 || (dur >= 1.8 && word_cnt <= 1) {
+            Some(0u8)
+        } else if dur >= 6.0 && !has_punct {
+            Some(1u8)
+        } else if has_hotwords && dur >= 3.0 && dec.avg_conf < 0.88 {
+            Some(2u8)
+        } else {
+            None
+        };
+        if let Some(p) = priority {
+            scored.push((p, dec.avg_conf, idx));
+        }
+    }
+    if scored.is_empty() {
+        return Vec::new();
+    }
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let cap = ((items.len() * 35) / 100).clamp(1, 28);
+    let mut selected: Vec<usize> = scored.into_iter().take(cap).map(|(_, _, idx)| idx).collect();
+    selected.sort_unstable();
+    selected
+}
+
 /// Пропорционально распределить таймкоды слов по длительности чанка (фолбэк для Whisper
 /// без пословных таймкодов в sherpa-onnx).
 fn interpolate_words_from_text(text: &str, chunk_start: f64, chunk_end: f64) -> Vec<WordTiming> {
@@ -1353,6 +1540,7 @@ fn build_recognizer(
     language: &str,
     provider: &str,
     hotwords_file: Option<&Path>,
+    force_beam: bool,
     threads_override: Option<i32>,
 ) -> Result<OfflineRecognizer, AsrError> {
     let model_id = preset_model_id(preset);
@@ -1472,6 +1660,7 @@ fn build_recognizer(
             let enc = model_path(models_dir, model_id)?;
             let dir = enc.parent().unwrap();
             let use_hw = hotwords_file.is_some();
+            let use_beam = force_beam || use_hw;
             // Параллельные воркеры по 1 intra-op потоку убирают барьеры синхронизации ONNX
             // и исключают переподписку P-ядер при одновременной работе с диаризацией.
             let model_threads = resolve_asr_threads(default_single_threads);
@@ -1489,16 +1678,12 @@ fn build_recognizer(
                     debug: false,
                     ..Default::default()
                 },
-                decoding_method: Some(if use_hw {
+                decoding_method: Some(if use_beam {
                     "modified_beam_search".to_string()
                 } else {
                     "greedy_search".to_string()
                 }),
-                max_active_paths: if use_hw {
-                    HOTWORDS_MAX_ACTIVE_PATHS
-                } else {
-                    4
-                },
+                max_active_paths: HOTWORDS_MAX_ACTIVE_PATHS,
                 hotwords_file: hotwords_file.map(|p| p.to_string_lossy().into_owned()),
                 hotwords_score: if use_hw { HOTWORDS_SCORE_DEFAULT } else { 0.0 },
                 ..Default::default()
@@ -1701,6 +1886,10 @@ struct SpeechAtom {
     hard_left: bool,
     /// `true`, если граница справа — вынужденный разрез внутри сплошной речи (нужно перекрытие).
     hard_right: bool,
+    /// `true`, если слева проходит граница смены спикера из диаризации Pyannote.
+    speaker_break_left: bool,
+    /// `true`, если справа проходит граница смены спикера из диаризации Pyannote.
+    speaker_break_right: bool,
 }
 
 /// Вычислить 20 мс кадровую энергию (RMS) для диапазона `[seg_s, seg_e]` и медианный порог паузы
@@ -1737,105 +1926,166 @@ fn frame_rms_and_quiet_threshold(full_audio: &[f32], seg_s: f64, seg_e: f64) -> 
     (rms, quiet_thr)
 }
 
-/// Разбить один сверхдлинный непрерывный VAD-спан (`> max_chunk_s`) на атомарные под-участки
-/// по настоящим паузам (не короче `MIN_PAUSE_FRAMES * 20 ms = 140 ms`, длиннее смычки согласных),
-/// а при полном отсутствии пауз — с безопасным вынужденным разрезом (`hard_overlap`).
+/// Разбить один непрерывный VAD-спан на атомарные под-участки:
+/// 1) сначала разрезаем по внутренним границам смены спикера (если переданы от Pyannote),
+///    привязывая точку разреза к ближайшему 100 мс провалу RMS в ±250 мс;
+/// 2) сверхдлинные под-участки (`> max_chunk_s`) бьём по настоящим паузам (`>= 140 мс`),
+///    а при полном отсутствии пауз — с безопасным вынужденным разрезом (`hard_overlap`).
 fn decompose_long_span(
     seg_s: f64,
     seg_e: f64,
     full_audio: &[f32],
     max_chunk_s: f64,
+    speaker_boundaries: &[f64],
 ) -> Vec<SpeechAtom> {
-    if seg_e - seg_s <= max_chunk_s {
+    let mut spk_cuts: Vec<f64> = Vec::new();
+    for &tb in speaker_boundaries {
+        if tb > seg_s + 1.2
+            && tb < seg_e - 1.2
+            && spk_cuts.last().is_none_or(|&prev| tb - prev >= 1.2)
+        {
+            spk_cuts.push(tb);
+        }
+    }
+
+    if seg_e - seg_s <= max_chunk_s && spk_cuts.is_empty() {
         return vec![SpeechAtom {
             start: seg_s,
             end: seg_e,
             hard_left: false,
             hard_right: false,
+            speaker_break_left: false,
+            speaker_break_right: false,
         }];
     }
 
     let (rms, quiet_thr) = frame_rms_and_quiet_threshold(full_audio, seg_s, seg_e);
     let frame_s = FRAME_RMS_SAMPLES as f64 / TARGET_SAMPLE_RATE as f64;
 
-    // 1. Находим все настоящие тихие паузы длиной >= 140 мс внутри спана
-    let mut pauses: Vec<(f64, f64)> = Vec::new();
-    let mut run_start: Option<usize> = None;
-    for (idx, &v) in rms.iter().enumerate() {
-        if v <= quiet_thr {
-            if run_start.is_none() {
-                run_start = Some(idx);
-            }
-        } else if let Some(rs) = run_start.take() {
-            if idx - rs >= MIN_PAUSE_FRAMES {
-                let p_s = seg_s + rs as f64 * frame_s;
-                let p_e = seg_s + idx as f64 * frame_s;
-                // Игнорируем паузы у самого края спана (< 0.8 с от начала или конца)
-                if p_s > seg_s + 0.8 && p_e < seg_e - 0.8 {
-                    pauses.push((p_s, p_e));
-                }
-            }
+    // 0. Разрезаем спан по границам смены спикера (в ближайшей 100 мс впадине энергии)
+    let mut spk_pieces: Vec<(f64, f64, bool, bool)> = Vec::with_capacity(spk_cuts.len() + 1);
+    let mut cur_s = seg_s;
+    let mut prev_spk = false;
+    for tb in spk_cuts {
+        let split_t = find_softest_frame_in_window(&rms, seg_s, frame_s, tb - 0.25, tb + 0.25)
+            .unwrap_or(tb)
+            .clamp(cur_s + 0.8, seg_e - 0.8);
+        if split_t > cur_s + 0.6 && seg_e - split_t > 0.6 {
+            spk_pieces.push((cur_s, split_t, prev_spk, true));
+            cur_s = split_t;
+            prev_spk = true;
         }
     }
+    spk_pieces.push((cur_s, seg_e, prev_spk, false));
 
-    // 2. Разбиваем по найденным паузам на под-спаны (сохраняя реальную длительность паузы между ними)
-    let mut sub_spans: Vec<(f64, f64)> = Vec::new();
-    let mut cur = seg_s;
-    for (p_s, p_e) in pauses {
-        if p_s > cur + 0.25 {
-            sub_spans.push((cur, p_s));
-            cur = p_e;
-        }
-    }
-    if seg_e > cur + 0.2 {
-        sub_spans.push((cur, seg_e));
-    }
-    if sub_spans.is_empty() {
-        sub_spans.push((seg_s, seg_e));
-    }
-
-    // 3. Если какой-то под-спан всё ещё > max_chunk_s (настоящая скороговорка без 140 мс пауз) —
-    //    делим его по самому тихому 100 мс провалу в верхней части окна с флагом `hard_overlap`.
-    let mut atoms = Vec::with_capacity(sub_spans.len());
-    for (sub_s, sub_e) in sub_spans {
-        if sub_e - sub_s <= max_chunk_s {
+    let mut atoms = Vec::with_capacity(spk_pieces.len());
+    for (piece_s, piece_e, piece_spk_left, piece_spk_right) in spk_pieces {
+        if piece_e - piece_s <= max_chunk_s {
             atoms.push(SpeechAtom {
-                start: sub_s,
-                end: sub_e,
+                start: piece_s,
+                end: piece_e,
                 hard_left: false,
                 hard_right: false,
+                speaker_break_left: piece_spk_left,
+                speaker_break_right: piece_spk_right,
             });
             continue;
         }
-        let mut s = sub_s;
-        let mut left_hard = false;
-        while sub_e - s > max_chunk_s {
-            // Ищем тишайшую точку ближе к [55%..92%] окна (или равномерно, чтобы не оставлять огрызок)
-            let rem = sub_e - s;
-            let ideal = if rem <= max_chunk_s * 1.75 {
-                rem * 0.5
-            } else {
-                max_chunk_s * 0.82
-            };
-            let win_lo = (s + (ideal - 4.0).max(max_chunk_s * 0.42)).min(sub_e - 1.5);
-            let win_hi = (s + (ideal + 3.0).min(max_chunk_s * 0.94)).min(sub_e - 1.0);
-            let split_t = find_softest_frame_in_window(&rms, seg_s, frame_s, win_lo, win_hi)
-                .unwrap_or_else(|| (s + ideal).min(sub_e - 1.0));
+
+        // 1. Находим все настоящие тихие паузы длиной >= 140 мс внутри под-спана
+        let lo_frame = (((piece_s - seg_s) / frame_s).floor().max(0.0) as usize).min(rms.len());
+        let hi_frame = (((piece_e - seg_s) / frame_s).ceil().max(0.0) as usize).min(rms.len());
+        let mut pauses: Vec<(f64, f64)> = Vec::new();
+        let mut run_start: Option<usize> = None;
+        for (offset, &v) in rms[lo_frame..hi_frame].iter().enumerate() {
+            let idx = lo_frame + offset;
+            if v <= quiet_thr {
+                if run_start.is_none() {
+                    run_start = Some(idx);
+                }
+            } else if let Some(rs) = run_start.take() {
+                if idx - rs >= MIN_PAUSE_FRAMES {
+                    let p_s = seg_s + rs as f64 * frame_s;
+                    let p_e = seg_s + idx as f64 * frame_s;
+                    if p_s > piece_s + 0.8 && p_e < piece_e - 0.8 {
+                        pauses.push((p_s, p_e));
+                    }
+                }
+            }
+        }
+
+        // 2. Разбиваем по найденным паузам на под-спаны (сохраняя реальную длительность паузы между ними)
+        let mut sub_spans: Vec<(f64, f64)> = Vec::new();
+        let mut cur = piece_s;
+        for (p_s, p_e) in pauses {
+            if p_s > cur + 0.25 {
+                sub_spans.push((cur, p_s));
+                cur = p_e;
+            }
+        }
+        if piece_e > cur + 0.2 {
+            sub_spans.push((cur, piece_e));
+        }
+        if sub_spans.is_empty() {
+            sub_spans.push((piece_s, piece_e));
+        }
+
+        // 3. Если какой-то под-спан всё ещё > max_chunk_s (настоящая скороговорка без 140 мс пауз) —
+        //    делим его по самому тихому 100 мс провалу в верхней части окна с флагом `hard_overlap`.
+        let piece_start_atom_idx = atoms.len();
+        for (sub_s, sub_e) in sub_spans {
+            if sub_e - sub_s <= max_chunk_s {
+                atoms.push(SpeechAtom {
+                    start: sub_s,
+                    end: sub_e,
+                    hard_left: false,
+                    hard_right: false,
+                    speaker_break_left: false,
+                    speaker_break_right: false,
+                });
+                continue;
+            }
+            let mut s = sub_s;
+            let mut left_hard = false;
+            while sub_e - s > max_chunk_s {
+                let rem = sub_e - s;
+                let ideal = if rem <= max_chunk_s * 1.75 {
+                    rem * 0.5
+                } else {
+                    max_chunk_s * 0.82
+                };
+                let win_lo = (s + (ideal - 4.0).max(max_chunk_s * 0.42)).min(sub_e - 1.5);
+                let win_hi = (s + (ideal + 3.0).min(max_chunk_s * 0.94)).min(sub_e - 1.0);
+                let split_t = find_softest_frame_in_window(&rms, seg_s, frame_s, win_lo, win_hi)
+                    .unwrap_or_else(|| (s + ideal).min(sub_e - 1.0));
+                atoms.push(SpeechAtom {
+                    start: s,
+                    end: split_t,
+                    hard_left: left_hard,
+                    hard_right: true,
+                    speaker_break_left: false,
+                    speaker_break_right: false,
+                });
+                s = split_t;
+                left_hard = true;
+            }
             atoms.push(SpeechAtom {
                 start: s,
-                end: split_t,
+                end: sub_e,
                 hard_left: left_hard,
-                hard_right: true,
+                hard_right: false,
+                speaker_break_left: false,
+                speaker_break_right: false,
             });
-            s = split_t;
-            left_hard = true;
         }
-        atoms.push(SpeechAtom {
-            start: s,
-            end: sub_e,
-            hard_left: left_hard,
-            hard_right: false,
-        });
+        if let Some(first) = atoms.get_mut(piece_start_atom_idx) {
+            first.speaker_break_left = piece_spk_left;
+        }
+        if atoms.len() > piece_start_atom_idx {
+            if let Some(last) = atoms.last_mut() {
+                last.speaker_break_right = piece_spk_right;
+            }
+        }
     }
     atoms
 }
@@ -1871,17 +2121,38 @@ fn find_softest_frame_in_window(
     Some(base_s + (best_pos as f64 + win as f64 * 0.5) * frame_s)
 }
 
-/// Умная DP-нарезка:
-/// 1) сверхдлинные монологи > `max_chunk_s` бьются по настоящим паузам (>= 140 мс по медиане RMS);
-/// 2) атомы группируются по естественным длинным паузам (> `max_gap_s`);
-/// 3) внутри каждой длинной группы точное ДП выбирает оптимальные границы чанков,
-///    предпочитая длинные паузы и сбалансированные длины вместо жадных 1–2-секундных огрызков;
-/// 4) на внешних краях чанков добавляется контекстный паддинг ±`pad_s` (300–350 мс),
-///    ограниченный серединами пауз до соседей; на принудительных стыках ставится перекрытие ±`overlap_half_s`.
+#[cfg(test)]
 fn build_smart_chunks<'a>(
+    raw: Vec<(f64, f64)>,
+    full_audio: &'a [f32],
+    profile: ChunkProfile,
+) -> Vec<VadChunk<'a>> {
+    build_smart_chunks_with_speakers(raw, full_audio, profile, &[])
+}
+
+fn has_speaker_boundary_between(boundaries: &[f64], left_end: f64, right_start: f64) -> bool {
+    if boundaries.is_empty() {
+        return false;
+    }
+    let lo = left_end - 0.35;
+    let hi = right_start + 0.35;
+    let pos = boundaries.partition_point(|&t| t < lo);
+    pos < boundaries.len() && boundaries[pos] <= hi
+}
+
+/// Умная Speaker-Aware DP-нарезка:
+/// 1) непрерывные спаны разбиваются по внутренним сменам спикера и настоящим паузам (`>= 140 мс`);
+/// 2) атомы группируются по естественным длинным паузам (`> max_gap_s`);
+/// 3) внутри каждой группы точное ДП выбирает оптимальные границы чанков,
+///    бесплатно разрезая на границах смены спикера, штрафуя смешивание двух голосов в одном чанке,
+///    предпочитая длинные паузы и сбалансированные длины вместо 1–2-секундных огрызков;
+/// 4) на внешних краях чанков добавляется контекстный паддинг `±pad_s`, ограниченный серединами
+///    пауз до соседей; на принудительных стыках ставится перекрытие `±overlap_half_s`.
+fn build_smart_chunks_with_speakers<'a>(
     mut raw: Vec<(f64, f64)>,
     full_audio: &'a [f32],
     profile: ChunkProfile,
+    speaker_boundaries: &[f64],
 ) -> Vec<VadChunk<'a>> {
     if raw.is_empty() || full_audio.is_empty() {
         return Vec::new();
@@ -1894,6 +2165,19 @@ fn build_smart_chunks<'a>(
         return Vec::new();
     }
     raw.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut spk_bounds: Vec<f64> = speaker_boundaries
+        .iter()
+        .copied()
+        .filter(|t| t.is_finite() && *t > 0.0 && *t < audio_dur)
+        .collect();
+    spk_bounds.sort_by(|a, b| a.total_cmp(b));
+    let mut dedup_bounds: Vec<f64> = Vec::with_capacity(spk_bounds.len());
+    for t in spk_bounds {
+        if dedup_bounds.last().is_none_or(|&prev| t - prev >= 0.25) {
+            dedup_bounds.push(t);
+        }
+    }
 
     // Схлопываем перекрывающиеся сырые спаны от VAD
     let mut cleaned: Vec<(f64, f64)> = Vec::with_capacity(raw.len());
@@ -1912,10 +2196,16 @@ fn build_smart_chunks<'a>(
         cleaned.push((s, e));
     }
 
-    // 1. Превращаем все спаны в атомы (с разбивкой монологов > max_chunk_s по медианным паузам)
+    // 1. Превращаем все спаны в атомы (с разбивкой по сменам спикера и медианным паузам)
     let mut atoms: Vec<SpeechAtom> = Vec::with_capacity(cleaned.len());
     for (s, e) in cleaned {
-        atoms.extend(decompose_long_span(s, e, full_audio, profile.max_chunk_s));
+        atoms.extend(decompose_long_span(
+            s,
+            e,
+            full_audio,
+            profile.max_chunk_s,
+            &dedup_bounds,
+        ));
     }
     if atoms.is_empty() {
         return Vec::new();
@@ -1949,7 +2239,18 @@ fn build_smart_chunks<'a>(
     for group in groups {
         let n = group.len();
         let total_dur = group[n - 1].end - group[0].start;
-        if total_dur <= profile.max_chunk_s {
+        // Помечаем, какие стыки `k -> k+1` внутри группы соответствуют смене спикера
+        let mut is_spk_seam = vec![false; n.saturating_sub(1)];
+        let mut group_has_spk_seam = false;
+        for k in 0..n.saturating_sub(1) {
+            let seam = group[k].speaker_break_right
+                || group[k + 1].speaker_break_left
+                || has_speaker_boundary_between(&dedup_bounds, group[k].end, group[k + 1].start);
+            is_spk_seam[k] = seam;
+            group_has_spk_seam |= seam;
+        }
+
+        if total_dur <= profile.max_chunk_s && !group_has_spk_seam {
             planned.push(PlannedChunk {
                 start: group[0].start,
                 end: group[n - 1].end,
@@ -1967,7 +2268,11 @@ fn build_smart_chunks<'a>(
             if !dp[i].0.is_finite() {
                 continue;
             }
+            let mut internal_spk_breaks = 0usize;
             for j in (i + 1)..=n {
+                if j > i + 1 && is_spk_seam[j - 2] {
+                    internal_spk_breaks += 1;
+                }
                 let dur = group[j - 1].end - group[i].start;
                 if j > i + 1 && dur > profile.max_chunk_s {
                     break;
@@ -1981,8 +2286,11 @@ fn build_smart_chunks<'a>(
                     let diff = dur - profile.target_chunk_s;
                     0.035 * diff * diff
                 };
-                // Стоимость разреза справа после group[j - 1] (если это не конец группы)
-                let cut_cost = if j == n {
+                // Штраф за смешивание нескольких спикеров в одном чанке (сильный, но слабее
+                // штрафа за огрызок < 2.5 с, чтобы короткое «угу» не рвало монолог на крошки)
+                let mix_cost = internal_spk_breaks as f64 * 7.5;
+                // Стоимость разреза справа после group[j - 1] (конец группы или граница смены спикера бесплатны)
+                let cut_cost = if j == n || is_spk_seam[j - 1] {
                     0.0
                 } else {
                     let left_a = group[j - 1];
@@ -2003,7 +2311,7 @@ fn build_smart_chunks<'a>(
                     }
                 };
                 // Базовая цена чанка (+1.8), чтобы не дробить лишний раз при прочих равных
-                let cand = dp[i].0 + 1.8 + len_cost + cut_cost;
+                let cand = dp[i].0 + 1.8 + len_cost + mix_cost + cut_cost;
                 if cand < dp[j].0 {
                     dp[j] = (cand, i);
                 }
@@ -2582,6 +2890,73 @@ c 6
     }
 
     #[test]
+    fn speaker_aware_dp_chunking_splits_at_speaker_change() {
+        // Один 16-секундный спан без больших пауз, но на 8.0 с происходит смена спикера.
+        // Без speaker_boundaries он пошёл бы единым чанком (< 22 с); с speaker_boundaries
+        // DP должен разделить его ровно по границе смены спикера ~8.0 с.
+        let sr = TARGET_SAMPLE_RATE as usize;
+        let mut pcm = vec![0.18f32; 18 * sr];
+        // Небольшое затухание вокруг 8.0 с, как при смене говорящего
+        for s in &mut pcm[(sr * 79 / 10)..(sr * 81 / 10)] {
+            *s = 0.01;
+        }
+        let chunks = build_smart_chunks_with_speakers(
+            vec![(0.5, 16.5)],
+            &pcm,
+            ModelFamily::GigaAm.chunk_profile(),
+            &[8.0],
+        );
+        assert_eq!(chunks.len(), 2, "expected split at speaker change, got {chunks:?}");
+        assert!(
+            (chunks[0].end - 8.0).abs() < 0.3,
+            "chunk0 end was {}",
+            chunks[0].end
+        );
+        assert!(
+            (chunks[1].start - 8.0).abs() < 0.3,
+            "chunk1 start was {}",
+            chunks[1].start
+        );
+    }
+
+    #[test]
+    fn select_hybrid_beam_candidates_picks_low_conf_and_caps_ratio() {
+        let pcm = vec![0.1f32; TARGET_SAMPLE_RATE as usize * 10];
+        let mut items = Vec::new();
+        let mut results = Vec::new();
+        for i in 0..10 {
+            let chunk = VadChunk {
+                start: 0.0,
+                end: 8.0,
+                samples: &pcm[..(TARGET_SAMPLE_RATE as usize * 8)],
+                keep_from: None,
+                keep_until: None,
+            };
+            items.push(("sys".to_string(), i, chunk));
+            // 0 и 1 — низкая уверенность (prio 0), 2 — длинный без пунктуации (prio 1), остальные уверенные с точкой
+            let (conf, text) = match i {
+                0 => (0.62, "сложный кусок."),
+                1 => (0.71, "ещё один нечёткий."),
+                2 => (0.91, "длинная фраза без знаков препинания вообще"),
+                3 => (0.85, "термин с hotwords."),
+                _ => (0.95, "Всё отлично и понятно."),
+            };
+            results.push(Some(DecodedChunk {
+                start: 0.0,
+                end: 8.0,
+                text: text.to_string(),
+                words: Vec::new(),
+                avg_conf: conf,
+                keep_from: None,
+                keep_until: None,
+            }));
+        }
+        // 35% от 10 = 3 кандидата максимум -> должны выбрать [0, 1, 2] (приоритеты 0, 0, 1), а не 3 (приоритет 2)
+        let picked = select_hybrid_beam_candidates(&items, &results, true);
+        assert_eq!(picked, vec![0, 1, 2]);
+    }
+
+    #[test]
     #[ignore = "требует установленную модель GigaAM-v4 в Application Support/meet/models"]
     fn smoke_real_gigaam_hotwords_beam_search() {
         let home = std::env::var("HOME").unwrap();
@@ -2593,12 +2968,25 @@ c 6
         let hw = "# Тест\nSmart Monitor\nOpenSearch\nВолгаБлоб\nСмайлик 🚀\nGigaAM :2.0\n";
         let tokenized = tokenize_hotwords(hw, &engine.tokens_vocab);
         assert_eq!(tokenized.len(), 4, "got: {tokenized:?}");
-        // Прогоняем 1 с тишины с hotwords — убеждаемся, что sherpa-onnx принимает hotwords_file + modified_beam_search
-        let pcm = vec![0.0f32; TARGET_SAMPLE_RATE as usize];
-        let _ = engine.transcribe_pcm(&pcm, "sys", Some(hw), |_, _| {});
-        let cache = engine.recognizer_cache.lock().unwrap();
-        assert_ne!(cache.hotwords_hash, 0, "hotwords recognizer must be active");
-        assert!(cache.hotwords_temp_file.is_some());
+        // Прогоняем 1 с аудио в режиме Beam с hotwords — убеждаемся, что sherpa-onnx принимает hotwords_file + modified_beam_search
+        let pcm = vec![0.02f32; TARGET_SAMPLE_RATE as usize];
+        let inp = TrackAsrInput {
+            track: "sys",
+            pcm: &pcm,
+            spans: vec![(0.0, 1.0)],
+            speaker_boundaries: &[],
+        };
+        let _ = engine.transcribe_tracks_with_options(
+            &[inp],
+            Some(hw),
+            DecodingMode::Beam,
+            None,
+            |_, _| {},
+        );
+        let cache = engine.beam_cache.lock().unwrap();
+        let cached = cache.as_ref().expect("beam recognizer must be cached");
+        assert_ne!(cached.hotwords_hash, 0, "hotwords recognizer must be active");
+        assert!(cached.hotwords_temp_file.is_some());
     }
 
     #[test]

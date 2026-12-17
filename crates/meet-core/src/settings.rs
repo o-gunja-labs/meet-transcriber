@@ -183,6 +183,12 @@ pub struct AsrSettings {
     pub language: String,
     /// "auto" | "gpu" | "cpu"
     pub accelerator: String,
+    /// Режим декодирования GigaAM: "hybrid" | "beam" | "fast"
+    pub decoding_mode: String,
+    /// Нейрошумоподавление GTCRN перед ASR: "auto" | "always" | "off"
+    pub denoise: String,
+    /// Умная Speaker-Aware DP-нарезка по границам смены спикеров из Pyannote
+    pub speaker_aware_chunking: bool,
     pub voice_threshold: f32,
     pub mic_dedupe: bool,
     pub mic_speakers: bool,
@@ -198,6 +204,9 @@ impl Default for AsrSettings {
             preset: "gigaam-v4".to_string(),
             language: "ru".to_string(),
             accelerator: "auto".to_string(),
+            decoding_mode: "hybrid".to_string(),
+            denoise: "auto".to_string(),
+            speaker_aware_chunking: true,
             voice_threshold: 0.75,
             mic_dedupe: true,
             mic_speakers: true,
