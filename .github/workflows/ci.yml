@@ -42,7 +42,7 @@ jobs:
 
       - name: Check UI copy hygiene
         run: |
-          if grep -rn '·' src/; then
+          if grep -rnI '·' src/; then
             echo "Ошибка: найдены запрещённые средние точки (U+00B7) в app/src/" >&2
             exit 1
           fi

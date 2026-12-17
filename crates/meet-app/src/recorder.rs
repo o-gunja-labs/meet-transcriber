@@ -1293,8 +1293,9 @@ impl RecorderManager {
                 let rem = sec % 60;
                 format!("{mins:02}:{rem:02}")
             });
-            thread::spawn(move || {
-                if let Some(tray) = app.tray_by_id("main-tray") {
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(tray) = handle.tray_by_id("main-tray") {
                     let _ = tray.set_title(label.as_deref());
                 }
             });
@@ -1325,24 +1326,24 @@ impl RecorderManager {
         } else {
             "Meet — запись не идёт"
         };
-        // Выполняем на фоновом потоке, чтобы вызовы `tray.set_tooltip` / `set_icon` / `set_menu`
-        // (в Tauri 2 они синхронно ждут main thread) никогда не приводили к deadlock.
-        thread::spawn(move || {
-            if let Some(tray) = app.tray_by_id("main-tray") {
+        let icon = if recording {
+            tauri::image::Image::from_bytes(include_bytes!("../icons/tray-recording-64.png"))
+                .ok()
+                .map(|img| img.to_owned())
+        } else {
+            crate::icons::tinted_tray_idle_icon(&aurora)
+        };
+        // Строго через `run_on_main_thread` (асинхронно, без deadlock): на macOS 26+
+        // любое обращение к `NSSceneStatusItem` / `NSStatusBar` с фонового потока
+        // роняет процесс с SIGTRAP (`threading violation: expected the main thread`).
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(tray) = handle.tray_by_id("main-tray") {
                 let _ = tray.set_tooltip(Some(tip));
-                let icon = if recording {
-                    tauri::image::Image::from_bytes(include_bytes!(
-                        "../icons/tray-recording-64.png"
-                    ))
-                    .ok()
-                    .map(|img| img.to_owned())
-                } else {
-                    crate::icons::tinted_tray_idle_icon(&aurora)
-                };
                 if let Some(img) = icon {
                     let _ = tray.set_icon(Some(img));
                 }
-                if let Ok(menu) = crate::build_tray_menu(&app, recording, temporary, auto_record) {
+                if let Ok(menu) = crate::build_tray_menu(&handle, recording, temporary, auto_record) {
                     let _ = tray.set_menu(Some(menu));
                 }
                 #[cfg(target_os = "macos")]

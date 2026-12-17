@@ -6,6 +6,7 @@
 //! нетронутыми, а призматический перелив кольца сохраняется для всех 5 акцентов.
 
 use tauri::image::Image;
+#[cfg(not(target_os = "macos"))]
 use tauri::Manager;
 
 const TRAY_IDLE_PNG: &[u8] = include_bytes!("../icons/tray-idle-64.png");
@@ -112,24 +113,25 @@ pub fn tinted_app_icon(aurora: &str) -> Option<Image<'static>> {
 }
 
 /// Применить акцентную иконку приложения к главному окну (Windows/Linux панель задач)
-/// и к иконке приложения в macOS Dock.
+/// и к иконке приложения в macOS Dock. Все обращения к UI-объектам ОС идут строго
+/// через `run_on_main_thread`, чтобы на macOS 26+ никогда не возникал `SIGTRAP`.
 pub fn apply_app_accent_icon(app: &tauri::AppHandle, aurora: &str) {
     let Some(img) = tinted_app_icon(aurora) else {
         return;
     };
-    if let Some(win) = app.get_webview_window(crate::windows::MAIN_LABEL) {
-        let _ = win.set_icon(img.clone());
-    }
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        #[cfg(not(target_os = "macos"))]
+        if let Some(win) = handle.get_webview_window(crate::windows::MAIN_LABEL) {
+            let _ = win.set_icon(img.clone());
+        }
 
-    #[cfg(target_os = "macos")]
-    {
-        let width = img.width();
-        let height = img.height();
-        let rgba = img.rgba().to_vec();
-        let _ = app.run_on_main_thread(move || {
-            set_macos_dock_icon(width, height, &rgba);
-        });
-    }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = &handle;
+            set_macos_dock_icon(img.width(), img.height(), img.rgba());
+        }
+    });
 }
 
 #[cfg(target_os = "macos")]
