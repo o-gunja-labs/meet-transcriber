@@ -17,6 +17,67 @@ const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
 const CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_MAX_RETRIES: u32 = 2;
+const AGY_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+
+static AGY_AUTH_FAILED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn mark_agy_auth_failed() {
+    let cell = AGY_AUTH_FAILED_AT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Instant::now());
+    }
+}
+
+fn clear_agy_auth_failed() {
+    if let Some(cell) = AGY_AUTH_FAILED_AT.get() {
+        if let Ok(mut g) = cell.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn is_agy_auth_on_cooldown() -> bool {
+    let Some(cell) = AGY_AUTH_FAILED_AT.get() else {
+        return false;
+    };
+    cell.lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|ts| ts.elapsed() < AGY_AUTH_COOLDOWN)
+}
+
+/// Проверить, является ли ошибка провайдера ошибкой авторизации/входа.
+/// Используется, чтобы НИКОГДА не спамить интерактивным OAuth-браузером и
+/// останавливать фоновые циклы при отсутствии логина.
+pub fn is_auth_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    [
+        "authentication",
+        "unauthenticated",
+        "unauthorized",
+        "авториз",
+        "требуется вход",
+        "agy login",
+        "agy acp --login",
+        "claude login",
+        "not logged in",
+        "login required",
+        "sign in",
+    ]
+    .iter()
+    .any(|m| lower.contains(m))
+}
+
+fn should_fallback_agy_acp_to_stream_json(err_msg: &str) -> bool {
+    if is_auth_error(err_msg) {
+        return false;
+    }
+    let lower = err_msg.to_ascii_lowercase();
+    lower.contains("unknown command")
+        || lower.contains("unrecognized subcommand")
+        || lower.contains("unknown subcommand")
+        || lower.contains("flag provided but not defined: -acp")
+}
 
 #[derive(Debug, Error)]
 pub enum LlmError {
@@ -570,30 +631,88 @@ where
     FC: FnMut(ConsentPrompt) -> bool,
 {
     let chosen = resolve_provider(cfg)?;
+    let is_auto = {
+        let p = normalize_provider_alias(&cfg.provider);
+        p.is_empty() || p == "auto"
+    };
     let t0 = Instant::now();
     info!(provider = %chosen, model = ?cfg.model, "Запрос к ИИ-провайдеру");
 
+    let mut active_provider = chosen.clone();
     let text = match chosen.as_str() {
-        "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
-        "claude" => run_claude(cfg, req, &mut on_event)?,
-        "codex" => run_codex(cfg, req)?,
+        "agy" => match run_agy(cfg, req, &mut on_event, &mut on_consent) {
+            Ok(t) => {
+                clear_agy_auth_failed();
+                t
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                if is_auth_error(&err_str) {
+                    mark_agy_auth_failed();
+                    if is_auto {
+                        // В режиме «Авто» при неавторизованном agy сразу пробуем следующий доступный провайдер
+                        if let Some(alt) = next_available_provider_after(cfg, "agy") {
+                            warn!(
+                                from = "agy",
+                                to = %alt,
+                                "Antigravity CLI не авторизован — в режиме «Авто» переключаюсь на другой провайдер"
+                            );
+                            active_provider = alt.clone();
+                            run_provider_by_id(&alt, cfg, req, &mut on_event, &mut on_consent)?
+                        } else {
+                            return Err(err);
+                        }
+                    } else {
+                        return Err(err);
+                    }
+                } else {
+                    return Err(err);
+                }
+            }
+        },
+        other => run_provider_by_id(other, cfg, req, &mut on_event, &mut on_consent)?,
+    };
+
+    Ok(LlmResponse {
+        text: text.trim().to_string(),
+        provider: active_provider,
+        model: cfg.model.clone(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+fn run_provider_by_id<FE, FC>(
+    provider_id: &str,
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
+    match provider_id {
+        "agy" => run_agy(cfg, req, on_event, on_consent),
+        "claude" => run_claude(cfg, req, on_event),
+        "codex" => run_codex(cfg, req),
         "openai" => {
             let mut chunk_cb = |d: &str| {
                 on_event(AssistantStreamEvent::TextDelta {
                     delta: d.to_string(),
                 });
             };
-            run_openai(cfg, req, &mut chunk_cb)?
+            run_openai(cfg, req, &mut chunk_cb)
         }
-        _ => return Err(LlmError::NoProviderAvailable),
-    };
+        _ => Err(LlmError::NoProviderAvailable),
+    }
+}
 
-    Ok(LlmResponse {
-        text: text.trim().to_string(),
-        provider: chosen,
-        model: cfg.model.clone(),
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
+fn next_available_provider_after(cfg: &LlmConfig, skip: &str) -> Option<String> {
+    detect_providers(cfg)
+        .into_iter()
+        .find(|p| p.available && p.id != skip)
+        .map(|p| p.id)
 }
 
 pub(crate) fn normalize_provider_alias(raw: &str) -> String {
@@ -609,7 +728,14 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
     if pref != "auto" && !pref.is_empty() {
         return Ok(pref);
     }
-    for p in detect_providers(cfg) {
+    let providers = detect_providers(cfg);
+    // Если agy недавно вернул ошибку авторизации, в режиме auto сначала пробуем другие доступные CLI/API
+    if is_agy_auth_on_cooldown() {
+        if let Some(alt) = providers.iter().find(|p| p.available && p.id != "agy") {
+            return Ok(alt.id.clone());
+        }
+    }
+    for p in providers {
         if p.available {
             return Ok(p.id);
         }
@@ -953,14 +1079,13 @@ where
         Ok(text) => Ok(text),
         Err(acp_err) => {
             let msg = acp_err.to_string();
-            // Ошибки авторизации или таймаута самой генерации возвращаем напрямую
-            if msg.contains("Authentication")
-                || msg.contains("авториз")
-                || msg.contains("таймаут")
-            {
+            // НИКОГДА не откатываемся на интерактивный `stream-json` при ошибке авторизации или
+            // рабочей ошибке ACP: `agy --input-format stream-json` сам запускает системный браузер
+            // с окном Google OAuth, вызывая спам логина во время встречи.
+            if !should_fallback_agy_acp_to_stream_json(&msg) {
                 return Err(acp_err);
             }
-            warn!(error = %msg, "agy acp недоступен, переключаюсь на stream-json");
+            warn!(error = %msg, "agy не поддерживает subcommand acp, переключаюсь на stream-json");
             run_agy_stream_json(&bin, cfg, req)
         }
     }
@@ -1329,7 +1454,7 @@ where
                             if code == -32000 && msg.contains("Authentication") {
                                 return Err(LlmError::Exec {
                                     provider: "agy".into(),
-                                    message: "Требуется вход в Antigravity CLI (выполните `agy login`)."
+                                    message: "Требуется авторизация в Antigravity CLI (выполните `agy acp --login` в терминале или выберите другой ИИ-провайдер в настройках)."
                                         .into(),
                                 });
                             }
@@ -1629,6 +1754,10 @@ fn run_agy_stream_json(
     let prompt = combine_prompt(req);
     let mut cmd = Command::new(bin);
     apply_proxy_env(&mut cmd, cfg);
+    // Не даём неинтерактивному дочернему процессу самовольно открывать системный браузер
+    cmd.env("NO_BROWSER", "1");
+    #[cfg(unix)]
+    cmd.env("BROWSER", "/usr/bin/false");
     cmd.args([
         "--input-format",
         "stream-json",
@@ -2750,6 +2879,21 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         );
         assert!(extract_agy_inline_error("## Главное\nВстреча прошла успешно.").is_none());
         assert!(extract_agy_inline_error("⚠ Важный риск по срокам релиза").is_none());
+    }
+
+    #[test]
+    fn auth_error_never_falls_back_to_interactive_stream_json() {
+        assert!(is_auth_error("Authentication required"));
+        assert!(is_auth_error("Требуется авторизация в Antigravity CLI (выполните `agy acp --login`)"));
+        assert!(is_auth_error("Требуется вход в Antigravity CLI (выполните `agy login`)."));
+        assert!(!is_auth_error("Превышен таймаут ожидания ответа"));
+
+        assert!(!should_fallback_agy_acp_to_stream_json("Authentication required"));
+        assert!(!should_fallback_agy_acp_to_stream_json(
+            "Требуется авторизация в Antigravity CLI (выполните `agy acp --login`)"
+        ));
+        assert!(!should_fallback_agy_acp_to_stream_json("failed to construct executor"));
+        assert!(should_fallback_agy_acp_to_stream_json("Error: unknown command \"acp\" for \"agy\""));
     }
 
     #[test]

@@ -211,6 +211,8 @@ impl RecorderManager {
             let mut consecutive_fails: u32 = 0;
             let mut has_said_in_session = false;
             let mut fail_notified = false;
+            let mut auth_paused = false;
+            let mut last_llm_provider = String::new();
 
             loop {
                 thread::sleep(Duration::from_millis(500));
@@ -221,7 +223,12 @@ impl RecorderManager {
                     continue;
                 }
 
-                // При старте новой записи сбрасываем все локальные таймеры и счётчики сбоев
+                // При старте новой записи или смене ИИ-провайдера в настройках сбрасываем паузу по авторизации
+                let cur_provider = this
+                    .settings
+                    .read()
+                    .map(|s| s.llm.provider.clone())
+                    .unwrap_or_default();
                 let cur_gen = this.session_gen.load(Ordering::Relaxed);
                 if cur_gen != last_gen {
                     last_gen = cur_gen;
@@ -232,9 +239,16 @@ impl RecorderManager {
                     consecutive_fails = 0;
                     has_said_in_session = false;
                     fail_notified = false;
+                    auth_paused = false;
+                    last_llm_provider = cur_provider;
+                } else if cur_provider != last_llm_provider {
+                    last_llm_provider = cur_provider;
+                    auth_paused = false;
+                    consecutive_fails = 0;
+                    fail_notified = false;
                 }
 
-                if this.live_dnd.load(Ordering::Relaxed) {
+                if this.live_dnd.load(Ordering::Relaxed) || auth_paused {
                     continue;
                 }
                 // Если провайдер падает 3 раза подряд, снижаем частоту до 60 с, чтобы не спамить ошибками
@@ -382,7 +396,17 @@ impl RecorderManager {
                                         proactive = is_proactive,
                                         "Ход живого ассистента не удался"
                                     );
-                                    if (!is_proactive || consecutive_fails >= 3) && !fail_notified {
+                                    if meet_llm::is_auth_error(&e) {
+                                        auth_paused = true;
+                                        if !fail_notified {
+                                            fail_notified = true;
+                                            this.push_live_system_note(&format!(
+                                                "Фоновый ассистент приостановлен: {e}"
+                                            ));
+                                        }
+                                    } else if (!is_proactive || consecutive_fails >= 3)
+                                        && !fail_notified
+                                    {
                                         fail_notified = true;
                                         this.push_live_system_note(&format!(
                                             "Живой ассистент не получил ответ от ИИ ({e}). Проверьте провайдера в настройках."
@@ -396,21 +420,32 @@ impl RecorderManager {
 
                 // 2. Спокойное обновление структурированной сводки раз в ~60 с речи (не засоряет чат)
                 let summary_seen = this.live_summary_seen.lock().map(|g| *g).unwrap_or(0);
-                if total_segs >= summary_seen + SUMMARY_MIN_NEW_SEGS
+                if !auth_paused
+                    && total_segs >= summary_seen + SUMMARY_MIN_NEW_SEGS
                     && last_summary_at.elapsed().as_secs_f64() >= SUMMARY_INTERVAL_S
                 {
                     last_summary_at = Instant::now();
                     if let Err(e) = this.refresh_live_summary() {
                         warn!(error = %e, "Фоновое обновление живой сводки не удалось");
+                        if meet_llm::is_auth_error(&e) {
+                            auth_paused = true;
+                            if !fail_notified {
+                                fail_notified = true;
+                                this.push_live_system_note(&format!(
+                                    "Фоновый ассистент и сводка приостановлены: {e}"
+                                ));
+                            }
+                        }
                     }
                 }
 
                 // 3. Автовычёркивание пунктов живой повестки раз в ~35 с при наличии открытых пунктов
-                let has_open_agenda = this
-                    .live_agenda
-                    .lock()
-                    .map(|g| g.iter().any(|a| !a.done))
-                    .unwrap_or(false);
+                let has_open_agenda = !auth_paused
+                    && this
+                        .live_agenda
+                        .lock()
+                        .map(|g| g.iter().any(|a| !a.done))
+                        .unwrap_or(false);
                 if has_open_agenda {
                     let agenda_seen = this.live_agenda_seen.lock().map(|g| *g).unwrap_or(0);
                     if total_segs >= agenda_seen + AGENDA_MIN_NEW_SEGS
@@ -419,6 +454,9 @@ impl RecorderManager {
                         last_agenda_at = Instant::now();
                         if let Err(e) = this.refresh_live_agenda() {
                             warn!(error = %e, "Фоновая проверка живой повестки не удалась");
+                            if meet_llm::is_auth_error(&e) {
+                                auth_paused = true;
+                            }
                         }
                     }
                 }
