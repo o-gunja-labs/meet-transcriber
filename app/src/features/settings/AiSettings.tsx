@@ -322,7 +322,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Глубина анализа</span>
-                <InfoTip text="Управляет уровнем рассуждений в Antigravity (agy) и моделях с поддержкой effort. Чем выше уровень, тем подробнее разбор, но ответ занимает больше времени." />
+                <InfoTip text="Управляет уровнем рассуждений у агентов и моделей с поддержкой effort (Antigravity, Claude Code, Codex). Чем выше уровень, тем подробнее разбор, но ответ занимает больше времени." />
               </div>
               <div className="text-[11px] text-muted">
                 Баланс между скоростью и подробностью
@@ -524,7 +524,7 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Самостоятельность ассистента</span>
-                <InfoTip text="«Только чтение» — только ответы и поиск; «С подтверждением» — чтение, скиллы и MCP на чтение свободны, в Antigravity CLI запись и команды спрашивают карточкой, в остальных CLI отключены; «Авто» — полный доступ к инструментам." />
+                <InfoTip text="«Только чтение» — только ответы и поиск; «С подтверждением» — чтение, скиллы и MCP на чтение свободны, а запись файлов и запуск команд запрашивают подтверждение карточкой в чате (Antigravity, Claude Code, Codex); «Авто» — чтение, запись и команды без запроса, удаление спрашивает карточкой." />
               </div>
               <div className="text-[11px] text-muted">
                 Какие действия ассистент может делать без запроса

@@ -767,7 +767,7 @@ pub fn test_provider_connection(
                 allow_mcp: false,
                 ..Default::default()
             };
-            match run_claude(cfg, &req, &mut |_| {}) {
+            match run_claude(cfg, &req, &mut |_| {}, &mut |_| false) {
                 Ok(_) => ProviderCheckResult {
                     provider: prov,
                     ok: true,
@@ -793,7 +793,7 @@ pub fn test_provider_connection(
                 allow_mcp: false,
                 ..Default::default()
             };
-            match run_codex(cfg, &req, &mut |_| {}) {
+            match run_codex(cfg, &req, &mut |_| {}, &mut |_| false) {
                 Ok(_) => ProviderCheckResult {
                     provider: prov,
                     ok: true,
@@ -1115,8 +1115,8 @@ where
 
     let text = match chosen.as_str() {
         "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
-        "claude" => run_claude(cfg, req, &mut on_event)?,
-        "codex" => run_codex(cfg, req, &mut on_event)?,
+        "claude" => run_claude(cfg, req, &mut on_event, &mut on_consent)?,
+        "codex" => run_codex(cfg, req, &mut on_event, &mut on_consent)?,
         "openai" => {
             let mut chunk_cb = |d: &str| {
                 on_event(AssistantStreamEvent::TextDelta {
@@ -2311,17 +2311,169 @@ fn parse_agy_stream_json(raw: &str) -> Result<String, LlmError> {
     })
 }
 
-fn run_claude<FE>(cfg: &LlmConfig, req: &LlmRequest, on_event: &mut FE) -> Result<String, LlmError>
+/// Определить, является ли вызов инструмента изменяющим (`write`/`exec`) или удаляющим (`delete`).
+/// Единая классификация для всех CLI-агентов (Antigravity, Claude Code, Codex).
+fn classify_tool_action(tool_name: &str, detail: &str) -> (bool, bool) {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    let d = detail.trim().to_ascii_lowercase();
+    let is_delete = tool.contains("delete")
+        || tool.contains("remove")
+        || d.contains("rm ")
+        || d.starts_with("rm\t")
+        || d.contains("rmdir ")
+        || d.contains("del ")
+        || d.contains("remove-item")
+        || d.contains("unlink ");
+    let is_write_or_exec = is_delete
+        || matches!(
+            tool.as_str(),
+            "bash"
+                | "edit"
+                | "write"
+                | "notebookedit"
+                | "multiedit"
+                | "execute"
+                | "command_execution"
+                | "file_change"
+                | "apply_patch"
+        )
+        || tool.contains("write")
+        || tool.contains("edit")
+        || tool.contains("exec")
+        || tool.contains("shell")
+        || tool.contains("bash");
+    (is_write_or_exec, is_delete)
+}
+
+/// Единое решение `ConsentGate` для любого CLI-агента (`agy`, `claude`, `codex`):
+/// - закрытые пути (`kb_exclude`) запрещены всегда;
+/// - `Yolo`: всё разрешено (кроме `kb_exclude`);
+/// - `Auto`: чтение, запись и команды разрешены; удаление спрашивает карточкой;
+/// - `Confirm`: чтение и поиск свободны; запись и команды спрашивают карточкой;
+/// - `Readonly`: разрешено только чтение.
+#[allow(clippy::too_many_arguments)]
+fn decide_tool_consent<FC>(
+    autonomy_mode: crate::consent::AutonomyMode,
+    kb_exclude: &[String],
+    tool_name: &str,
+    target: &str,
+    detail: &str,
+    raw_params_lower: &str,
+    on_consent: &mut FC,
+) -> bool
+where
+    FC: FnMut(ConsentPrompt) -> bool,
+{
+    let touches_excluded = kb_exclude.iter().any(|ex| {
+        let norm = ex.trim().to_lowercase();
+        !norm.is_empty() && raw_params_lower.contains(&norm)
+    });
+    if touches_excluded {
+        return false;
+    }
+    let (is_write_or_exec, is_delete) = classify_tool_action(tool_name, detail);
+    match autonomy_mode {
+        crate::consent::AutonomyMode::Yolo => true,
+        crate::consent::AutonomyMode::Auto => {
+            if !is_delete {
+                true
+            } else {
+                on_consent(ConsentPrompt {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    tool: if tool_name.is_empty() {
+                        "delete".into()
+                    } else {
+                        tool_name.to_string()
+                    },
+                    target: if target.is_empty() {
+                        "Удаление".into()
+                    } else {
+                        target.to_string()
+                    },
+                    detail: detail.to_string(),
+                })
+            }
+        }
+        crate::consent::AutonomyMode::Confirm => {
+            if !is_write_or_exec {
+                true
+            } else {
+                on_consent(ConsentPrompt {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    tool: if tool_name.is_empty() {
+                        "action".into()
+                    } else {
+                        tool_name.to_string()
+                    },
+                    target: if target.is_empty() {
+                        "Действие инструмента".into()
+                    } else {
+                        target.to_string()
+                    },
+                    detail: detail.to_string(),
+                })
+            }
+        }
+        crate::consent::AutonomyMode::Readonly => !is_write_or_exec,
+    }
+}
+
+fn run_claude<FE, FC>(
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
 where
     FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
 {
     let bin = find_binary("claude").ok_or_else(|| LlmError::Exec {
         provider: "claude".into(),
         message: "Бинарник claude не найден в PATH".into(),
     })?;
-    let mut cmd = command_for_cli_binary(&bin);
-    apply_proxy_env(&mut cmd, cfg);
     let use_stream = req.allow_mcp && !req.json_only;
+    let autonomy = crate::consent::AutonomyMode::parse(&req.autonomy);
+    let wants_interactive_consent = use_stream
+        && matches!(
+            autonomy,
+            crate::consent::AutonomyMode::Confirm | crate::consent::AutonomyMode::Auto
+        );
+
+    if wants_interactive_consent {
+        let cmd = build_claude_command(&bin, cfg, req, true, true);
+        match run_claude_interactive_consent(cmd, req, autonomy, on_event, on_consent) {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                let unsupported_flag = lower.contains("unknown option")
+                    || lower.contains("unrecognized option")
+                    || lower.contains("permission-prompt-tool");
+                if !unsupported_flag {
+                    return Err(err);
+                }
+                warn!(error = %err, "Версия claude не поддерживает --permission-prompt-tool stdio, откатываюсь на stream-json");
+            }
+        }
+    }
+
+    let cmd = build_claude_command(&bin, cfg, req, use_stream, false);
+    if use_stream {
+        run_claude_stream_json(cmd, req.prompt.trim(), on_event)
+    } else {
+        run_cli_with_stdin("claude", cmd, req.prompt.trim())
+    }
+}
+
+fn build_claude_command(
+    bin: &std::path::Path,
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    use_stream: bool,
+    interactive_consent: bool,
+) -> Command {
+    let mut cmd = command_for_cli_binary(bin);
+    apply_proxy_env(&mut cmd, cfg);
     if use_stream {
         cmd.args([
             "-p",
@@ -2331,6 +2483,9 @@ where
             "--include-partial-messages",
             "--no-session-persistence",
         ]);
+        if interactive_consent {
+            cmd.args(["--input-format", "stream-json", "--permission-prompt-tool", "stdio"]);
+        }
     } else {
         cmd.args(["-p", "--output-format", "text", "--no-session-persistence"]);
     }
@@ -2364,11 +2519,9 @@ where
                 cmd.arg("--dangerously-skip-permissions");
             }
             crate::consent::AutonomyMode::Auto => {
-                // `acceptEdits` работает на всех версиях и тарифах Claude Code (в отличие от `--permission-mode auto`)
                 cmd.args(["--permission-mode", "acceptEdits"]);
             }
             crate::consent::AutonomyMode::Readonly => {
-                // В неинтерактивном `-p` режиме `dontAsk` исключает зависание на запросах подтверждения
                 cmd.args([
                     "--permission-mode",
                     "dontAsk",
@@ -2377,12 +2530,18 @@ where
                 ]);
             }
             crate::consent::AutonomyMode::Confirm => {
-                cmd.args([
-                    "--permission-mode",
-                    "dontAsk",
-                    "--disallowedTools",
-                    "Bash,Edit,Write,NotebookEdit",
-                ]);
+                if interactive_consent {
+                    // В двунаправленном режиме `default` шлёт `control_request(can_use_tool)`
+                    // в Meet, где пользователю показывается интерактивная карточка `ConsentGate`.
+                    cmd.args(["--permission-mode", "default"]);
+                } else {
+                    cmd.args([
+                        "--permission-mode",
+                        "dontAsk",
+                        "--disallowedTools",
+                        "Bash,Edit,Write,NotebookEdit",
+                    ]);
+                }
             }
         }
     } else {
@@ -2412,11 +2571,210 @@ where
             cmd.args(["--effort", &eff]);
         }
     }
-    if use_stream {
-        run_claude_stream_json(cmd, req.prompt.trim(), on_event)
-    } else {
-        run_cli_with_stdin("claude", cmd, req.prompt.trim())
+    cmd
+}
+
+/// Двунаправленный `claude --input-format stream-json --output-format stream-json --permission-prompt-tool stdio`:
+/// стримит текст и `tool_use`/`tool_result`, а на каждый `control_request (can_use_tool)`
+/// показывает карточку `ConsentGate` и отправляет `control_response` в stdin.
+fn run_claude_interactive_consent<FE, FC>(
+    mut cmd: Command,
+    req: &LlmRequest,
+    autonomy: crate::consent::AutonomyMode,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
     }
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "claude".into(),
+                message: e.to_string(),
+            })?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or_else(|| LlmError::Exec {
+        provider: "claude".into(),
+        message: "Не удалось открыть stdin claude".into(),
+    })?;
+    let stdout = child.0.stdout.take().ok_or_else(|| LlmError::Exec {
+        provider: "claude".into(),
+        message: "Не удалось открыть stdout claude".into(),
+    })?;
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    // Отправляем пользовательский промпт в формате stream-json и держим stdin открытым для control_response
+    let user_msg = serde_json::json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": req.prompt.trim(),
+        }
+    });
+    send_acp_rpc(&mut stdin, &user_msg).map_err(|_| LlmError::Exec {
+        provider: "claude".into(),
+        message: "Не удалось передать запрос в claude stream-json".into(),
+    })?;
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let mut streamed = String::new();
+    let mut final_result: Option<String> = None;
+    let mut error_msg: Option<String> = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(LlmError::Exec {
+                provider: "claude".into(),
+                message: format!("Превышен таймаут ожидания ответа CLI ({} с)", CLI_TIMEOUT.as_secs()),
+            });
+        }
+        let wait = (deadline - now).min(Duration::from_secs(2));
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    if val.get("type").and_then(|v| v.as_str()) == Some("control_request") {
+                        let req_id = val
+                            .get("request_id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let sub = val
+                            .pointer("/request/subtype")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if sub == "can_use_tool" && !req_id.is_empty() {
+                            let tool_name = val
+                                .pointer("/request/tool_name")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Инструмент");
+                            let input_val = val
+                                .pointer("/request/input")
+                                .cloned()
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            let detail = summarize_json_input(&input_val);
+                            let raw_lower = input_val.to_string().to_lowercase();
+                            let permitted = decide_tool_consent(
+                                autonomy,
+                                &req.kb_exclude,
+                                tool_name,
+                                tool_name,
+                                &detail,
+                                &raw_lower,
+                                on_consent,
+                            );
+                            let decision = if permitted {
+                                serde_json::json!({
+                                    "behavior": "allow",
+                                    "updatedInput": input_val,
+                                })
+                            } else {
+                                serde_json::json!({
+                                    "behavior": "deny",
+                                    "message": "Пользователь отклонил действие в Meet.",
+                                })
+                            };
+                            let reply = serde_json::json!({
+                                "type": "control_response",
+                                "response": {
+                                    "subtype": "success",
+                                    "request_id": req_id,
+                                    "response": decision,
+                                }
+                            });
+                            let _ = send_acp_rpc(&mut stdin, &reply);
+                            continue;
+                        }
+                    }
+                }
+
+                let (events, res, err) = parse_claude_stream_events(&line);
+                for ev in events {
+                    if let AssistantStreamEvent::TextDelta { ref delta } = ev {
+                        streamed.push_str(delta);
+                    }
+                    on_event(ev);
+                }
+                if let Some(r) = res {
+                    final_result = Some(r);
+                    break;
+                }
+                if let Some(e) = err {
+                    error_msg = Some(e);
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(stdin);
+    let status = child.0.wait().map_err(|e| LlmError::Exec {
+        provider: "claude".into(),
+        message: e.to_string(),
+    })?;
+    let stderr = stderr_handle
+        .take()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(err) = error_msg {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: err,
+        });
+    }
+    if !status.success() && final_result.is_none() && streamed.is_empty() {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: if stderr.is_empty() {
+                format!("Код выхода {status}")
+            } else {
+                stderr
+            },
+        });
+    }
+    let out = final_result
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(streamed);
+    if out.trim().is_empty() {
+        return Err(LlmError::Exec {
+            provider: "claude".into(),
+            message: if stderr.is_empty() {
+                "Пустой ответ от claude".into()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(out)
 }
 
 /// Извлечь события (`TextDelta`, `ToolUse`, `ToolResult`), финальный результат или ошибку
@@ -2659,14 +3017,45 @@ where
     Ok(out)
 }
 
-fn run_codex<FE>(cfg: &LlmConfig, req: &LlmRequest, on_event: &mut FE) -> Result<String, LlmError>
+fn run_codex<FE, FC>(
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
 where
     FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
 {
     let bin = find_binary("codex").ok_or_else(|| LlmError::Exec {
         provider: "codex".into(),
         message: "Бинарник codex не найден в PATH".into(),
     })?;
+    let autonomy = crate::consent::AutonomyMode::parse(&req.autonomy);
+    let wants_interactive_consent = req.allow_mcp
+        && !req.json_only
+        && matches!(
+            autonomy,
+            crate::consent::AutonomyMode::Confirm | crate::consent::AutonomyMode::Auto
+        );
+
+    if wants_interactive_consent {
+        match run_codex_app_server(&bin, cfg, req, autonomy, on_event, on_consent) {
+            Ok(out) => return Ok(out),
+            Err(err) => {
+                let lower = err.to_string().to_ascii_lowercase();
+                let unsupported = lower.contains("unknown subcommand")
+                    || lower.contains("unrecognized subcommand")
+                    || lower.contains("unknown command")
+                    || lower.contains("app-server");
+                if !unsupported {
+                    return Err(err);
+                }
+                warn!(error = %err, "Версия codex не поддерживает app-server, откатываюсь на codex exec --json");
+            }
+        }
+    }
+
     let mut cmd = command_for_cli_binary(&bin);
     apply_proxy_env(&mut cmd, cfg);
     cmd.args(["exec", "--skip-git-repo-check", "--json"]);
@@ -2679,7 +3068,7 @@ where
                 cmd.args(["--add-dir", &dir.to_string_lossy()]);
             }
         }
-        match crate::consent::AutonomyMode::parse(&req.autonomy) {
+        match autonomy {
             crate::consent::AutonomyMode::Yolo => {
                 cmd.arg("--dangerously-bypass-approvals-and-sandbox");
             }
@@ -2710,6 +3099,448 @@ where
     }
     cmd.arg("-");
     run_codex_stream_json(cmd, &combine_prompt(req), on_event)
+}
+
+/// Двунаправленный `codex app-server` (JSON-RPC 2.0 over stdio):
+/// стримит текст (`item/agentMessage/delta`), события инструментов и показывает интерактивные
+/// карточки подтверждения `ConsentGate` на `item/commandExecution/requestApproval` и
+/// `item/fileChange/requestApproval`.
+fn run_codex_app_server<FE, FC>(
+    bin: &std::path::Path,
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    autonomy: crate::consent::AutonomyMode,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
+    let mut cmd = command_for_cli_binary(bin);
+    apply_proxy_env(&mut cmd, cfg);
+    cmd.arg("app-server");
+    if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
+        cmd.current_dir(cwd);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    run_codex_app_server_cmd(cmd, cfg, req, autonomy, on_event, on_consent)
+}
+
+fn run_codex_app_server_cmd<FE, FC>(
+    mut cmd: Command,
+    cfg: &LlmConfig,
+    req: &LlmRequest,
+    autonomy: crate::consent::AutonomyMode,
+    on_event: &mut FE,
+    on_consent: &mut FC,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+    FC: FnMut(ConsentPrompt) -> bool,
+{
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "codex".into(),
+                message: e.to_string(),
+            })?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or_else(|| LlmError::Exec {
+        provider: "codex".into(),
+        message: "Не удалось открыть stdin codex app-server".into(),
+    })?;
+    let stdout = child.0.stdout.take().ok_or_else(|| LlmError::Exec {
+        provider: "codex".into(),
+        message: "Не удалось открыть stdout codex app-server".into(),
+    })?;
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let mut full_text = String::new();
+    let mut turn_done = false;
+    let mut turn_err: Option<String> = None;
+
+    let handle_notification_or_request = |val: &serde_json::Value,
+                                              stdin_ref: &mut std::process::ChildStdin,
+                                              text_acc: &mut String,
+                                              done_flag: &mut bool,
+                                              err_slot: &mut Option<String>,
+                                              ev_cb: &mut FE,
+                                              consent_cb: &mut FC| {
+        let method = val.get("method").and_then(|v| v.as_str()).unwrap_or("");
+        let params = val.get("params");
+
+        // Server-initiated approval request (с `id` и `method` вида `*/requestApproval`)
+        if let Some(req_id) = val.get("id") {
+            if method.contains("requestApproval") {
+                let tool_name = if method.contains("commandExecution") {
+                    "Bash"
+                } else if method.contains("fileChange") {
+                    "Edit"
+                } else {
+                    "action"
+                };
+                let detail = params
+                    .and_then(|p| {
+                        p.get("command")
+                            .or_else(|| p.get("path"))
+                            .or_else(|| p.get("reason"))
+                    })
+                    .map(summarize_json_input)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| {
+                        params
+                            .map(summarize_json_input)
+                            .unwrap_or_default()
+                    });
+                let target = if tool_name == "Bash" {
+                    "Запуск команды (Codex)"
+                } else if tool_name == "Edit" {
+                    "Изменение файла (Codex)"
+                } else {
+                    "Действие инструмента (Codex)"
+                };
+                let raw_lower = params
+                    .map(|p| p.to_string().to_lowercase())
+                    .unwrap_or_default();
+                let permitted = decide_tool_consent(
+                    autonomy,
+                    &req.kb_exclude,
+                    tool_name,
+                    target,
+                    &detail,
+                    &raw_lower,
+                    consent_cb,
+                );
+                let decision = if permitted { "accept" } else { "decline" };
+                let _ = send_acp_rpc(
+                    stdin_ref,
+                    &serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": { "decision": decision }
+                    }),
+                );
+                return;
+            }
+        }
+
+        match method {
+            "item/agentMessage/delta" => {
+                if let Some(delta) = params
+                    .and_then(|p| p.get("delta"))
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    text_acc.push_str(delta);
+                    ev_cb(AssistantStreamEvent::TextDelta {
+                        delta: delta.to_string(),
+                    });
+                }
+            }
+            "item/started" => {
+                if let Some(item) = params.and_then(|p| p.get("item")) {
+                    let (events, _, _) = parse_codex_json_events(
+                        &serde_json::json!({ "type": "item.started", "item": item }).to_string(),
+                    );
+                    for ev in events {
+                        ev_cb(ev);
+                    }
+                }
+            }
+            "item/completed" => {
+                if let Some(item) = params.and_then(|p| p.get("item")) {
+                    let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if item_type == "agent_message" || item_type == "agentMessage" {
+                        if text_acc.is_empty() {
+                            if let Some(t) = item
+                                .get("text")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                            {
+                                text_acc.push_str(t);
+                                ev_cb(AssistantStreamEvent::TextDelta {
+                                    delta: t.to_string(),
+                                });
+                            }
+                        }
+                    } else {
+                        let (events, _, _) = parse_codex_json_events(
+                            &serde_json::json!({ "type": "item.completed", "item": item })
+                                .to_string(),
+                        );
+                        for ev in events {
+                            ev_cb(ev);
+                        }
+                    }
+                }
+            }
+            "turn/completed" => {
+                let status = params
+                    .and_then(|p| p.get("status").or_else(|| p.pointer("/turn/status")))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("completed");
+                if status == "failed" {
+                    let msg = params
+                        .and_then(|p| p.pointer("/error/message").or_else(|| p.pointer("/turn/error/message")))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Ошибка выполнения хода codex app-server")
+                        .to_string();
+                    *err_slot = Some(msg);
+                }
+                *done_flag = true;
+            }
+            "error" => {
+                if let Some(msg) = params
+                    .and_then(|p| p.get("message").or_else(|| p.pointer("/error/message")))
+                    .and_then(|v| v.as_str())
+                {
+                    *err_slot = Some(msg.to_string());
+                    *done_flag = true;
+                }
+            }
+            _ => {}
+        }
+    };
+
+    let mut wait_rpc_id = |target_id: u64,
+                           stdin_ref: &mut std::process::ChildStdin,
+                           text_acc: &mut String,
+                           done_flag: &mut bool,
+                           err_slot: &mut Option<String>,
+                           ev_cb: &mut FE,
+                           consent_cb: &mut FC|
+     -> Result<serde_json::Value, LlmError> {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LlmError::Exec {
+                    provider: "codex".into(),
+                    message: format!("Превышен таймаут ожидания ответа CLI ({} с)", CLI_TIMEOUT.as_secs()),
+                });
+            }
+            match rx.recv_timeout((deadline - now).min(Duration::from_secs(2))) {
+                Ok(line) => {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(target_id)
+                        && val.get("method").is_none()
+                    {
+                        if let Some(err) = val.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("Ошибка codex app-server");
+                            return Err(LlmError::Exec {
+                                provider: "codex".into(),
+                                message: msg.to_string(),
+                            });
+                        }
+                        return Ok(val);
+                    }
+                    handle_notification_or_request(
+                        &val, stdin_ref, text_acc, done_flag, err_slot, ev_cb, consent_cb,
+                    );
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let stderr = stderr_handle
+                        .take()
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    return Err(LlmError::Exec {
+                        provider: "codex".into(),
+                        message: if stderr.is_empty() {
+                            "Процесс codex app-server завершился раньше ответа".into()
+                        } else {
+                            stderr
+                        },
+                    });
+                }
+            }
+        }
+    };
+
+    // 1. initialize + initialized
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "clientInfo": { "name": "meet", "title": "Meet", "version": "1.0.0" },
+                "capabilities": { "experimentalApi": true }
+            }
+        }),
+    )?;
+    wait_rpc_id(
+        1,
+        &mut stdin,
+        &mut full_text,
+        &mut turn_done,
+        &mut turn_err,
+        on_event,
+        on_consent,
+    )?;
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+    )?;
+
+    // 2. thread/start
+    let mut thread_params = serde_json::Map::new();
+    if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        thread_params.insert("model".into(), serde_json::json!(m));
+    }
+    if !req.system.trim().is_empty() {
+        thread_params.insert("developerInstructions".into(), serde_json::json!(req.system.trim()));
+    }
+    if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
+        thread_params.insert("cwd".into(), serde_json::json!(cwd.to_string_lossy()));
+    }
+    thread_params.insert("approvalPolicy".into(), serde_json::json!("on-request"));
+    thread_params.insert("sandbox".into(), serde_json::json!("workspace-write"));
+
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "thread/start",
+            "params": thread_params
+        }),
+    )?;
+    let thread_resp = wait_rpc_id(
+        2,
+        &mut stdin,
+        &mut full_text,
+        &mut turn_done,
+        &mut turn_err,
+        on_event,
+        on_consent,
+    )?;
+    let thread_id = thread_resp
+        .pointer("/result/thread/id")
+        .or_else(|| thread_resp.pointer("/result/threadId"))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| LlmError::Exec {
+            provider: "codex".into(),
+            message: "codex app-server не вернул threadId".into(),
+        })?
+        .to_string();
+
+    // 3. turn/start
+    let mut turn_params = serde_json::json!({
+        "threadId": thread_id,
+        "input": [{ "type": "text", "text": req.prompt.trim() }],
+    });
+    if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_e = match e.to_ascii_lowercase().as_str() {
+            "low" | "medium" | "high" | "xhigh" => Some(e.to_ascii_lowercase()),
+            "max" => Some("xhigh".to_string()),
+            _ => None,
+        };
+        if let Some(eff) = norm_e {
+            turn_params["effort"] = serde_json::json!(eff);
+        }
+    }
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "turn/start",
+            "params": turn_params
+        }),
+    )?;
+    wait_rpc_id(
+        3,
+        &mut stdin,
+        &mut full_text,
+        &mut turn_done,
+        &mut turn_err,
+        on_event,
+        on_consent,
+    )?;
+
+    // 4. Ждём turn/completed, обрабатывая стриминг и карточки подтверждения
+    while !turn_done {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(LlmError::Exec {
+                provider: "codex".into(),
+                message: format!("Превышен таймаут ожидания ответа CLI ({} с)", CLI_TIMEOUT.as_secs()),
+            });
+        }
+        match rx.recv_timeout((deadline - now).min(Duration::from_secs(2))) {
+            Ok(line) => {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    handle_notification_or_request(
+                        &val,
+                        &mut stdin,
+                        &mut full_text,
+                        &mut turn_done,
+                        &mut turn_err,
+                        on_event,
+                        on_consent,
+                    );
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    drop(stdin);
+    drop(child);
+    let stderr = stderr_handle
+        .take()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(err) = turn_err {
+        return Err(LlmError::Exec {
+            provider: "codex".into(),
+            message: err,
+        });
+    }
+    if full_text.trim().is_empty() {
+        return Err(LlmError::Exec {
+            provider: "codex".into(),
+            message: if stderr.is_empty() {
+                "Пустой ответ от codex app-server".into()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(full_text)
 }
 
 /// Извлечь события (`TextDelta`, `ToolUse`, `ToolResult`), финальный текст или ошибку
@@ -3936,6 +4767,137 @@ printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message"
             run_codex_stream_json(cmd_codex, "Тест", &mut |ev| codex_events.push(ev)).unwrap();
         assert_eq!(codex_out, "Привет от Codex");
         assert_eq!(codex_events.len(), 3);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_cli_validates_interactive_consent_cards_for_claude_and_codex() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+
+        // 1. Mock Claude с двунаправленным control_request (can_use_tool) -> control_response
+        let claude_consent = tmp.path().join("mock-claude-consent");
+        std::fs::write(
+            &claude_consent,
+            r#"#!/usr/bin/env python3
+import sys, json
+user_line = sys.stdin.readline()
+assert '"type": "user"' in user_line or '"type":"user"' in user_line
+# Шлём запрос разрешения на Bash
+print(json.dumps({
+    "type": "control_request",
+    "request_id": "perm_42",
+    "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo hi"}}
+}), flush=True)
+resp = json.loads(sys.stdin.readline())
+assert resp["type"] == "control_response"
+assert resp["response"]["request_id"] == "perm_42"
+behavior = resp["response"]["response"]["behavior"]
+print(json.dumps({"type": "result", "is_error": False, "result": f"decision={behavior}"}), flush=True)
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_consent, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let req = LlmRequest {
+            prompt: "Выполни команду".into(),
+            allow_mcp: true,
+            autonomy: "confirm".into(),
+            ..Default::default()
+        };
+        let mut prompted_tools = Vec::new();
+        let out_allow = run_claude_interactive_consent(
+            command_for_cli_binary(&claude_consent),
+            &req,
+            crate::consent::AutonomyMode::Confirm,
+            &mut |_| {},
+            &mut |p| {
+                prompted_tools.push((p.tool, p.detail));
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(out_allow, "decision=allow");
+        assert_eq!(prompted_tools, vec![("Bash".into(), "echo hi".into())]);
+
+        let out_deny = run_claude_interactive_consent(
+            command_for_cli_binary(&claude_consent),
+            &req,
+            crate::consent::AutonomyMode::Confirm,
+            &mut |_| {},
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(out_deny, "decision=deny");
+
+        // 2. Mock Codex app-server с server-initiated item/commandExecution/requestApproval
+        let codex_app = tmp.path().join("mock-codex-app");
+        std::fs::write(
+            &codex_app,
+            r#"#!/usr/bin/env python3
+import sys, json
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"serverInfo": {"name": "codex"}}}), flush=True)
+    elif m == "thread/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "th_1"}}}), flush=True)
+    elif m == "turn/start":
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "tu_1"}}}), flush=True)
+        print(json.dumps({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "item/commandExecution/requestApproval",
+            "params": {"approvalId": "ap_1", "command": "mkdir test_dir"}
+        }), flush=True)
+        ans = json.loads(sys.stdin.readline())
+        assert ans["id"] == 99
+        dec = ans["result"]["decision"]
+        print(json.dumps({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": f"codex={dec}"}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "turn/completed", "params": {"status": "completed"}}), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_app, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = LlmConfig {
+            provider: "codex".into(),
+            model: Some("gpt-5.4".into()),
+            effort: Some("medium".into()),
+            openai_base_url: None,
+            openai_api_key: None,
+            proxy: Some("none".into()),
+        };
+        let mut codex_prompts = Vec::new();
+        let codex_allow = run_codex_app_server_cmd(
+            command_for_cli_binary(&codex_app),
+            &cfg,
+            &req,
+            crate::consent::AutonomyMode::Confirm,
+            &mut |_| {},
+            &mut |p| {
+                codex_prompts.push((p.tool, p.detail));
+                true
+            },
+        )
+        .unwrap();
+        assert_eq!(codex_allow, "codex=accept");
+        assert_eq!(codex_prompts, vec![("Bash".into(), "mkdir test_dir".into())]);
+
+        let codex_deny = run_codex_app_server_cmd(
+            command_for_cli_binary(&codex_app),
+            &cfg,
+            &req,
+            crate::consent::AutonomyMode::Confirm,
+            &mut |_| {},
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(codex_deny, "codex=decline");
     }
 
     #[test]
