@@ -418,15 +418,15 @@ fn sanitize_pty_env(
             cmd.env("MEET_API_TOKEN_FILE", token_file.to_string_lossy().as_ref());
         }
     }
-    if let Some(proxy) = settings
-        .llm
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        cmd.env("HTTP_PROXY", proxy);
-        cmd.env("HTTPS_PROXY", proxy);
+    if let Some(proxy) = meet_llm::resolve_proxy_url(settings.llm.proxy.as_deref()) {
+        cmd.env("HTTP_PROXY", &proxy);
+        cmd.env("HTTPS_PROXY", &proxy);
+        cmd.env("http_proxy", &proxy);
+        cmd.env("https_proxy", &proxy);
+        if proxy.to_ascii_lowercase().starts_with("socks") {
+            cmd.env("ALL_PROXY", &proxy);
+            cmd.env("all_proxy", &proxy);
+        }
     }
 }
 

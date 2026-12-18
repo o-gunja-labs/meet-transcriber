@@ -90,33 +90,147 @@ impl From<&LlmSettings> for LlmConfig {
     }
 }
 
-/// Разрешить URL прокси: явная настройка `llm.proxy` -> переменные окружения -> системный прокси ОС.
-fn resolve_proxy(cfg: &LlmConfig) -> Option<String> {
-    if let Some(p) = cfg
-        .proxy
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(p.to_string());
-    }
-    if std::env::var("HTTPS_PROXY").is_ok()
-        || std::env::var("https_proxy").is_ok()
-        || std::env::var("ALL_PROXY").is_ok()
-    {
+/// Добавить схему к URL прокси (`http://` по умолчанию), если она не указана.
+/// Claude Code и современные HTTP-клиенты отвергают `127.0.0.1:1082` без схемы.
+fn normalize_proxy_url(raw: &str, default_scheme: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return None;
+    }
+    if trimmed.contains("://") {
+        Some(trimmed.to_string())
+    } else {
+        Some(format!("{default_scheme}://{trimmed}"))
+    }
+}
+
+fn format_host_port_proxy(host: &str, port: &str, default_scheme: &str) -> Option<String> {
+    let h = host.trim();
+    if h.is_empty() {
+        return None;
+    }
+    let p = port.trim();
+    if h.contains("://") {
+        if !p.is_empty() && !h.rsplit_once("://").is_some_and(|(_, rest)| rest.contains(':')) {
+            Some(format!("{h}:{p}"))
+        } else {
+            Some(h.to_string())
+        }
+    } else if p.is_empty() {
+        Some(format!("{default_scheme}://{h}"))
+    } else {
+        Some(format!("{default_scheme}://{h}:{p}"))
+    }
+}
+
+/// Разрешить итоговый URL прокси с обязательной схемой (`http://` или `socks5://`).
+/// Поддерживает:
+/// - `None` / `""` / `"system"` / `"auto"` — системный прокси ОС (или нормализованный env);
+/// - `"off"` / `"none"` / `"direct"` — без прокси (`None`);
+/// - явный адрес (`"127.0.0.1:1082"`, `"http://..."`, `"socks5://..."`) — всегда нормализуется со схемой.
+pub fn resolve_proxy_url(proxy_setting: Option<&str>) -> Option<String> {
+    let explicit = proxy_setting.map(str::trim).filter(|s| !s.is_empty());
+    match explicit {
+        Some(v)
+            if v.eq_ignore_ascii_case("off")
+                || v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("direct") =>
+        {
+            return None;
+        }
+        Some(v) if !v.eq_ignore_ascii_case("system") && !v.eq_ignore_ascii_case("auto") => {
+            return normalize_proxy_url(v, "http");
+        }
+        _ => {}
+    }
+
+    // Проверяем уже заданный прокси в окружении (нормализуя, если там нет схемы)
+    for var in ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"] {
+        if let Ok(val) = std::env::var(var) {
+            if let Some(norm) = normalize_proxy_url(&val, "http") {
+                return Some(norm);
+            }
+        }
     }
     detect_system_proxy()
 }
 
-/// Пробросить `llm.proxy` (или системный прокси, если env пустой) в дочерние CLI-провайдеры.
+/// Разрешить URL прокси для `LlmConfig`.
+fn resolve_proxy(cfg: &LlmConfig) -> Option<String> {
+    resolve_proxy_url(cfg.proxy.as_deref())
+}
+
+/// Пробросить `llm.proxy` (или системный прокси со схемой) в дочерние CLI-провайдеры.
 fn apply_proxy_env(cmd: &mut Command, cfg: &LlmConfig) {
+    if let Some(raw) = cfg.proxy.as_deref().map(str::trim) {
+        if raw.eq_ignore_ascii_case("off")
+            || raw.eq_ignore_ascii_case("none")
+            || raw.eq_ignore_ascii_case("direct")
+        {
+            for k in [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "ALL_PROXY",
+                "all_proxy",
+            ] {
+                cmd.env_remove(k);
+            }
+            return;
+        }
+    }
     if let Some(p) = resolve_proxy(cfg) {
         cmd.env("HTTPS_PROXY", &p)
             .env("HTTP_PROXY", &p)
             .env("https_proxy", &p)
             .env("http_proxy", &p);
+        if p.to_ascii_lowercase().starts_with("socks") {
+            cmd.env("ALL_PROXY", &p).env("all_proxy", &p);
+        }
     }
+}
+
+#[allow(dead_code)]
+fn parse_macos_scutil_proxy(text: &str) -> Option<String> {
+    let mut https_on = false;
+    let mut https_host = String::new();
+    let mut https_port = String::new();
+    let mut http_on = false;
+    let mut http_host = String::new();
+    let mut http_port = String::new();
+    let mut socks_on = false;
+    let mut socks_host = String::new();
+    let mut socks_port = String::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some((k, v)) = t.split_once(':') {
+            let k = k.trim();
+            let v = v.trim();
+            match k {
+                "HTTPSEnable" => https_on = v == "1",
+                "HTTPSProxy" => https_host = v.to_string(),
+                "HTTPSPort" => https_port = v.to_string(),
+                "HTTPEnable" => http_on = v == "1",
+                "HTTPProxy" => http_host = v.to_string(),
+                "HTTPPort" => http_port = v.to_string(),
+                "SOCKSEnable" => socks_on = v == "1",
+                "SOCKSProxy" => socks_host = v.to_string(),
+                "SOCKSPort" => socks_port = v.to_string(),
+                _ => {}
+            }
+        }
+    }
+    if https_on && !https_host.is_empty() {
+        return format_host_port_proxy(&https_host, &https_port, "http");
+    }
+    if http_on && !http_host.is_empty() {
+        return format_host_port_proxy(&http_host, &http_port, "http");
+    }
+    if socks_on && !socks_host.is_empty() {
+        return format_host_port_proxy(&socks_host, &socks_port, "socks5");
+    }
+    None
 }
 
 #[cfg(target_os = "macos")]
@@ -130,27 +244,7 @@ fn detect_system_proxy() -> Option<String> {
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut https_on = false;
-    let mut https_host = String::new();
-    let mut https_port = String::new();
-    for line in text.lines() {
-        let t = line.trim();
-        if let Some((k, v)) = t.split_once(':') {
-            let k = k.trim();
-            let v = v.trim();
-            match k {
-                "HTTPSEnable" => https_on = v == "1",
-                "HTTPSProxy" => https_host = v.to_string(),
-                "HTTPSPort" => https_port = v.to_string(),
-                _ => {}
-            }
-        }
-    }
-    if https_on && !https_host.is_empty() && !https_port.is_empty() {
-        return Some(format!("http://{https_host}:{https_port}"));
-    }
-    None
+    parse_macos_scutil_proxy(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(target_os = "windows")]
@@ -2656,6 +2750,47 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         );
         assert!(extract_agy_inline_error("## Главное\nВстреча прошла успешно.").is_none());
         assert!(extract_agy_inline_error("⚠ Важный риск по срокам релиза").is_none());
+    }
+
+    #[test]
+    fn resolves_and_normalizes_proxy_urls_with_scheme() {
+        // macOS scutil --proxy: HTTPS -> http://, HTTP -> http://, SOCKS -> socks5://
+        let scutil_https = "<dictionary> {\n  HTTPSEnable : 1\n  HTTPSPort : 1082\n  HTTPSProxy : 127.0.0.1\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        assert_eq!(
+            parse_macos_scutil_proxy(scutil_https).as_deref(),
+            Some("http://127.0.0.1:1082")
+        );
+
+        let scutil_socks = "<dictionary> {\n  HTTPSEnable : 0\n  HTTPEnable : 0\n  SOCKSEnable : 1\n  SOCKSPort : 1080\n  SOCKSProxy : 127.0.0.1\n}\n";
+        assert_eq!(
+            parse_macos_scutil_proxy(scutil_socks).as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+
+        let scutil_http = "<dictionary> {\n  HTTPEnable : 1\n  HTTPPort : 8080\n  HTTPProxy : proxy.local\n}\n";
+        assert_eq!(
+            parse_macos_scutil_proxy(scutil_http).as_deref(),
+            Some("http://proxy.local:8080")
+        );
+
+        // Явные значения без схемы получают http://, со схемой не дублируются, off/none -> None
+        assert_eq!(
+            resolve_proxy_url(Some("127.0.0.1:1082")).as_deref(),
+            Some("http://127.0.0.1:1082")
+        );
+        assert_eq!(
+            resolve_proxy_url(Some("http://127.0.0.1:1082")).as_deref(),
+            Some("http://127.0.0.1:1082")
+        );
+        assert_eq!(
+            resolve_proxy_url(Some("socks5://127.0.0.1:1080")).as_deref(),
+            Some("socks5://127.0.0.1:1080")
+        );
+        assert_eq!(resolve_proxy_url(Some("off")), None);
+        assert_eq!(resolve_proxy_url(Some("none")), None);
+        assert_eq!(resolve_proxy_url(Some("direct")), None);
+        // "system" никогда не возвращается буквально строкой "system"
+        assert_ne!(resolve_proxy_url(Some("system")).as_deref(), Some("system"));
     }
 
     #[test]

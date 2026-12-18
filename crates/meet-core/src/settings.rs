@@ -259,6 +259,8 @@ pub struct AssistSettings {
     pub autonomy: String,
     /// "less" | "normal" | "more"
     pub frequency: String,
+    /// Режим живого ассистента на звонке: "fast" (проактивные ходы без MCP) | "agent" (MCP и инструменты на чтение на каждом ходе)
+    pub live_mode: String,
     pub kb_map: bool,
     pub kb_exclude: Vec<String>,
     /// Голосовое подтверждение кнопок под сообщениями живого ассистента («Да, проверь», «Глянь»).
@@ -275,6 +277,7 @@ impl Default for AssistSettings {
             profile: "work".to_string(),
             autonomy: "auto".to_string(),
             frequency: "more".to_string(),
+            live_mode: "fast".to_string(),
             kb_map: true,
             kb_exclude: Vec::new(),
             voice_buttons: true,

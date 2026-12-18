@@ -405,6 +405,39 @@ export function AiSettings({ settings, onPatch }: Props) {
 
           <div className="flex items-center justify-between gap-4 py-3">
             <div>
+              <div className="flex items-center gap-1.5 text-xs font-medium">
+                <span>Режим живого ассистента</span>
+                <InfoTip text="«Быстрый» запускает проактивные подсказки без загрузки MCP и плагинов (минимальная задержка и расход токенов), а MCP включаются при прямом вопросе. «Агент (MCP)» даёт доступ к вашим MCP и базе знаний на чтение на каждом ходе, включая проактивные подсказки — умнее, но медленнее и тратит больше токенов." />
+              </div>
+              <div className="text-[11px] text-muted">
+                Быстрый экономит задержку и токены, Агент подключает ваши MCP на чтение к подсказкам
+              </div>
+            </div>
+            <div className="inline-flex rounded-xl bg-surface p-0.5 text-xs">
+              {(
+                [
+                  ["fast", "Быстрый"],
+                  ["agent", "Агент (MCP)"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => onPatch({ assist: { live_mode: id } })}
+                  className={`rounded-lg px-2.5 py-1 transition-colors ${
+                    (settings.assist.live_mode ?? "fast") === id
+                      ? "bg-surface-secondary font-medium text-foreground shadow-2xs"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-4 py-3">
+            <div>
               <div className="text-xs font-medium">Частота подсказок на звонке</div>
               <div className="text-[11px] text-muted">
                 Насколько активно ассистент участвует в разговоре

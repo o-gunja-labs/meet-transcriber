@@ -29,8 +29,8 @@ pub use slash::{
 };
 pub use provider::{
     complete, complete_interactive, complete_streaming, detect_providers, list_provider_models,
-    AssistantStreamEvent, ConsentPrompt, LlmConfig, LlmError, LlmRequest, LlmResponse,
-    ModelOption, ProviderInfo,
+    resolve_proxy_url, AssistantStreamEvent, ConsentPrompt, LlmConfig, LlmError, LlmRequest,
+    LlmResponse, ModelOption, ProviderInfo,
 };
 pub use tasks::{
     apply_improve_edits, generate_analysis, generate_summary, generate_title, improve_transcript,

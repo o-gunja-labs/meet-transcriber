@@ -290,6 +290,7 @@ let settings: Settings = {
     profile: "work",
     autonomy: "confirm",
     frequency: "normal",
+    live_mode: "fast",
     kb_map: true,
     kb_exclude: ["Personal", "Passwords"],
     voice_buttons: true,

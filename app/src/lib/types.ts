@@ -263,6 +263,7 @@ export interface Settings {
     profile: "work" | "personal";
     autonomy: "readonly" | "confirm" | "auto";
     frequency: "less" | "normal" | "more";
+    live_mode?: "fast" | "agent";
     kb_map: boolean;
     kb_exclude: string[];
     voice_buttons?: boolean;

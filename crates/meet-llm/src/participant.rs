@@ -444,6 +444,13 @@ pub fn build_participant_system(
     }
 }
 
+/// Определить, разрешены ли инструменты и MCP для текущего хода живого ассистента:
+/// - для явных вопросов, кнопок и голосовых обращений (`!is_proactive`) — всегда `true`;
+/// - для проактивных ходов (`is_proactive`) — только в режиме `"agent"` (в `"fast"` отключены ради скорости).
+pub fn should_allow_mcp_for_live_turn(is_proactive: bool, live_mode: &str) -> bool {
+    !is_proactive || live_mode.trim().eq_ignore_ascii_case("agent")
+}
+
 /// Выполнить один ход живого агента-участника (проактивный, по вопросу, по кнопке или по реакции).
 /// Возвращает `(Option<user_entry>, Vec<assistant_entries>)` — при `{"silent": true}` вектор ответов пуст.
 #[allow(clippy::too_many_arguments)]
@@ -558,7 +565,8 @@ where
         ParticipantInput::Proactive | ParticipantInput::Reaction { .. } => None,
     };
 
-    // По правилам 0.6.8: ход только по репликам ничего не меняет и не вызывает MCP.
+    // Проактивный ход всегда строго readonly (никогда не меняет файлы и не запускает команды).
+    // В режиме `assist.live_mode = "agent"` проактивному ходу разрешены MCP и инструменты на чтение.
     let effective_autonomy = if is_proactive {
         AutonomyMode::Readonly
     } else {
@@ -614,6 +622,16 @@ where
         kb_map.as_deref(),
         lexicon.as_deref(),
     );
+    let allow_mcp = should_allow_mcp_for_live_turn(is_proactive, &app_settings.assist.live_mode);
+    if is_proactive && allow_mcp {
+        system.push_str(
+            "\n\n# Режим агента (MCP) на проактивных ходах\n\
+             Включён режим «Агент»: при необходимости проверить факт, задачу или документ \
+             из базы знаний используй доступные инструменты и MCP только на чтение (ничего не меняя). \
+             Если проверка не нужна или сказать нечего — верни {\"silent\": true}.",
+        );
+    }
+
     let custom_wakes: Vec<&str> = app_settings
         .assist
         .wake_words
@@ -678,7 +696,7 @@ where
             system,
             prompt,
             json_only: false,
-            allow_mcp: !is_proactive,
+            allow_mcp,
             cwd,
             add_dirs,
             autonomy: effective_autonomy_str.to_string(),
@@ -2118,5 +2136,16 @@ mod tests {
         assert_eq!(agenda[0].at_s, Some(145.0));
         assert_eq!(agenda[0].note.as_deref(), Some("Решили ехать на ClickHouse"));
         assert!(!agenda[1].done);
+    }
+
+    #[test]
+    fn live_mode_controls_mcp_for_proactive_turns() {
+        assert!(!should_allow_mcp_for_live_turn(true, "fast"));
+        assert!(!should_allow_mcp_for_live_turn(true, ""));
+        assert!(should_allow_mcp_for_live_turn(true, "agent"));
+        assert!(should_allow_mcp_for_live_turn(true, "AGENT"));
+        // Явные вопросы и голосовые обращения всегда имеют доступ к MCP
+        assert!(should_allow_mcp_for_live_turn(false, "fast"));
+        assert!(should_allow_mcp_for_live_turn(false, "agent"));
     }
 }

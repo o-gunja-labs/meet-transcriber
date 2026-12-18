@@ -89,7 +89,7 @@ import Foundation
 import ScreenCaptureKit
 
 let protocolVersion = 1
-let helperVersion = "0.5.0"
+let helperVersion = "0.6.0"
 
 let exitOK: Int32 = 0
 let exitUsage: Int32 = 64
@@ -1062,10 +1062,12 @@ struct LinearResampler {
 }
 
 /// Core Audio process tap (macOS 14.2+, Meet включает с 14.4): глобальный
-/// перехват системного звука без процессов Meet в частном aggregate-устройстве
-/// на встроенном выходе. Разрешение — «Запись системного звука»; API, чтобы
-/// узнать его, нет: без него вызовы проходят, а буферы приходят нулями.
-/// Буферы → s16le на `rate`/`channels` → `sink` на очереди `queue`.
+/// перехват системного звука без процессов Meet в частном tap-only aggregate-устройстве
+/// (`TapAutoStart = false`, без принудительного захвата `BuiltInSpeakerDevice`).
+/// Это исключает регистрацию `HALS_MultiTap::register_autostart_context`, которая на macOS 15+
+/// вешала `StartIOThread` на 14 с (`Error: 0x3C`) при переключении Bluetooth-наушников A2DP ↔ HFP.
+/// При смене устройства вывода или формата тапа (переход Bluetooth A2DP ↔ HFP) tap немедленно
+/// отпускается и пересобирается после стабилизации, не прерывая поток PCM.
 @available(macOS 14.2, *)
 final class ProcessTap {
     let rate: Int
@@ -1073,11 +1075,10 @@ final class ProcessTap {
     /// Процесс Meet, чьё дерево не писать (0 — писать всё, кроме помощника).
     let excludePid: Int
     /// Очередь IOProc: только быстрая конвертация PCM без блокирующих записей в pipe и без HAL IPC.
-    /// Иначе при переключении Bluetooth A2DP ↔ HFP `coreaudiod` зависает в `PauseAllContexts` (Error 0x3C).
     let ioQueue = DispatchQueue(label: "meet-audiotap.tap.io", qos: .userInteractive)
     /// Очередь вывода: асинхронный `sink` (stdout pipe / статистика) и таймер тишины.
     let queue = DispatchQueue(label: "meet-audiotap.tap.out")
-    /// Отдельная очередь управления: подписка на список процессов и обновление исключений с дебаунсом.
+    /// Отдельная очередь управления: подписки, дебаунс исключений и безопасная пересборка тапа.
     private let controlQueue = DispatchQueue(label: "meet-audiotap.tap.control")
     private let sink: ([Int16]) -> Void
     private var tapID = AudioObjectID(kAudioObjectUnknown)
@@ -1086,7 +1087,13 @@ final class ProcessTap {
     private var description: CATapDescription?
     private var excluded: [AudioObjectID] = []
     private var processListener: AudioObjectPropertyListenerBlock?
+    private var defaultOutListener: AudioObjectPropertyListenerBlock?
+    private var tapFormatListener: AudioObjectPropertyListenerBlock?
+    private var tapFormatTarget = AudioObjectID(kAudioObjectUnknown)
     private var processesDebounce: DispatchWorkItem?
+    private var rebuildWork: DispatchWorkItem?
+    private var stopping = false
+    private var rebuildAttempts = 0
     private var resampler: LinearResampler?
     private var samples: [Int16] = []
     private var resampled: [Int16] = []
@@ -1098,10 +1105,23 @@ final class ProcessTap {
         self.sink = sink
     }
 
-    /// Перехват, aggregate-устройство, IOProc и запуск. Сбой — исключение,
-    /// созданное до него уже убрано. Системный вопрос о разрешении macOS
-    /// задаёт на AudioDeviceStart.
+    /// Первичный запуск перехвата, aggregate-устройства, IOProc и подписок.
+    /// Сбой при первом старте — исключение, созданное до него уже убрано.
     func start() throws {
+        try setupTapHardware()
+        listenForSystemChanges()
+    }
+
+    /// Запланировать пересборку тапа (например, при смене выхода, Bluetooth A2DP ↔ HFP или зависании IOProc).
+    /// Немедленно отпускает старый tap/aggregate, чтобы `coreaudiod` мог мгновенно завершить
+    /// переключение Bluetooth без `HALS_MultiTap` конфликта, а через `delay` пересобирает его.
+    func requestRebuild(reason: String, delay: Double = 0.65) {
+        controlQueue.async { [weak self] in
+            self?.scheduleRebuildOnControlQueue(reason: reason, delay: delay)
+        }
+    }
+
+    private func setupTapHardware() throws {
         let processes = excludedProcesses(root: excludePid)
         let tap = CATapDescription(stereoGlobalTapButExcludeProcesses: processes)
         tap.uuid = UUID()
@@ -1112,35 +1132,75 @@ final class ProcessTap {
         description = tap
         do {
             try require(AudioHardwareCreateProcessTap(tap, &tapID), "AudioHardwareCreateProcessTap")
-            guard let output = builtInOutputUID() ?? defaultOutputUID() else {
-                throw CoreAudioError(call: "нет устройства вывода", status: 0)
-            }
-            let aggregate: [String: Any] = [
+
+            // 1. Сначала создаём чистый tap-only private aggregate без физического sub-device
+            //    и с `TapAutoStart = false`: не держит `BuiltInSpeakerDevice` и не регистрирует
+            //    `HALS_MultiTap::register_autostart_context` (главная причина `Error: 0x3C` на Bluetooth).
+            let tapOnlyAggregate: [String: Any] = [
                 kAudioAggregateDeviceNameKey: "Meet — системный звук",
                 kAudioAggregateDeviceUIDKey: UUID().uuidString,
-                kAudioAggregateDeviceMainSubDeviceKey: output,
                 kAudioAggregateDeviceIsPrivateKey: true,
                 kAudioAggregateDeviceIsStackedKey: false,
-                kAudioAggregateDeviceTapAutoStartKey: true,
-                kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: output]],
+                kAudioAggregateDeviceTapAutoStartKey: false,
                 kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
                                                    kAudioSubTapUIDKey: tap.uuid.uuidString] as [String: Any]],
             ]
-            try require(AudioHardwareCreateAggregateDevice(aggregate as CFDictionary, &aggregateID),
-                        "AudioHardwareCreateAggregateDevice")
+            var aggStatus = AudioHardwareCreateAggregateDevice(tapOnlyAggregate as CFDictionary, &aggregateID)
+            if aggStatus != noErr {
+                // Фолбэк для более старых сборок macOS 14.x, которым нужен якорный sub-device
+                guard let output = builtInOutputUID() ?? defaultOutputUID() else {
+                    throw CoreAudioError(call: "AudioHardwareCreateAggregateDevice", status: aggStatus)
+                }
+                let fallbackAggregate: [String: Any] = [
+                    kAudioAggregateDeviceNameKey: "Meet — системный звук",
+                    kAudioAggregateDeviceUIDKey: UUID().uuidString,
+                    kAudioAggregateDeviceMainSubDeviceKey: output,
+                    kAudioAggregateDeviceIsPrivateKey: true,
+                    kAudioAggregateDeviceIsStackedKey: false,
+                    kAudioAggregateDeviceTapAutoStartKey: false,
+                    kAudioAggregateDeviceSubDeviceListKey: [[kAudioSubDeviceUIDKey: output]],
+                    kAudioAggregateDeviceTapListKey: [[kAudioSubTapDriftCompensationKey: true,
+                                                       kAudioSubTapUIDKey: tap.uuid.uuidString] as [String: Any]],
+                ]
+                aggStatus = AudioHardwareCreateAggregateDevice(fallbackAggregate as CFDictionary, &aggregateID)
+            }
+            try require(aggStatus, "AudioHardwareCreateAggregateDevice")
+
             let format = try tapFormat()
-            if Int(format.mSampleRate.rounded()) != rate {
-                resampler = LinearResampler(from: format.mSampleRate, to: Double(rate), channels: channels)
+            ioQueue.sync {
+                if Int(format.mSampleRate.rounded()) != rate {
+                    resampler = LinearResampler(from: format.mSampleRate, to: Double(rate), channels: channels)
+                } else {
+                    resampler = nil
+                }
             }
             try require(AudioDeviceCreateIOProcIDWithBlock(&procID, aggregateID, ioQueue) {
                 [weak self] _, input, _, _, _ in self?.received(input)
             }, "AudioDeviceCreateIOProcIDWithBlock")
             try require(AudioDeviceStart(aggregateID, procID), "AudioDeviceStart")
+            listenForTapFormat()
         } catch {
-            stop()
+            teardownTapHardware()
             throw error
         }
-        listenForProcesses()
+    }
+
+    private func teardownTapHardware() {
+        removeTapFormatListener()
+        if let proc = procID {
+            _ = AudioDeviceStop(aggregateID, proc)
+            _ = AudioDeviceDestroyIOProcID(aggregateID, proc)
+            procID = nil
+        }
+        if aggregateID != AudioObjectID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyAggregateDevice(aggregateID)
+            aggregateID = AudioObjectID(kAudioObjectUnknown)
+        }
+        if tapID != AudioObjectID(kAudioObjectUnknown) {
+            _ = AudioHardwareDestroyProcessTap(tapID)
+            tapID = AudioObjectID(kAudioObjectUnknown)
+        }
+        description = nil
     }
 
     private func tapFormat() throws -> AudioStreamBasicDescription {
@@ -1182,20 +1242,95 @@ final class ProcessTap {
         }
     }
 
-    /// Процесс Meet, начавший звук после старта (плеер записи), тоже мимо
-    /// перехвата: список процессов CoreAudio сменился — обновить исключения
-    /// на отдельной `controlQueue` с дебаунсом, не пересекаясь с `ioQueue`.
-    private func listenForProcesses() {
-        var address = AudioObjectPropertyAddress(
+    /// Подписки на `kAudioObjectSystemObject` (без прямых подписок на Bluetooth-устройства):
+    /// - список процессов (исключать плеер Meet);
+    /// - смена устройства вывода по умолчанию (пересборка тапа).
+    private func listenForSystemChanges() {
+        let system = AudioObjectID(kAudioObjectSystemObject)
+
+        var procAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyProcessObjectList,
             mScope: kAudioObjectPropertyScopeGlobal,
             mElement: kAudioObjectPropertyElementMain)
-        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+        let procBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.scheduleProcessesChanged()
         }
-        if AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &address,
-                                               controlQueue, block) == noErr {
-            processListener = block
+        if AudioObjectAddPropertyListenerBlock(system, &procAddr, controlQueue, procBlock) == noErr {
+            processListener = procBlock
+        }
+
+        var outAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let outBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRebuildOnControlQueue(reason: "сменилось устройство вывода", delay: 0.65)
+        }
+        if AudioObjectAddPropertyListenerBlock(system, &outAddr, controlQueue, outBlock) == noErr {
+            defaultOutListener = outBlock
+        }
+    }
+
+    /// Подписка на смену формата самого тапа (`kAudioTapPropertyFormat`) — срабатывает при переходе
+    /// Bluetooth A2DP (44.1/48 кГц) ↔ HFP (16 кГц), не прикасаясь напрямую к Bluetooth HAL.
+    private func listenForTapFormat() {
+        removeTapFormatListener()
+        guard tapID != AudioObjectID(kAudioObjectUnknown) else { return }
+        var fmtAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioTapPropertyFormat,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain)
+        let target = tapID
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleRebuildOnControlQueue(reason: "сменился формат перехвата", delay: 0.65)
+        }
+        if AudioObjectAddPropertyListenerBlock(target, &fmtAddr, controlQueue, block) == noErr {
+            tapFormatListener = block
+            tapFormatTarget = target
+        }
+    }
+
+    private func removeTapFormatListener() {
+        if let block = tapFormatListener, tapFormatTarget != AudioObjectID(kAudioObjectUnknown) {
+            var fmtAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioTapPropertyFormat,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain)
+            _ = AudioObjectRemovePropertyListenerBlock(tapFormatTarget, &fmtAddr, controlQueue, block)
+        }
+        tapFormatListener = nil
+        tapFormatTarget = AudioObjectID(kAudioObjectUnknown)
+    }
+
+    private func scheduleRebuildOnControlQueue(reason: String, delay: Double) {
+        guard !stopping else { return }
+        rebuildWork?.cancel()
+        // Сразу освобождаем старый tap/aggregate, чтобы не мешать переключению Bluetooth
+        if tapID != AudioObjectID(kAudioObjectUnknown) || aggregateID != AudioObjectID(kAudioObjectUnknown) {
+            printError("process tap: \(reason) — пересобираю")
+            teardownTapHardware()
+        }
+        let work = DispatchWorkItem { [weak self] in
+            self?.performRebuild()
+        }
+        rebuildWork = work
+        controlQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func performRebuild() {
+        guard !stopping else { return }
+        do {
+            try setupTapHardware()
+            rebuildAttempts = 0
+        } catch {
+            rebuildAttempts += 1
+            let backoff = min(5.0, 0.75 * Double(rebuildAttempts))
+            printError("process tap: пересборка не удалась (\(error.localizedDescription)), повтор через \(String(format: "%.1f", backoff)) с")
+            let work = DispatchWorkItem { [weak self] in
+                self?.performRebuild()
+            }
+            rebuildWork = work
+            controlQueue.asyncAfter(deadline: .now() + backoff, execute: work)
         }
     }
 
@@ -1209,7 +1344,7 @@ final class ProcessTap {
     }
 
     private func processesChanged() {
-        guard let tap = description, tapID != AudioObjectID(kAudioObjectUnknown) else { return }
+        guard !stopping, let tap = description, tapID != AudioObjectID(kAudioObjectUnknown) else { return }
         let current = excludedProcesses(root: excludePid)
         guard Set(current) != Set(excluded) else { return }
         excluded = current
@@ -1232,30 +1367,29 @@ final class ProcessTap {
     /// Остановить и убрать всё созданное: у каждого create — парный destroy.
     func stop() {
         controlQueue.sync {
+            stopping = true
             processesDebounce?.cancel()
             processesDebounce = nil
+            rebuildWork?.cancel()
+            rebuildWork = nil
+            let system = AudioObjectID(kAudioObjectSystemObject)
             if let block = processListener {
                 var address = AudioObjectPropertyAddress(
                     mSelector: kAudioHardwarePropertyProcessObjectList,
                     mScope: kAudioObjectPropertyScopeGlobal,
                     mElement: kAudioObjectPropertyElementMain)
-                _ = AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject),
-                                                           &address, controlQueue, block)
+                _ = AudioObjectRemovePropertyListenerBlock(system, &address, controlQueue, block)
                 processListener = nil
             }
-        }
-        if let proc = procID {
-            _ = AudioDeviceStop(aggregateID, proc)
-            _ = AudioDeviceDestroyIOProcID(aggregateID, proc)
-            procID = nil
-        }
-        if aggregateID != AudioObjectID(kAudioObjectUnknown) {
-            _ = AudioHardwareDestroyAggregateDevice(aggregateID)
-            aggregateID = AudioObjectID(kAudioObjectUnknown)
-        }
-        if tapID != AudioObjectID(kAudioObjectUnknown) {
-            _ = AudioHardwareDestroyProcessTap(tapID)
-            tapID = AudioObjectID(kAudioObjectUnknown)
+            if let block = defaultOutListener {
+                var address = AudioObjectPropertyAddress(
+                    mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain)
+                _ = AudioObjectRemovePropertyListenerBlock(system, &address, controlQueue, block)
+                defaultOutListener = nil
+            }
+            teardownTapHardware()
         }
     }
 }
@@ -1270,10 +1404,16 @@ final class ProcessTapStream {
     private var tap: ProcessTap!
     private var ready = false
     private var lastWrite = DispatchTime.now()
+    private var lastRealAudio = DispatchTime.now()
+    private var lastWatchdogRebuild = DispatchTime.now()
     private var heartbeat: DispatchSourceTimer?
     /// Как у AudioTap: меньше порога резидента (recorder.TICK_PAD_S = 1 с).
     private let silenceAfter = 0.5
     private let fillLimit = 0.75
+    /// Если IOProc перестал приходить дольше 4 с (например, оборвался после смены Bluetooth-профиля),
+    /// пересобираем tap автоматически (не чаще раза в 6 с).
+    private let stallRebuildAfter = 4.0
+    private let watchdogCooldown = 6.0
 
     init(rate: Int, channels: Int, excludePid: Int) {
         self.rate = rate
@@ -1294,8 +1434,11 @@ final class ProcessTapStream {
         }
         tap.queue.sync {
             printHandshake(rate: rate, channels: channels)
+            let now = DispatchTime.now()
             ready = true
-            lastWrite = DispatchTime.now()
+            lastWrite = now
+            lastRealAudio = now
+            lastWatchdogRebuild = now
         }
         let timer = DispatchSource.makeTimerSource(queue: tap.queue)
         timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
@@ -1307,14 +1450,22 @@ final class ProcessTapStream {
     private func write(_ samples: [Int16]) {
         guard ready else { return }
         samples.withUnsafeBytes { writeAll($0) }
-        lastWrite = DispatchTime.now()
+        let now = DispatchTime.now()
+        lastWrite = now
+        lastRealAudio = now
     }
 
     /// Как AudioTap.fillSilence: буферов нет дольше silenceAfter — нули за
-    /// прошедшее время, длинная пауза — резиденту.
+    /// прошедшее время, длинная пауза — резиденту; при полном зависании IOProc > 4 с — пересборка.
     private func fillSilence() {
         guard ready else { return }
         let now = DispatchTime.now()
+        let stallGap = Double(now.uptimeNanoseconds - lastRealAudio.uptimeNanoseconds) / 1e9
+        let sinceRebuild = Double(now.uptimeNanoseconds - lastWatchdogRebuild.uptimeNanoseconds) / 1e9
+        if stallGap > stallRebuildAfter && sinceRebuild > watchdogCooldown {
+            lastWatchdogRebuild = now
+            tap.requestRebuild(reason: "IOProc молчит \(String(format: "%.1f", stallGap)) с", delay: 0.5)
+        }
         let gap = Double(now.uptimeNanoseconds - lastWrite.uptimeNanoseconds) / 1e9
         guard gap > silenceAfter else { return }
         lastWrite = now
