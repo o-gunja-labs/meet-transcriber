@@ -80,6 +80,16 @@ pub struct ModelOption {
     pub label: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderCheckResult {
+    pub provider: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub message: String,
+    pub model: Option<String>,
+    pub proxy_used: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct LlmConfig {
     pub provider: String,
@@ -94,11 +104,17 @@ impl From<&LlmSettings> for LlmConfig {
     fn from(s: &LlmSettings) -> Self {
         let api_key = std::env::var("MEET_OPENAI_API_KEY")
             .ok()
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                std::env::var("OPENAI_API_KEY")
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            })
             .or_else(|| {
                 s.extra
                     .get("openai_api_key")
                     .and_then(|v| v.as_str())
+                    .filter(|v| !v.trim().is_empty())
                     .map(String::from)
             });
         let proxy = s
@@ -114,27 +130,55 @@ impl From<&LlmSettings> for LlmConfig {
             });
         Self {
             provider: s.provider.clone(),
-            model: s.model.clone(),
-            effort: s.effort.clone(),
-            openai_base_url: s.openai_base_url.clone(),
+            model: s.model.clone().filter(|m| !m.trim().is_empty()),
+            effort: s.effort.clone().filter(|e| !e.trim().is_empty()),
+            openai_base_url: s.openai_base_url.clone().filter(|u| !u.trim().is_empty()),
             openai_api_key: api_key,
             proxy,
         }
     }
 }
 
-/// Добавить схему к URL прокси (`http://` по умолчанию), если она не указана.
-/// Claude Code и современные HTTP-клиенты отвергают `127.0.0.1:1082` без схемы.
+/// Проверить, отключён ли прокси явно (`none` / `off` / `direct`).
+pub fn is_proxy_disabled(proxy_setting: Option<&str>) -> bool {
+    let Some(raw) = proxy_setting.map(str::trim) else {
+        return false;
+    };
+    raw.eq_ignore_ascii_case("off")
+        || raw.eq_ignore_ascii_case("none")
+        || raw.eq_ignore_ascii_case("direct")
+}
+
+/// Проверить валидность и добавить схему к URL прокси (`http://` по умолчанию), если она не указана.
+/// Claude Code, Go/Antigravity и современные HTTP-клиенты отвергают адреса без схемы или служебные слова.
 fn normalize_proxy_url(raw: &str, default_scheme: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
         return None;
     }
-    if trimmed.contains("://") {
-        Some(trimmed.to_string())
-    } else {
-        Some(format!("{default_scheme}://{trimmed}"))
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let valid_scheme = matches!(
+            scheme.to_ascii_lowercase().as_str(),
+            "http" | "https" | "socks5" | "socks5h" | "socks4" | "socks4a"
+        );
+        let host_part = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let host_only = host_part.rsplit('@').next().unwrap_or(host_part);
+        if valid_scheme && !host_only.is_empty() {
+            return Some(trimmed.to_string());
+        }
+        return None;
     }
+    // Без схемы принимаем только `host:port` с валидным числовым портом, чтобы случайные
+    // служебные слова (например, `system`, `disabled`) никогда не уезжали как `http://system`.
+    let authority = trimmed.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port_str) = host_port.rsplit_once(':')?;
+    let host_clean = host.trim_matches(['[', ']']);
+    let port: u16 = port_str.parse().ok()?;
+    if host_clean.is_empty() || port == 0 {
+        return None;
+    }
+    Some(format!("{default_scheme}://{trimmed}"))
 }
 
 fn format_host_port_proxy(host: &str, port: &str, default_scheme: &str) -> Option<String> {
@@ -163,18 +207,13 @@ fn format_host_port_proxy(host: &str, port: &str, default_scheme: &str) -> Optio
 /// - явный адрес (`"127.0.0.1:1082"`, `"http://..."`, `"socks5://..."`) — всегда нормализуется со схемой.
 pub fn resolve_proxy_url(proxy_setting: Option<&str>) -> Option<String> {
     let explicit = proxy_setting.map(str::trim).filter(|s| !s.is_empty());
-    match explicit {
-        Some(v)
-            if v.eq_ignore_ascii_case("off")
-                || v.eq_ignore_ascii_case("none")
-                || v.eq_ignore_ascii_case("direct") =>
-        {
-            return None;
-        }
-        Some(v) if !v.eq_ignore_ascii_case("system") && !v.eq_ignore_ascii_case("auto") => {
+    if is_proxy_disabled(explicit) {
+        return None;
+    }
+    if let Some(v) = explicit {
+        if !v.eq_ignore_ascii_case("system") && !v.eq_ignore_ascii_case("auto") {
             return normalize_proxy_url(v, "http");
         }
-        _ => {}
     }
 
     // Проверяем уже заданный прокси в окружении (нормализуя, если там нет схемы)
@@ -195,23 +234,18 @@ fn resolve_proxy(cfg: &LlmConfig) -> Option<String> {
 
 /// Пробросить `llm.proxy` (или системный прокси со схемой) в дочерние CLI-провайдеры.
 fn apply_proxy_env(cmd: &mut Command, cfg: &LlmConfig) {
-    if let Some(raw) = cfg.proxy.as_deref().map(str::trim) {
-        if raw.eq_ignore_ascii_case("off")
-            || raw.eq_ignore_ascii_case("none")
-            || raw.eq_ignore_ascii_case("direct")
-        {
-            for k in [
-                "HTTPS_PROXY",
-                "HTTP_PROXY",
-                "https_proxy",
-                "http_proxy",
-                "ALL_PROXY",
-                "all_proxy",
-            ] {
-                cmd.env_remove(k);
-            }
-            return;
+    if is_proxy_disabled(cfg.proxy.as_deref()) {
+        for k in [
+            "HTTPS_PROXY",
+            "HTTP_PROXY",
+            "https_proxy",
+            "http_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            cmd.env_remove(k);
         }
+        return;
     }
     if let Some(p) = resolve_proxy(cfg) {
         cmd.env("HTTPS_PROXY", &p)
@@ -383,7 +417,8 @@ pub struct LlmResponse {
     pub elapsed_ms: u64,
 }
 
-/// Найти бинарник CLI в PATH и стандартных пользовательских папках (`~/.local/bin`, `/opt/homebrew/bin` и др.).
+/// Найти бинарник CLI в PATH и стандартных пользовательских папках (`~/.local/bin`, `~/.claude/local`,
+/// `~/.nvm`, `/opt/homebrew/bin`, `%APPDATA%\npm` и др.).
 pub fn find_binary(name: &str) -> Option<PathBuf> {
     let candidates: Vec<String> = if cfg!(windows) {
         vec![format!("{name}.exe"), format!("{name}.cmd"), name.to_string()]
@@ -397,11 +432,29 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
     }
     if let Some(home) = dirs::home_dir() {
         dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".claude").join("local"));
         dirs.push(home.join(".npm-global").join("bin"));
         dirs.push(home.join(".bun").join("bin"));
+        dirs.push(home.join(".volta").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".fnm").join("aliases").join("default").join("bin"));
+        // Поддержка nvm: сортируем версии по убыванию, чтобы брать актуальный Node
+        let nvm_dir = home.join(".nvm").join("versions").join("node");
+        if let Ok(entries) = std::fs::read_dir(&nvm_dir) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .collect();
+            versions.sort();
+            versions.reverse();
+            for v in versions {
+                dirs.push(v.join("bin"));
+            }
+        }
         if cfg!(windows) {
             dirs.push(home.join("AppData").join("Roaming").join("npm"));
             dirs.push(home.join("AppData").join("Local").join("Programs").join(name));
+            dirs.push(home.join("AppData").join("Local").join("Microsoft").join("WinGet").join("Links"));
         }
     }
     #[cfg(target_os = "macos")]
@@ -419,6 +472,88 @@ pub fn find_binary(name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Подготовить `Command` для запуска CLI-провайдера.
+/// На Windows npm-обёртки (`*.cmd` / `*.bat`) не принимают многострочные аргументы через `Command::new`
+/// (ограничение безопасности Rust на `cmd.exe`), поэтому для npm-шимов извлекаем целевой `.js` и
+/// запускаем напрямую через `node`.
+fn command_for_cli_binary(bin: &std::path::Path) -> Command {
+    #[cfg(windows)]
+    {
+        let ext = bin
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("cmd" | "bat")) {
+            if let Some((node_bin, script)) = resolve_windows_npm_cmd_shim(bin) {
+                let mut cmd = Command::new(node_bin);
+                cmd.arg(script);
+                return cmd;
+            }
+            let mut cmd = Command::new("cmd.exe");
+            cmd.arg("/C").arg(bin);
+            return cmd;
+        }
+    }
+    Command::new(bin)
+}
+
+#[cfg(any(windows, test))]
+fn resolve_windows_npm_cmd_shim(cmd_path: &std::path::Path) -> Option<(PathBuf, PathBuf)> {
+    let content = std::fs::read_to_string(cmd_path).ok()?;
+    let base_dir = cmd_path.parent()?;
+    // Типовая строка npm-шима: `"%_prog%"  "%dp0%\node_modules\...\bin\codex.js" %*`
+    for line in content.lines() {
+        let Some(pos) = line.find("%dp0%") else {
+            continue;
+        };
+        let after = &line[pos + "%dp0%".len()..];
+        let rel_end = after.find('"').unwrap_or(after.len());
+        let rel_raw = after[..rel_end].trim_start_matches(['\\', '/']);
+        if rel_raw.is_empty() {
+            continue;
+        }
+        let lower = rel_raw.to_ascii_lowercase();
+        if !(lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".cjs")) {
+            continue;
+        }
+        let script = base_dir.join(rel_raw.replace('\\', std::path::MAIN_SEPARATOR_STR));
+        if script.is_file() {
+            let local_node = base_dir.join("node.exe");
+            let node_bin = if local_node.is_file() {
+                local_node
+            } else {
+                find_binary("node").unwrap_or_else(|| PathBuf::from("node"))
+            };
+            return Some((node_bin, script));
+        }
+    }
+    None
+}
+
+/// Нормализовать базовый URL OpenAI-совместимого API в пару `(chat_completions_url, models_url)`.
+/// Поддерживает:
+/// - `http://127.0.0.1:11434` (Ollama без `/v1` -> автоматически добавляет `/v1`),
+/// - `http://127.0.0.1:11434/v1`,
+/// - `https://api.example.com/v1/chat/completions` (для `/models` отрезает `/chat/completions`).
+fn openai_api_endpoints(base: &str) -> (String, String) {
+    let trimmed = base.trim().trim_end_matches('/');
+    if let Some(prefix) = trimmed.strip_suffix("/chat/completions") {
+        let base_root = prefix.trim_end_matches('/');
+        return (trimmed.to_string(), format!("{base_root}/models"));
+    }
+    // Если указан голый адрес Ollama (`http://127.0.0.1:11434` без пути) — добавляем `/v1`
+    let has_path = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest.contains('/'))
+        .unwrap_or(false);
+    let root = if !has_path && trimmed.contains(":11434") {
+        format!("{trimmed}/v1")
+    } else {
+        trimmed.to_string()
+    };
+    (format!("{root}/chat/completions"), format!("{root}/models"))
 }
 
 /// Проверить все поддерживаемые ИИ-провайдеры.
@@ -477,7 +612,11 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
             let Some(bin) = find_binary("agy") else {
                 return Vec::new();
             };
-            let mut cmd = Command::new(bin);
+            let mut cmd = command_for_cli_binary(&bin);
+            apply_proxy_env(&mut cmd, cfg);
+            cmd.env("NO_BROWSER", "1");
+            #[cfg(unix)]
+            cmd.env("BROWSER", "/usr/bin/false");
             cmd.arg("models");
             let Ok(stdout) = run_cli_with_timeout("agy", cmd, None, CLI_MODELS_TIMEOUT) else {
                 return Vec::new();
@@ -504,15 +643,16 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
             ModelOption { id: "haiku".into(), label: "Claude Haiku (быстрая)".into() },
         ],
         "codex" => vec![
-            ModelOption { id: "gpt-5.4".into(), label: "GPT-5.4".into() },
+            ModelOption { id: "gpt-5.4".into(), label: "GPT-5.4 (рекомендуется)".into() },
+            ModelOption { id: "gpt-5.3-codex".into(), label: "GPT-5.3 Codex".into() },
+            ModelOption { id: "gpt-5.4-mini".into(), label: "GPT-5.4 Mini (быстрая)".into() },
             ModelOption { id: "o3".into(), label: "o3 (рассуждения)".into() },
-            ModelOption { id: "codex-mini".into(), label: "Codex Mini (быстрая)".into() },
         ],
         "openai" => {
             let Some(base) = cfg.openai_base_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
                 return Vec::new();
             };
-            let url = format!("{}/models", base.trim_end_matches('/'));
+            let (_, url) = openai_api_endpoints(base);
             let proxy = resolve_proxy(cfg);
             let agent = build_http_agent(HTTP_MODELS_TIMEOUT_SECS, proxy.as_deref());
             let mut req = agent.get(&url);
@@ -544,6 +684,358 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
         }
         _ => Vec::new(),
     }
+}
+
+/// Проверить живое подключение и авторизацию выбранного ИИ-провайдера.
+/// - `agy`: быстрый ACP handshake (`initialize` + `session/new`) без расхода токенов;
+/// - `claude` / `codex`: короткий фоновый запрос без инструментов и MCP;
+/// - `openai`: проверка `/models` (или `/chat/completions` при ошибке `/models`) с прокси и ключом.
+pub fn test_provider_connection(
+    cfg: &LlmConfig,
+    provider_override: Option<&str>,
+) -> ProviderCheckResult {
+    let t0 = Instant::now();
+    let proxy_used = resolve_proxy(cfg);
+    let target = provider_override
+        .map(normalize_provider_alias)
+        .filter(|s| !s.is_empty() && s != "auto")
+        .or_else(|| resolve_provider(cfg).ok());
+
+    let Some(prov) = target else {
+        return ProviderCheckResult {
+            provider: "auto".into(),
+            ok: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            message: "Не найден ни один установленный ИИ-провайдер.".into(),
+            model: None,
+            proxy_used,
+        };
+    };
+
+    match prov.as_str() {
+        "agy" => {
+            let Some(bin) = find_binary("agy") else {
+                return ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: "Бинарник agy не найден в PATH.".into(),
+                    model: None,
+                    proxy_used,
+                };
+            };
+            match probe_agy_acp_handshake(&bin, cfg) {
+                Ok((model_id, avail_count)) => ProviderCheckResult {
+                    provider: prov,
+                    ok: true,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: format!(
+                        "Подключено (доступно моделей: {avail_count})"
+                    ),
+                    model: model_id,
+                    proxy_used,
+                },
+                Err(e) => ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: e.to_string(),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+            }
+        }
+        "claude" => {
+            let req = LlmRequest {
+                system: "Ответь ровно одним словом: OK".into(),
+                prompt: "OK?".into(),
+                allow_mcp: false,
+                ..Default::default()
+            };
+            match run_claude(cfg, &req, &mut |_| {}) {
+                Ok(_) => ProviderCheckResult {
+                    provider: prov,
+                    ok: true,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: "Подключено и отвечает.".into(),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+                Err(e) => ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: e.to_string(),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+            }
+        }
+        "codex" => {
+            let req = LlmRequest {
+                system: "Ответь ровно одним словом: OK".into(),
+                prompt: "OK?".into(),
+                allow_mcp: false,
+                ..Default::default()
+            };
+            match run_codex(cfg, &req, &mut |_| {}) {
+                Ok(_) => ProviderCheckResult {
+                    provider: prov,
+                    ok: true,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: "Подключено и отвечает.".into(),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+                Err(e) => ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: e.to_string(),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+            }
+        }
+        "openai" => {
+            let Some(base) = cfg
+                .openai_base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: "Не указан адрес сервера OpenAI / Ollama.".into(),
+                    model: None,
+                    proxy_used,
+                };
+            };
+            let (_, models_url) = openai_api_endpoints(base);
+            let agent = build_http_agent(HTTP_MODELS_TIMEOUT_SECS, proxy_used.as_deref());
+            let mut req = agent.get(&models_url);
+            if let Some(key) = cfg.openai_api_key.as_deref().filter(|k| !k.is_empty()) {
+                req = req.header("Authorization", &format!("Bearer {key}"));
+            }
+            match req.call() {
+                Ok(mut resp) => {
+                    let raw = resp.body_mut().read_to_string().unwrap_or_default();
+                    let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(&raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("data").and_then(|d| d.as_array()).map(|arr| {
+                                arr.iter()
+                                    .filter_map(|m| m.get("id").and_then(|s| s.as_str()).map(String::from))
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default();
+                    let requested = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                    let msg = if let Some(req_m) = requested {
+                        if !ids.is_empty() && !ids.iter().any(|id| id == req_m) {
+                            format!(
+                                "Сервер отвечает (моделей: {}), но модель «{}» не найдена в списке",
+                                ids.len(),
+                                req_m
+                            )
+                        } else {
+                            format!("Сервер отвечает (моделей: {})", ids.len())
+                        }
+                    } else if ids.is_empty() {
+                        "Сервер отвечает".into()
+                    } else {
+                        format!("Сервер отвечает (моделей: {})", ids.len())
+                    };
+                    ProviderCheckResult {
+                        provider: prov,
+                        ok: true,
+                        elapsed_ms: t0.elapsed().as_millis() as u64,
+                        message: msg,
+                        model: requested.map(String::from).or_else(|| ids.into_iter().next()),
+                        proxy_used,
+                    }
+                }
+                Err(e) => ProviderCheckResult {
+                    provider: prov,
+                    ok: false,
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    message: format!("Ошибка подключения к {models_url}: {e}"),
+                    model: cfg.model.clone(),
+                    proxy_used,
+                },
+            }
+        }
+        other => ProviderCheckResult {
+            provider: other.to_string(),
+            ok: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            message: format!("Неизвестный провайдер: {other}"),
+            model: None,
+            proxy_used,
+        },
+    }
+}
+
+/// Быстрая проверка `agy acp` через `initialize` + `session/new` (без отправки промпта).
+fn probe_agy_acp_handshake(
+    bin: &std::path::Path,
+    cfg: &LlmConfig,
+) -> Result<(Option<String>, usize), LlmError> {
+    let (clean_dir, cli_name) = ensure_clean_agy_dir(false)?;
+    let clean_dir_str = clean_dir.to_string_lossy().into_owned();
+    let mut cmd = command_for_cli_binary(bin);
+    cmd.args([
+        "acp",
+        "--gemini-dir",
+        &clean_dir_str,
+        "--cli_dir_name",
+        cli_name,
+        "--disable-telemetry",
+        "--include-default-customizations=false",
+    ]);
+    apply_proxy_env(&mut cmd, cfg);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "agy".into(),
+                message: e.to_string(),
+            })?,
+    );
+    let mut stdin = child.0.stdin.take().ok_or_else(|| LlmError::Exec {
+        provider: "agy".into(),
+        message: "Не удалось открыть stdin agy acp".into(),
+    })?;
+    let stdout = child.0.stdout.take().ok_or_else(|| LlmError::Exec {
+        provider: "agy".into(),
+        message: "Не удалось открыть stdout agy acp".into(),
+    })?;
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut wait_id = |target_id: u64| -> Result<serde_json::Value, LlmError> {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(LlmError::Exec {
+                    provider: "agy".into(),
+                    message: "Таймаут проверки agy acp (20 с). Проверьте прокси и сеть.".into(),
+                });
+            }
+            match rx.recv_timeout((deadline - now).min(Duration::from_secs(2))) {
+                Ok(line) => {
+                    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+                        continue;
+                    };
+                    if val.get("id").and_then(|v| v.as_u64()) == Some(target_id) {
+                        if let Some(err) = val.get("error") {
+                            let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                            let msg = err
+                                .get("message")
+                                .and_then(|m| m.as_str())
+                                .unwrap_or("Ошибка протокола agy acp");
+                            if code == -32000 && msg.contains("Authentication") {
+                                return Err(LlmError::Exec {
+                                    provider: "agy".into(),
+                                    message: "Требуется авторизация в Antigravity CLI (выполните `agy acp --login` в терминале)."
+                                        .into(),
+                                });
+                            }
+                            return Err(LlmError::Exec {
+                                provider: "agy".into(),
+                                message: msg.to_string(),
+                            });
+                        }
+                        return Ok(val);
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let stderr = stderr_handle
+                        .take()
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    return Err(LlmError::Exec {
+                        provider: "agy".into(),
+                        message: if stderr.is_empty() {
+                            "Процесс agy acp завершился раньше ответа".into()
+                        } else {
+                            stderr
+                        },
+                    });
+                }
+            }
+        }
+    };
+
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": 1, "clientCapabilities": {} }
+        }),
+    )?;
+    wait_id(1)?;
+
+    send_acp_rpc(
+        &mut stdin,
+        &serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": clean_dir_str, "mcpServers": [] }
+        }),
+    )?;
+    let new_resp = wait_id(2)?;
+    drop(stdin);
+    drop(child);
+
+    let avail_count = new_resp
+        .pointer("/result/models/availableModels")
+        .and_then(|v| v.as_array())
+        .map(|a| a.len())
+        .unwrap_or(0);
+    if avail_count == 0 {
+        return Err(LlmError::Exec {
+            provider: "agy".into(),
+            message: "Сессия открылась, но каталог моделей пуст. Проверьте доступ к сети или настройки прокси.".into(),
+        });
+    }
+    let requested = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (picked, fallback) = resolve_agy_acp_model(&new_resp, requested);
+    let current = new_resp
+        .pointer("/result/models/currentModelId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(String::from);
+    Ok((picked.or(current).or(fallback), avail_count))
 }
 
 /// Событие интерактивного стриминга ассистента (текст, вызов инструмента, результат).
@@ -609,7 +1101,7 @@ where
     let text = match chosen.as_str() {
         "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
         "claude" => run_claude(cfg, req, &mut on_event)?,
-        "codex" => run_codex(cfg, req)?,
+        "codex" => run_codex(cfg, req, &mut on_event)?,
         "openai" => {
             let mut chunk_cb = |d: &str| {
                 on_event(AssistantStreamEvent::TextDelta {
@@ -1052,9 +1544,8 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
-    let mut cmd = Command::new(bin);
+    let mut cmd = command_for_cli_binary(bin);
     let session_cwd: PathBuf = if req.allow_mcp {
-        // Интерактивный чат: используем реальный `~/.gemini` (все скиллы, плагины, AGENTS.md),
         // не передаём `--include-default-customizations=false`!
         cmd.args(["acp", "--disable-telemetry"]);
         for dir in &req.add_dirs {
@@ -1659,7 +2150,7 @@ fn run_agy_stream_json(
     req: &LlmRequest,
 ) -> Result<String, LlmError> {
     let prompt = combine_prompt(req);
-    let mut cmd = Command::new(bin);
+    let mut cmd = command_for_cli_binary(bin);
     apply_proxy_env(&mut cmd, cfg);
     // Не даём неинтерактивному дочернему процессу самовольно открывать системный браузер
     cmd.env("NO_BROWSER", "1");
@@ -1805,7 +2296,7 @@ where
         provider: "claude".into(),
         message: "Бинарник claude не найден в PATH".into(),
     })?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = command_for_cli_binary(&bin);
     apply_proxy_env(&mut cmd, cfg);
     let use_stream = req.allow_mcp && !req.json_only;
     if use_stream {
@@ -1820,8 +2311,15 @@ where
     } else {
         cmd.args(["-p", "--output-format", "text", "--no-session-persistence"]);
     }
-    // Убираем ANTHROPIC_API_KEY, чтобы использовалась OAuth-подписка пользователя (как в 0.6.x)
-    cmd.env_remove("ANTHROPIC_API_KEY");
+    // Убираем ANTHROPIC_API_KEY, чтобы использовалась OAuth-подписка пользователя (как в 0.6.x),
+    // но сохраняем его, если явно задан корпоративный ANTHROPIC_BASE_URL.
+    if std::env::var("ANTHROPIC_BASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .is_none()
+    {
+        cmd.env_remove("ANTHROPIC_API_KEY");
+    }
     cmd.env_remove("CLAUDECODE");
 
     if req.allow_mcp {
@@ -1843,12 +2341,14 @@ where
                 cmd.arg("--dangerously-skip-permissions");
             }
             crate::consent::AutonomyMode::Auto => {
-                cmd.args(["--permission-mode", "auto"]);
+                // `acceptEdits` работает на всех версиях и тарифах Claude Code (в отличие от `--permission-mode auto`)
+                cmd.args(["--permission-mode", "acceptEdits"]);
             }
             crate::consent::AutonomyMode::Readonly => {
+                // В неинтерактивном `-p` режиме `dontAsk` исключает зависание на запросах подтверждения
                 cmd.args([
                     "--permission-mode",
-                    "default",
+                    "dontAsk",
                     "--disallowedTools",
                     "Bash,Edit,Write,NotebookEdit",
                 ]);
@@ -1856,7 +2356,7 @@ where
             crate::consent::AutonomyMode::Confirm => {
                 cmd.args([
                     "--permission-mode",
-                    "default",
+                    "dontAsk",
                     "--disallowedTools",
                     "Bash,Edit,Write,NotebookEdit",
                 ]);
@@ -2136,14 +2636,17 @@ where
     Ok(out)
 }
 
-fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
+fn run_codex<FE>(cfg: &LlmConfig, req: &LlmRequest, on_event: &mut FE) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+{
     let bin = find_binary("codex").ok_or_else(|| LlmError::Exec {
         provider: "codex".into(),
         message: "Бинарник codex не найден в PATH".into(),
     })?;
-    let mut cmd = Command::new(bin);
+    let mut cmd = command_for_cli_binary(&bin);
     apply_proxy_env(&mut cmd, cfg);
-    cmd.args(["exec", "--skip-git-repo-check"]);
+    cmd.args(["exec", "--skip-git-repo-check", "--json"]);
     if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
         cmd.args(["-C", &cwd.to_string_lossy()]);
     }
@@ -2165,23 +2668,297 @@ fn run_codex(cfg: &LlmConfig, req: &LlmRequest) -> Result<String, LlmError> {
             }
         }
     } else {
-        cmd.args(["--sandbox", "read-only"]);
+        // Фоновые задачи без инструментов и MCP: быстро и без ожидания недоступных корпоративных серверов
+        cmd.args(["--sandbox", "read-only", "-c", "mcp_servers={}"]);
     }
     if let Some(m) = cfg.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         cmd.args(["--model", m]);
     }
     if let Some(e) = cfg.effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let norm_e = match e.to_ascii_lowercase().as_str() {
-            "low" | "medium" | "high" => Some(e.to_ascii_lowercase()),
-            "xhigh" | "max" => Some("high".to_string()),
+            "low" | "medium" | "high" | "xhigh" => Some(e.to_ascii_lowercase()),
+            "max" => Some("xhigh".to_string()),
             _ => None,
         };
         if let Some(eff) = norm_e {
-            cmd.args(["-c", &format!("model_reasoning_effort={eff}")]);
+            // Строго валидный TOML: строковое значение в двойных кавычках
+            cmd.args(["-c", &format!("model_reasoning_effort=\"{eff}\"")]);
         }
     }
     cmd.arg("-");
-    run_cli_with_stdin("codex", cmd, &combine_prompt(req))
+    run_codex_stream_json(cmd, &combine_prompt(req), on_event)
+}
+
+/// Извлечь события (`TextDelta`, `ToolUse`, `ToolResult`), финальный текст или ошибку
+/// из одной JSONL-строки `codex exec --json`.
+fn parse_codex_json_events(
+    line: &str,
+) -> (Vec<AssistantStreamEvent>, Option<String>, Option<String>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+        return (Vec::new(), None, None);
+    };
+    let kind = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match kind {
+        "item.started" => {
+            let Some(item) = val.get("item") else {
+                return (Vec::new(), None, None);
+            };
+            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            match item_type {
+                "command_execution" => {
+                    let summary = item
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_tool_preview(s, 140))
+                        .unwrap_or_default();
+                    (
+                        vec![AssistantStreamEvent::ToolUse {
+                            id,
+                            name: "Bash".into(),
+                            summary,
+                        }],
+                        None,
+                        None,
+                    )
+                }
+                "mcp_tool_call" => {
+                    let name = item
+                        .get("tool")
+                        .or_else(|| item.get("server"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("MCP")
+                        .to_string();
+                    let summary = item
+                        .get("arguments")
+                        .map(summarize_json_input)
+                        .unwrap_or_default();
+                    (
+                        vec![AssistantStreamEvent::ToolUse { id, name, summary }],
+                        None,
+                        None,
+                    )
+                }
+                _ => (Vec::new(), None, None),
+            }
+        }
+        "item.completed" => {
+            let Some(item) = val.get("item") else {
+                return (Vec::new(), None, None);
+            };
+            let item_type = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            let id = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            match item_type {
+                "agent_message" => {
+                    let text = item
+                        .get("text")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    let events = text
+                        .as_ref()
+                        .map(|t| {
+                            vec![AssistantStreamEvent::TextDelta {
+                                delta: t.clone(),
+                            }]
+                        })
+                        .unwrap_or_default();
+                    (events, text, None)
+                }
+                "command_execution" if !id.is_empty() => {
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let exit_code = item.get("exit_code").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let ok = status != "failed" && exit_code == 0;
+                    let preview = item
+                        .get("aggregated_output")
+                        .and_then(|v| v.as_str())
+                        .map(|s| truncate_tool_preview(s, 180))
+                        .unwrap_or_default();
+                    (
+                        vec![AssistantStreamEvent::ToolResult { id, ok, preview }],
+                        None,
+                        None,
+                    )
+                }
+                "mcp_tool_call" if !id.is_empty() => {
+                    let status = item.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                    let ok = status != "failed" && item.get("error").is_none();
+                    let preview = item
+                        .get("result")
+                        .or_else(|| item.get("error"))
+                        .map(summarize_json_input)
+                        .unwrap_or_default();
+                    (
+                        vec![AssistantStreamEvent::ToolResult { id, ok, preview }],
+                        None,
+                        None,
+                    )
+                }
+                _ => (Vec::new(), None, None),
+            }
+        }
+        "turn.failed" | "error" => {
+            let msg = val
+                .pointer("/error/message")
+                .or_else(|| val.get("message"))
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| "Ошибка выполнения codex".into());
+            (Vec::new(), None, Some(msg))
+        }
+        _ => (Vec::new(), None, None),
+    }
+}
+
+fn run_codex_stream_json<FE>(
+    mut cmd: Command,
+    input: &str,
+    on_event: &mut FE,
+) -> Result<String, LlmError>
+where
+    FE: FnMut(AssistantStreamEvent),
+{
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let mut child = ChildGuard(
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: "codex".into(),
+                message: e.to_string(),
+            })?,
+    );
+    if let Some(mut stdin) = child.0.stdin.take() {
+        let bytes = input.as_bytes().to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&bytes);
+            let _ = stdin.flush();
+        });
+    }
+    let stdout = child.0.stdout.take().ok_or_else(|| LlmError::Exec {
+        provider: "codex".into(),
+        message: "Не удалось открыть stdout codex".into(),
+    })?;
+    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    });
+
+    let (tx, rx) = mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let reader = BufReader::new(stdout);
+        for line in reader.lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+
+    let deadline = Instant::now() + CLI_TIMEOUT;
+    let mut messages: Vec<String> = Vec::new();
+    let mut raw_fallback: Vec<String> = Vec::new();
+    let mut saw_json = false;
+    let mut error_msg: Option<String> = None;
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(LlmError::Exec {
+                provider: "codex".into(),
+                message: format!(
+                    "Превышен таймаут ожидания ответа CLI ({} с)",
+                    CLI_TIMEOUT.as_secs()
+                ),
+            });
+        }
+        let wait = (deadline - now).min(Duration::from_secs(2));
+        match rx.recv_timeout(wait) {
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if trimmed.starts_with('{') && serde_json::from_str::<serde_json::Value>(trimmed).is_ok() {
+                    saw_json = true;
+                    let (events, text, err) = parse_codex_json_events(trimmed);
+                    for ev in events {
+                        on_event(ev);
+                    }
+                    if let Some(t) = text {
+                        messages.push(t);
+                    }
+                    if let Some(e) = err {
+                        error_msg = Some(e);
+                    }
+                } else {
+                    raw_fallback.push(line);
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+
+    let status = child.0.wait().map_err(|e| LlmError::Exec {
+        provider: "codex".into(),
+        message: e.to_string(),
+    })?;
+    let stderr = stderr_handle
+        .take()
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+
+    if let Some(err) = error_msg {
+        return Err(LlmError::Exec {
+            provider: "codex".into(),
+            message: err,
+        });
+    }
+    let joined = if !messages.is_empty() {
+        messages.join("\n\n")
+    } else if !saw_json {
+        raw_fallback.join("\n")
+    } else {
+        String::new()
+    };
+    if !status.success() && joined.trim().is_empty() {
+        return Err(LlmError::Exec {
+            provider: "codex".into(),
+            message: if stderr.is_empty() {
+                format!("Код выхода {status}")
+            } else {
+                stderr
+            },
+        });
+    }
+    if joined.trim().is_empty() {
+        return Err(LlmError::Exec {
+            provider: "codex".into(),
+            message: if stderr.is_empty() {
+                "Пустой ответ от codex".into()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(joined)
 }
 
 fn run_cli_with_stdin(provider: &str, cmd: Command, input: &str) -> Result<String, LlmError> {
@@ -2359,11 +3136,7 @@ where
             message: "Не указан URL OpenAI-совместимого API".into(),
         })?;
 
-    let url = if base.ends_with("/chat/completions") {
-        base.to_string()
-    } else {
-        format!("{}/chat/completions", base.trim_end_matches('/'))
-    };
+    let (url, _) = openai_api_endpoints(base);
     let is_ollama = base.contains(":11434");
 
     let model = cfg
@@ -2407,7 +3180,13 @@ where
 
         match request.send(payload) {
             Ok(mut resp) => {
-                if use_stream {
+                let content_type = resp
+                    .headers()
+                    .get("content-type")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if use_stream && !content_type.contains("application/json") {
                     let mut full = String::new();
                     let reader = BufReader::new(resp.body_mut().as_reader());
                     for line in reader.lines().map_while(Result::ok) {
@@ -2431,14 +3210,24 @@ where
                     provider: "openai".into(),
                     message: e.to_string(),
                 })?;
-                return json
+                let text = json
                     .pointer("/choices/0/message/content")
                     .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| {
+                        json.pointer("/choices/0/message/reasoning_content")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                    })
                     .map(String::from)
                     .ok_or_else(|| LlmError::Exec {
                         provider: "openai".into(),
                         message: "Пустой ответ от OpenAI-совместимого API".into(),
-                    });
+                    })?;
+                if use_stream {
+                    on_chunk(&text);
+                }
+                return Ok(text);
             }
             Err(ureq::Error::StatusCode(400)) if use_stream => {
                 warn!("Сервер OpenAI API вернул HTTP 400 на stream=true — повторяю без стриминга");
@@ -2840,8 +3629,322 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         assert_eq!(resolve_proxy_url(Some("off")), None);
         assert_eq!(resolve_proxy_url(Some("none")), None);
         assert_eq!(resolve_proxy_url(Some("direct")), None);
-        // "system" никогда не возвращается буквально строкой "system"
+        assert!(is_proxy_disabled(Some("none")));
+        assert!(is_proxy_disabled(Some("OFF")));
+        assert!(!is_proxy_disabled(Some("system")));
+        // "system" и невалидные слова никогда не возвращаются буквально как прокси
         assert_ne!(resolve_proxy_url(Some("system")).as_deref(), Some("system"));
+        assert_eq!(resolve_proxy_url(Some("not-a-proxy")), None);
+        assert_eq!(resolve_proxy_url(Some("ftp://127.0.0.1:21")), None);
+    }
+
+    #[test]
+    fn parses_codex_json_events_and_tools() {
+        let (ev1, text1, err1) = parse_codex_json_events(
+            r#"{"type":"item.started","item":{"id":"item_1","type":"command_execution","command":"ls -la","status":"in_progress"}}"#,
+        );
+        assert!(text1.is_none() && err1.is_none());
+        assert_eq!(ev1.len(), 1);
+        match &ev1[0] {
+            AssistantStreamEvent::ToolUse { id, name, summary } => {
+                assert_eq!(id, "item_1");
+                assert_eq!(name, "Bash");
+                assert_eq!(summary, "ls -la");
+            }
+            _ => panic!("expected ToolUse"),
+        }
+
+        let (ev2, _, _) = parse_codex_json_events(
+            r#"{"type":"item.completed","item":{"id":"item_1","type":"command_execution","command":"ls -la","aggregated_output":"ok","exit_code":0,"status":"completed"}}"#,
+        );
+        assert_eq!(ev2.len(), 1);
+        match &ev2[0] {
+            AssistantStreamEvent::ToolResult { id, ok, preview } => {
+                assert_eq!(id, "item_1");
+                assert!(*ok);
+                assert_eq!(preview, "ok");
+            }
+            _ => panic!("expected ToolResult"),
+        }
+
+        let (ev3, text3, err3) = parse_codex_json_events(
+            r#"{"type":"item.completed","item":{"id":"item_2","type":"agent_message","text":"Готово"}}"#,
+        );
+        assert_eq!(text3.as_deref(), Some("Готово"));
+        assert!(err3.is_none());
+        assert_eq!(ev3.len(), 1);
+
+        let (_, _, err4) = parse_codex_json_events(
+            r#"{"type":"turn.failed","error":{"message":"Authentication required"}}"#,
+        );
+        assert_eq!(err4.as_deref(), Some("Authentication required"));
+    }
+
+    #[test]
+    fn normalizes_openai_endpoints_and_resolves_npm_shim() {
+        assert_eq!(
+            openai_api_endpoints("http://127.0.0.1:11434"),
+            (
+                "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+                "http://127.0.0.1:11434/v1/models".to_string()
+            )
+        );
+        assert_eq!(
+            openai_api_endpoints("https://api.example.com/v1/chat/completions"),
+            (
+                "https://api.example.com/v1/chat/completions".to_string(),
+                "https://api.example.com/v1/models".to_string()
+            )
+        );
+        assert_eq!(
+            openai_api_endpoints("https://openrouter.ai/api/v1/"),
+            (
+                "https://openrouter.ai/api/v1/chat/completions".to_string(),
+                "https://openrouter.ai/api/v1/models".to_string()
+            )
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script_dir = tmp.path().join("node_modules").join("codex").join("bin");
+        std::fs::create_dir_all(&script_dir).unwrap();
+        let script = script_dir.join("codex.js");
+        std::fs::write(&script, "console.log('ok');").unwrap();
+        let shim = tmp.path().join("codex.cmd");
+        std::fs::write(
+            &shim,
+            "@ECHO off\r\n\"%_prog%\"  \"%dp0%\\node_modules\\codex\\bin\\codex.js\" %*\r\n",
+        )
+        .unwrap();
+        let (_, resolved_script) = resolve_windows_npm_cmd_shim(&shim).unwrap();
+        assert_eq!(resolved_script, script);
+    }
+
+    #[test]
+    fn openai_mock_server_validates_models_check_and_sse_streaming() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut content_len: usize = 0;
+                while let Ok(n) = stream.read(&mut tmp) {
+                    if n == 0 {
+                        break;
+                    }
+                    req_buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req_buf[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(he) = header_end {
+                        if req_buf.len() >= he + content_len {
+                            break;
+                        }
+                    }
+                }
+                let req_str = String::from_utf8_lossy(&req_buf);
+                if req_str.starts_with("GET /v1/models") {
+                    let body = r#"{"data":[{"id":"qwen3:8b"},{"id":"llama3.3"}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else if req_str.contains("\"stream\":true") {
+                    let body = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"При\"}}]}\n\n",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"вет\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                } else {
+                    let body = r#"{"choices":[{"message":{"content":"OK"}}]}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        let cfg = LlmConfig {
+            provider: "openai".into(),
+            model: Some("qwen3:8b".into()),
+            effort: None,
+            openai_base_url: Some(format!("http://{addr}/v1")),
+            openai_api_key: Some("test-key".into()),
+            proxy: Some("none".into()),
+        };
+
+        // 1. list_provider_models
+        let models = list_provider_models(&cfg, Some("openai"));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "qwen3:8b");
+
+        // 2. test_provider_connection
+        let check = test_provider_connection(&cfg, Some("openai"));
+        assert!(check.ok, "unexpected error: {}", check.message);
+        assert_eq!(check.model.as_deref(), Some("qwen3:8b"));
+
+        // 3. complete_interactive (SSE streaming)
+        let mut chunks = Vec::new();
+        let resp = complete_interactive(
+            &cfg,
+            &LlmRequest {
+                prompt: "Скажи привет".into(),
+                allow_mcp: true,
+                ..Default::default()
+            },
+            |ev| {
+                if let AssistantStreamEvent::TextDelta { delta } = ev {
+                    chunks.push(delta);
+                }
+            },
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(resp.text, "Привет");
+        assert_eq!(chunks, vec!["При", "вет"]);
+
+        let _ = server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_cli_validates_claude_and_codex_streaming_flags_and_proxy() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_script = tmp.path().join("mock-claude");
+        std::fs::write(
+            &claude_script,
+            r#"#!/bin/sh
+# Проверяем, что прокси пришёл со схемой, а не буквально "system"
+case "$HTTPS_PROXY" in
+  http://127.0.0.1:1082) ;;
+  *) echo "BAD_PROXY:$HTTPS_PROXY" >&2; exit 2 ;;
+esac
+cat >/dev/null
+printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Read","input":{"file_path":"summary.md"}}]}}'
+printf '%s\n' '{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","is_error":false,"content":"ok"}]}}'
+printf '%s\n' '{"type":"stream_event","event":{"delta":{"text":"Привет от Claude"}}}'
+printf '%s\n' '{"type":"result","is_error":false,"result":"Привет от Claude"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&claude_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let codex_script = tmp.path().join("mock-codex");
+        std::fs::write(
+            &codex_script,
+            r#"#!/bin/sh
+# Проверяем, что при proxy="none" переменные прокси очищены
+if [ -n "$HTTPS_PROXY" ] || [ -n "$HTTP_PROXY" ]; then
+  echo "PROXY_NOT_CLEARED:$HTTPS_PROXY" >&2
+  exit 3
+fi
+cat >/dev/null
+printf '%s\n' '{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"ls","status":"in_progress"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"ls","aggregated_output":"transcript.md","exit_code":0,"status":"completed"}}'
+printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"Привет от Codex"}}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&codex_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 1. Claude stream-json + proxy
+        let cfg_claude = LlmConfig {
+            provider: "claude".into(),
+            model: Some("sonnet".into()),
+            effort: Some("medium".into()),
+            openai_base_url: None,
+            openai_api_key: None,
+            proxy: Some("127.0.0.1:1082".into()),
+        };
+        let mut cmd_claude = command_for_cli_binary(&claude_script);
+        apply_proxy_env(&mut cmd_claude, &cfg_claude);
+        let mut claude_events = Vec::new();
+        let claude_out =
+            run_claude_stream_json(cmd_claude, "Тест", &mut |ev| claude_events.push(ev)).unwrap();
+        assert_eq!(claude_out, "Привет от Claude");
+        assert_eq!(claude_events.len(), 3);
+
+        // 2. Codex --json + proxy=none
+        let cfg_codex = LlmConfig {
+            provider: "codex".into(),
+            model: Some("gpt-5.4".into()),
+            effort: Some("high".into()),
+            openai_base_url: None,
+            openai_api_key: None,
+            proxy: Some("none".into()),
+        };
+        let mut cmd_codex = command_for_cli_binary(&codex_script);
+        cmd_codex.env("HTTPS_PROXY", "http://should-be-removed:9999");
+        apply_proxy_env(&mut cmd_codex, &cfg_codex);
+        let mut codex_events = Vec::new();
+        let codex_out =
+            run_codex_stream_json(cmd_codex, "Тест", &mut |ev| codex_events.push(ev)).unwrap();
+        assert_eq!(codex_out, "Привет от Codex");
+        assert_eq!(codex_events.len(), 3);
+    }
+
+    #[test]
+    #[ignore = "Живая проверка локально установленного Antigravity CLI (agy)"]
+    fn live_agy_provider_validation() {
+        let cfg = LlmConfig {
+            provider: "agy".into(),
+            model: Some("gemini-4-neon-low".into()),
+            effort: None,
+            openai_base_url: None,
+            openai_api_key: None,
+            proxy: Some("system".into()),
+        };
+        let check = test_provider_connection(&cfg, Some("agy"));
+        assert!(check.ok, "agy handshake failed: {}", check.message);
+        let models = list_provider_models(&cfg, Some("agy"));
+        assert!(!models.is_empty(), "agy models returned empty list");
+        let resp = complete(
+            &cfg,
+            &LlmRequest {
+                system: "Ответь ровно одним словом: OK".into(),
+                prompt: "OK?".into(),
+                allow_mcp: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(
+            resp.text.to_uppercase().contains("OK"),
+            "unexpected agy reply: {}",
+            resp.text
+        );
     }
 
     #[test]

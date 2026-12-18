@@ -1006,6 +1006,16 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         { id: "opus", label: "Claude Opus 4" },
       ] as ModelOption[] as T;
 
+    case "test_llm_provider":
+      return {
+        provider: String(args?.provider ?? "agy"),
+        ok: true,
+        elapsed_ms: 420,
+        message: "Подключено (доступно моделей: 19)",
+        model: "gemini-4-neon-medium",
+        proxy_used: null,
+      } as T;
+
     case "get_hotwords":
       return hotwords as T;
     case "save_hotwords":

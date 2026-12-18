@@ -950,6 +950,28 @@ fn migrate_in_memory(val: &mut Value) {
             if let Some(e) = eff {
                 llm_obj.insert("effort".into(), Value::String(e));
             }
+        } else if llm_obj
+            .get("effort")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.trim().is_empty())
+        {
+            llm_obj.insert("effort".into(), Value::Null);
+        }
+        // Нормализация служебных значений `llm.proxy` из конфигов 0.x:
+        // "system" / "auto" / "" -> null (автоопределение системного прокси),
+        // "none" / "off" / "direct" -> "none" (прокси отключён).
+        if let Some(raw_proxy) = llm_obj.get("proxy").and_then(Value::as_str).map(str::trim) {
+            if raw_proxy.is_empty()
+                || raw_proxy.eq_ignore_ascii_case("system")
+                || raw_proxy.eq_ignore_ascii_case("auto")
+            {
+                llm_obj.insert("proxy".into(), Value::Null);
+            } else if raw_proxy.eq_ignore_ascii_case("none")
+                || raw_proxy.eq_ignore_ascii_case("off")
+                || raw_proxy.eq_ignore_ascii_case("direct")
+            {
+                llm_obj.insert("proxy".into(), Value::String("none".into()));
+            }
         }
         if let Some(b) = auto_analysis {
             llm_obj.entry("auto_analysis").or_insert(Value::Bool(b));
@@ -1166,5 +1188,24 @@ mod tests {
         let disk_val: Value = serde_json::from_str(&disk_raw).unwrap();
         assert_eq!(disk_val["hooks"]["on_finish"], json!("notify"));
         assert_eq!(disk_val["integrations"]["jira_projects"][0]["key"], json!("SMDEV"));
+    }
+
+    #[test]
+    fn normalizes_legacy_llm_proxy_and_empty_effort() {
+        let cfg_sys = Settings::from_json_str(
+            r#"{"version":3,"llm":{"provider":"agy","model":"gemini-4-hydrogen-medium","effort":"","proxy":"system"}}"#,
+        );
+        assert_eq!(cfg_sys.llm.proxy, None);
+        assert_eq!(cfg_sys.llm.effort, None);
+
+        let cfg_off = Settings::from_json_str(
+            r#"{"version":3,"llm":{"provider":"claude","proxy":"OFF"}}"#,
+        );
+        assert_eq!(cfg_off.llm.proxy.as_deref(), Some("none"));
+
+        let cfg_url = Settings::from_json_str(
+            r#"{"version":3,"llm":{"provider":"codex","proxy":"http://127.0.0.1:1082"}}"#,
+        );
+        assert_eq!(cfg_url.llm.proxy.as_deref(), Some("http://127.0.0.1:1082"));
     }
 }

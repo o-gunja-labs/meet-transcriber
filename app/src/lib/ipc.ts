@@ -31,6 +31,7 @@ import type {
   ModelStatus,
   OwnerVoiceStatus,
   ProcessTapCheck,
+  ProviderCheckResult,
   ProviderInfo,
   RecordingDetail,
   RecordingSnapshot,
@@ -247,6 +248,8 @@ export const api = {
     invoke<void>("delete_voice_avatar", { name }),
   listLlmModels: (provider?: string | null) =>
     invoke<ModelOption[]>("list_llm_models", { provider: provider ?? null }),
+  testLlmProvider: (provider?: string | null) =>
+    invoke<ProviderCheckResult>("test_llm_provider", { provider: provider ?? null }),
   getDiagnostics: () => invoke<DiagnosticsPayload>("get_diagnostics"),
   checkForUpdates: () => invoke<UpdateInfo>("check_for_updates"),
   notifyUpdateAvailable: (version: string, isPrerelease = false) =>

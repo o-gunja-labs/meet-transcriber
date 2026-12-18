@@ -20,9 +20,9 @@ use meet_llm::{
     ask_assistant_interactive as llm_ask_assistant_interactive,
     clear_chat as llm_clear_chat, detect_providers, generate_analysis as llm_generate_analysis,
     generate_summary as llm_generate_summary, generate_title as llm_generate_title,
-    list_provider_models,
+    list_provider_models, test_provider_connection,
     preview_improve_transcript as llm_preview_improve_transcript, AssistantStreamEvent,
-    ConsentPrompt, ImproveEdit, LlmConfig, ModelOption, ProviderInfo,
+    ConsentPrompt, ImproveEdit, LlmConfig, ModelOption, ProviderCheckResult, ProviderInfo,
 };
 use meet_ml::models::ModelStatus;
 use meet_ml::SplitPreview;
@@ -1295,6 +1295,17 @@ pub async fn list_llm_models(
 ) -> Result<Vec<ModelOption>, String> {
     let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
     tokio::task::spawn_blocking(move || list_provider_models(&cfg, provider.as_deref()))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn test_llm_provider(
+    state: State<'_, AppState>,
+    provider: Option<String>,
+) -> Result<ProviderCheckResult, String> {
+    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    tokio::task::spawn_blocking(move || test_provider_connection(&cfg, provider.as_deref()))
         .await
         .map_err(|e| e.to_string())
 }

@@ -1,13 +1,21 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { CheckCircle2, CircleDashed, Plus, RefreshCw, X } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  CircleDashed,
+  Loader2,
+  Plus,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { InfoTip } from "../../components/ui/info-tip";
 import { SelectField } from "../../components/ui/select";
 import { Switch } from "../../components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "../../components/ui/tooltip";
 import { api } from "../../lib/ipc";
-import type { Settings } from "../../lib/types";
+import type { ProviderCheckResult, Settings } from "../../lib/types";
 
 interface Props {
   settings: Settings;
@@ -17,6 +25,8 @@ interface Props {
 export function AiSettings({ settings, onPatch }: Props) {
   const [newExclude, setNewExclude] = useState("");
   const [newWakeWord, setNewWakeWord] = useState("");
+  const [checkResults, setCheckResults] = useState<Record<string, ProviderCheckResult>>({});
+  const [checkingIds, setCheckingIds] = useState<Record<string, boolean>>({});
   const wakeWords = settings.assist.wake_words ?? [];
 
   const { data: providers = [], refetch, isFetching } = useQuery({
@@ -24,6 +34,34 @@ export function AiSettings({ settings, onPatch }: Props) {
     queryFn: api.listLlmProviders,
     staleTime: 15_000,
   });
+
+  const checkProvider = async (providerId: string) => {
+    setCheckingIds((prev) => ({ ...prev, [providerId]: true }));
+    try {
+      const res = await api.testLlmProvider(providerId);
+      setCheckResults((prev) => ({ ...prev, [providerId]: res }));
+    } catch (err) {
+      setCheckResults((prev) => ({
+        ...prev,
+        [providerId]: {
+          provider: providerId,
+          ok: false,
+          elapsed_ms: 0,
+          message: err instanceof Error ? err.message : String(err),
+          model: null,
+          proxy_used: null,
+        },
+      }));
+    } finally {
+      setCheckingIds((prev) => ({ ...prev, [providerId]: false }));
+    }
+  };
+
+  const checkAllAvailable = async () => {
+    await refetch();
+    const targets = providers.filter((p) => p.available).map((p) => p.id);
+    await Promise.all(targets.map((id) => checkProvider(id)));
+  };
 
   const {
     data: models = [],
@@ -71,38 +109,104 @@ export function AiSettings({ settings, onPatch }: Props) {
             <TooltipTrigger asChild>
               <button
                 type="button"
-                onClick={() => refetch()}
+                onClick={checkAllAvailable}
                 className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
               >
-                <RefreshCw className={`h-3 w-3 ${isFetching ? "animate-spin" : ""}`} />
-                Проверить
+                <RefreshCw
+                  className={`h-3 w-3 ${
+                    isFetching || Object.values(checkingIds).some(Boolean)
+                      ? "animate-spin"
+                      : ""
+                  }`}
+                />
+                Проверить подключение
               </button>
             </TooltipTrigger>
-            <TooltipContent side="bottom">Повторно проверить доступные сервисы</TooltipContent>
+            <TooltipContent side="bottom">
+              Обновить список сервисов и проверить живое подключение ко всем найденным агентам
+            </TooltipContent>
           </Tooltip>
         </div>
         <div className="divide-y divide-separator/50 px-4">
-          {providers.map((p) => (
-            <div key={p.id} className="flex items-center justify-between gap-4 py-3">
-              <div className="min-w-0">
-                <div className="text-xs font-medium">{p.name}</div>
-                <div className="truncate text-[11px] text-muted">
-                  {p.binary_path ?? p.hint}
+          {providers.map((p) => {
+            const check = checkResults[p.id];
+            const busy = Boolean(checkingIds[p.id]);
+            return (
+              <div key={p.id} className="space-y-1.5 py-3">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium">{p.name}</div>
+                    <div className="truncate text-[11px] text-muted">
+                      {p.binary_path ?? p.hint}
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {p.available && (
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => checkProvider(p.id)}
+                        className="rounded-lg border border-border/70 bg-surface px-2 py-0.5 text-[11px] text-foreground/80 transition-colors hover:bg-surface-secondary disabled:opacity-50"
+                      >
+                        {busy ? (
+                          <span className="flex items-center gap-1">
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                            Проверка
+                          </span>
+                        ) : (
+                          "Тест"
+                        )}
+                      </button>
+                    )}
+                    {check ? (
+                      check.ok ? (
+                        <span className="flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          Работает
+                        </span>
+                      ) : (
+                        <span className="flex items-center gap-1 text-xs font-medium text-red-600 dark:text-red-400">
+                          <AlertCircle className="h-3.5 w-3.5" />
+                          Ошибка
+                        </span>
+                      )
+                    ) : p.available ? (
+                      <span className="flex items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
+                        <CheckCircle2 className="h-3.5 w-3.5" />
+                        Найден
+                      </span>
+                    ) : (
+                      <span className="flex items-center gap-1 text-xs text-muted">
+                        <CircleDashed className="h-3.5 w-3.5" />
+                        Не настроен
+                      </span>
+                    )}
+                  </div>
                 </div>
+                {check && (
+                  <div
+                    className={`rounded-lg px-2.5 py-1.5 text-[11px] leading-snug ${
+                      check.ok
+                        ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "bg-red-500/10 text-red-700 dark:text-red-300"
+                    }`}
+                  >
+                    <div>
+                      {check.message}
+                      {check.elapsed_ms > 0 ? ` (${(check.elapsed_ms / 1000).toFixed(1)} с)` : ""}
+                    </div>
+                    {(check.model || check.proxy_used) && (
+                      <div className="mt-0.5 text-[10px] opacity-80">
+                        {check.model ? `Модель: ${check.model}` : ""}
+                        {check.model && check.proxy_used ? ", " : ""}
+                        {check.proxy_used ? `прокси: ${check.proxy_used}` : ""}
+                      </div>
+                    )}
+                  </div>
+                )}
               </div>
-              {p.available ? (
-                <span className="flex shrink-0 items-center gap-1 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                  <CheckCircle2 className="h-3.5 w-3.5" />
-                  Готов
-                </span>
-              ) : (
-                <span className="flex shrink-0 items-center gap-1 text-xs text-muted">
-                  <CircleDashed className="h-3.5 w-3.5" />
-                  Не настроен
-                </span>
-              )}
-            </div>
-          ))}
+            );
+          })}
         </div>
       </section>
 
@@ -132,7 +236,16 @@ export function AiSettings({ settings, onPatch }: Props) {
             <SelectField
               aria-label="Провайдер ИИ"
               value={settings.llm.provider}
-              onValueChange={(v) => onPatch({ llm: { provider: v } })}
+              onValueChange={(v) =>
+                onPatch({
+                  llm: {
+                    provider: v,
+                    // Сбрасываем выбранную модель при смене провайдера, чтобы модель от одного
+                    // агента (например gemini-4-neon) не уходила в другой (claude или codex).
+                    ...(v !== settings.llm.provider ? { model: null } : {}),
+                  },
+                })
+              }
               options={[
                 { value: "auto", label: "Автоматически" },
                 { value: "agy", label: "Antigravity" },
@@ -168,6 +281,7 @@ export function AiSettings({ settings, onPatch }: Props) {
               />
             ) : (
               <input
+                key={settings.llm.provider}
                 defaultValue={settings.llm.model ?? ""}
                 onBlur={(e) =>
                   onPatch({ llm: { model: e.target.value.trim() || null } })
@@ -264,19 +378,29 @@ export function AiSettings({ settings, onPatch }: Props) {
             <div>
               <div className="flex items-center gap-1.5 text-xs font-medium">
                 <span>Прокси для ИИ</span>
-                <InfoTip text="Если оставить пустым, Meet сам подхватит системный прокси или переменные HTTPS_PROXY." />
+                <InfoTip text="Если оставить пустым, Meet сам подхватит системный прокси или переменные HTTPS_PROXY. Чтобы отключить прокси полностью, введите none." />
               </div>
               <div className="text-[11px] text-muted">
-                Например http://127.0.0.1:7890 или socks5://127.0.0.1:1080
+                Например http://127.0.0.1:7890, socks5://127.0.0.1:1080 или none
               </div>
             </div>
             <input
+              key={settings.llm.proxy ?? "__empty__"}
               defaultValue={settings.llm.proxy ?? ""}
-              onBlur={(e) =>
+              onBlur={(e) => {
+                const raw = e.target.value.trim();
+                const norm =
+                  !raw ||
+                  raw.toLowerCase() === "system" ||
+                  raw.toLowerCase() === "auto"
+                    ? null
+                    : raw.toLowerCase() === "off" || raw.toLowerCase() === "direct"
+                      ? "none"
+                      : raw;
                 onPatch({
-                  llm: { proxy: e.target.value.trim() || null },
-                })
-              }
+                  llm: { proxy: norm },
+                });
+              }}
               placeholder="Авто (системный)"
               className="w-56 rounded-xl bg-surface px-2.5 py-1.5 font-mono text-[11px] outline-none ring-1 ring-border/50 focus:ring-2 focus:ring-accent/50"
             />

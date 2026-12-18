@@ -315,6 +315,7 @@ fn main() {
             commands::pick_and_set_voice_avatar,
             commands::delete_voice_avatar,
             commands::list_llm_models,
+            commands::test_llm_provider,
             commands::get_diagnostics,
             commands::check_for_updates,
             commands::notify_update_available,

@@ -487,6 +487,15 @@ export interface ModelOption {
   label: string;
 }
 
+export interface ProviderCheckResult {
+  provider: string;
+  ok: boolean;
+  elapsed_ms: number;
+  message: string;
+  model: string | null;
+  proxy_used: string | null;
+}
+
 export interface DiagnosticsPayload {
   version: string;
   platform: string;

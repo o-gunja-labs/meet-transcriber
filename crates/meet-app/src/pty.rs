@@ -373,7 +373,9 @@ fn build_agent_command(
                     .to_string()
             })?;
             let mut c = command_builder_for_bin(bin);
-            c.args(["-c", &format!("developer_instructions={AGENT_PROMPT}")]);
+            let quoted_prompt = serde_json::to_string(AGENT_PROMPT)
+                .unwrap_or_else(|_| format!("\"{}\"", AGENT_PROMPT.replace('"', "'")));
+            c.args(["-c", &format!("developer_instructions={quoted_prompt}")]);
             if let Some(ref kb) = kb_dir {
                 c.args(["--add-dir", &kb.to_string_lossy()]);
             }
@@ -418,7 +420,18 @@ fn sanitize_pty_env(
             cmd.env("MEET_API_TOKEN_FILE", token_file.to_string_lossy().as_ref());
         }
     }
-    if let Some(proxy) = meet_llm::resolve_proxy_url(settings.llm.proxy.as_deref()) {
+    if meet_llm::is_proxy_disabled(settings.llm.proxy.as_deref()) {
+        for key in [
+            "HTTP_PROXY",
+            "HTTPS_PROXY",
+            "http_proxy",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            cmd.env_remove(key);
+        }
+    } else if let Some(proxy) = meet_llm::resolve_proxy_url(settings.llm.proxy.as_deref()) {
         cmd.env("HTTP_PROXY", &proxy);
         cmd.env("HTTPS_PROXY", &proxy);
         cmd.env("http_proxy", &proxy);
