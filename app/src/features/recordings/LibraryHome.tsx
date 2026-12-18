@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AudioLines, ChevronRight, Circle, Upload } from "lucide-react";
+import { AudioLines, ChevronRight, Mic, Sparkles, Upload } from "lucide-react";
 import { MeetRingMark } from "../../components/MeetRingMark";
 import { Button } from "../../components/ui/button";
 import { categoryLabel, formatDateTime, formatShortDuration } from "../../lib/format";
@@ -21,7 +21,7 @@ interface Props {
   recordings: RecordingSummary[];
   totalCount: number;
   autoRecord: Settings["auto_record"];
-  onStartRecord: () => void;
+  onStartRecord: (withAssistant: boolean) => void;
   onSelectRecording: (id: string) => void;
 }
 
@@ -147,10 +147,20 @@ export function LibraryHome({
               variant="default"
               disabled={recording.active}
               className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
-              onClick={onStartRecord}
+              onClick={() => onStartRecord(true)}
             >
-              <Circle className="h-2.5 w-2.5 fill-current" />
-              {recording.active ? "Запись уже идёт" : "Начать запись"}
+              <Sparkles className="h-3.5 w-3.5" />
+              {recording.active ? "Запись уже идёт" : "С ассистентом"}
+            </Button>
+            <Button
+              size="default"
+              variant="secondary"
+              disabled={recording.active}
+              className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
+              onClick={() => onStartRecord(false)}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              Без ассистента
             </Button>
             <Button
               size="default"
@@ -238,10 +248,20 @@ export function LibraryHome({
               variant="default"
               disabled={recording.active}
               className="meet-glass-cta h-9 gap-2 rounded-xl px-4 text-xs font-medium"
-              onClick={onStartRecord}
+              onClick={() => onStartRecord(true)}
             >
-              <Circle className="h-2.5 w-2.5 fill-current" />
-              {recording.active ? "Запись уже идёт" : "Начать запись"}
+              <Sparkles className="h-3.5 w-3.5" />
+              {recording.active ? "Запись уже идёт" : "С ассистентом"}
+            </Button>
+            <Button
+              size="default"
+              variant="secondary"
+              disabled={recording.active}
+              className="h-9 gap-2 rounded-xl px-4 text-xs font-medium"
+              onClick={() => onStartRecord(false)}
+            >
+              <Mic className="h-3.5 w-3.5" />
+              Без ассистента
             </Button>
             <Button
               size="default"

@@ -27,6 +27,7 @@ interface Props {
   onOpenTerms?: () => void;
   onOpenWhatsNew?: () => void;
   onToggleRecord: () => void;
+  onStartRecord?: (withAssistant: boolean) => void;
   isDark: boolean;
   isMac?: boolean;
 }
@@ -37,6 +38,7 @@ export function CommandPalette({
   onOpenTerms,
   onOpenWhatsNew,
   onToggleRecord,
+  onStartRecord,
   isDark,
   isMac = true,
 }: Props) {
@@ -73,13 +75,32 @@ export function CommandPalette({
 
   const actions = useMemo(
     () => [
-      {
-        id: "act-record",
-        label: isRecording ? "Остановить текущую запись" : "Начать новую запись",
-        shortcut: `${mod}R`,
-        icon: isRecording ? Square : Mic,
-        run: onToggleRecord,
-      },
+      ...(isRecording
+        ? [
+            {
+              id: "act-record",
+              label: "Остановить текущую запись",
+              shortcut: `${mod}R`,
+              icon: Square,
+              run: onToggleRecord,
+            },
+          ]
+        : [
+            {
+              id: "act-record-assist",
+              label: "Начать запись с ассистентом",
+              shortcut: `${mod}R`,
+              icon: Sparkles,
+              run: () => (onStartRecord ? onStartRecord(true) : onToggleRecord()),
+            },
+            {
+              id: "act-record-plain",
+              label: "Начать запись без ассистента",
+              shortcut: null,
+              icon: Mic,
+              run: () => (onStartRecord ? onStartRecord(false) : onToggleRecord()),
+            },
+          ]),
       ...(selectedId
         ? [
             {
@@ -160,6 +181,7 @@ export function CommandPalette({
       mod,
       onOpenTerms,
       onOpenWhatsNew,
+      onStartRecord,
       onSync,
       onToggleRecord,
       onToggleTheme,

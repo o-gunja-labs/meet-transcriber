@@ -541,6 +541,22 @@ export function App() {
     patchSettingsMut.mutate({ ui: { theme: isDark ? "light" : "dark" } });
   }, [isDark, patchSettingsMut]);
 
+  const handleStartRecord = useCallback(
+    async (withAssistant: boolean) => {
+      try {
+        if (useRecordingStore.getState().recording.active) return;
+        const snap = await api.startRecording(null, false, withAssistant);
+        if (snap) useRecordingStore.getState().setRecording(snap);
+        setSection("recordings");
+        selectRecording(ACTIVE_RECORDING_ID);
+        clearToast();
+      } catch (err) {
+        showToast(String(err), "error");
+      }
+    },
+    [clearToast, selectRecording, setSection, showToast],
+  );
+
   const handleToggleRecord = useCallback(async () => {
     try {
       const active = useRecordingStore.getState().recording.active;
@@ -553,17 +569,14 @@ export function App() {
           selectRecording(fin.id);
           setSection("recordings");
         }
+        clearToast();
       } else {
-        const snap = await api.startRecording(null, false);
-        if (snap) useRecordingStore.getState().setRecording(snap);
-        setSection("recordings");
-        selectRecording(ACTIVE_RECORDING_ID);
+        await handleStartRecord(true);
       }
-      clearToast();
     } catch (err) {
       showToast(String(err), "error");
     }
-  }, [clearToast, qc, selectRecording, setSection, showToast]);
+  }, [clearToast, handleStartRecord, qc, selectRecording, setSection, showToast]);
 
   // Горячая клавиша ⌘R / Ctrl+R для старта/остановки записи (не мешает Ctrl+R в PTY-терминале)
   useEffect(() => {
@@ -657,6 +670,9 @@ export function App() {
           }}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
+          }}
+          onStartRecord={(withAssistant) => {
+            handleStartRecord(withAssistant).catch(() => {});
           }}
         />
 
@@ -796,8 +812,8 @@ export function App() {
                       recordings={recordings}
                       totalCount={bootstrap.stats.total_recordings}
                       autoRecord={bootstrap.settings.auto_record}
-                      onStartRecord={() => {
-                        handleToggleRecord().catch(() => {});
+                      onStartRecord={(withAssistant) => {
+                        handleStartRecord(withAssistant).catch(() => {});
                       }}
                       onSelectRecording={(id) => selectRecording(id)}
                     />
@@ -849,6 +865,9 @@ export function App() {
           onOpenWhatsNew={() => setWhatsNewOpen(true)}
           onToggleRecord={() => {
             handleToggleRecord().catch(() => {});
+          }}
+          onStartRecord={(withAssistant) => {
+            handleStartRecord(withAssistant).catch(() => {});
           }}
         />
 

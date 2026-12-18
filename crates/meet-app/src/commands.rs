@@ -381,10 +381,12 @@ pub async fn start_recording(
     state: State<'_, AppState>,
     title: Option<String>,
     temporary: Option<bool>,
+    with_assistant: Option<bool>,
 ) -> Result<RecordingSnapshot, String> {
     let recorder = state.recorder.clone();
     let temp = temporary.unwrap_or(false);
-    tokio::task::spawn_blocking(move || recorder.start_recording(title, temp))
+    let assist = with_assistant.unwrap_or(true);
+    tokio::task::spawn_blocking(move || recorder.start_recording(title, temp, assist))
         .await
         .map_err(|e| e.to_string())?
 }

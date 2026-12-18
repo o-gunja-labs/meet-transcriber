@@ -173,7 +173,7 @@ fn main() {
                         if recorder.is_recording() {
                             let _ = recorder.stop_recording(false);
                         } else {
-                            let _ = recorder.start_recording(None, false);
+                            let _ = recorder.start_recording(None, false, true);
                         }
                     });
                 }
@@ -564,7 +564,20 @@ pub(crate) fn build_tray_menu(
             )
         }
     } else {
-        let start_rec = MenuItem::with_id(app, "start_record", "Начать запись", true, None::<&str>)?;
+        let start_rec = MenuItem::with_id(
+            app,
+            "start_record",
+            "Начать запись (без ассистента)",
+            true,
+            None::<&str>,
+        )?;
+        let start_rec_assist = MenuItem::with_id(
+            app,
+            "start_record_assist",
+            "Начать запись с ассистентом",
+            true,
+            None::<&str>,
+        )?;
         let temp_rec = MenuItem::with_id(
             app,
             "temp_record",
@@ -580,6 +593,7 @@ pub(crate) fn build_tray_menu(
                 &open,
                 &open_hud,
                 &start_rec,
+                &start_rec_assist,
                 &temp_rec,
                 &toggle_auto,
                 &sep_bottom,
@@ -612,7 +626,17 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let recorder = app.state::<AppState>().recorder.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if !recorder.is_recording() {
-                        let _ = recorder.start_recording(None, false);
+                        let _ = recorder.start_recording(None, false, false);
+                    }
+                });
+            }
+            "start_record_assist" => {
+                let recorder = app.state::<AppState>().recorder.clone();
+                let handle = app.clone();
+                tauri::async_runtime::spawn_blocking(move || {
+                    if !recorder.is_recording() {
+                        let _ = recorder.start_recording(None, false, true);
+                        let _ = windows::open_live_hud(&handle);
                     }
                 });
             }
@@ -629,7 +653,7 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
                 let handle = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if !recorder.is_recording() {
-                        let _ = recorder.start_recording(Some("Временная встреча".into()), true);
+                        let _ = recorder.start_recording(Some("Временная встреча".into()), true, true);
                         let _ = windows::open_live_hud(&handle);
                     }
                 });

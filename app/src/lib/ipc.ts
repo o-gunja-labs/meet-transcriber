@@ -96,10 +96,15 @@ export const api = {
   pickAndImportAudio: () =>
     invoke<RecordingSummary | null>("pick_and_import_audio"),
   listJobs: () => invoke<JobInfo[]>("list_jobs"),
-  startRecording: (title?: string | null, temporary = false) =>
+  startRecording: (
+    title?: string | null,
+    temporary = false,
+    withAssistant = true,
+  ) =>
     invoke<RecordingSnapshot>("start_recording", {
       title: title ?? null,
       temporary,
+      withAssistant,
     }),
   stopRecording: (discard = false) =>
     invoke<FinishedRecording>("stop_recording", { discard }),

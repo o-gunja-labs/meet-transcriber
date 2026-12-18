@@ -508,7 +508,7 @@ impl RecorderManager {
                     }
                     info!(app = %app, "Автозапись: обнаружен звонок");
                     let app_label = app.clone();
-                    if let Err(e) = this.start_recording_inner(title, false, true, Some(app)) {
+                    if let Err(e) = this.start_recording_inner(title, false, true, Some(app), true) {
                         warn!(error = %e, "Автозапись не смогла стартовать");
                     } else {
                         this.send_notification(
@@ -1522,8 +1522,9 @@ impl RecorderManager {
         &self,
         title: Option<String>,
         temporary: bool,
+        with_assistant: bool,
     ) -> Result<RecordingSnapshot, String> {
-        self.start_recording_inner(title, temporary, false, None)
+        self.start_recording_inner(title, temporary, false, None, with_assistant)
     }
 
     fn start_recording_inner(
@@ -1532,6 +1533,7 @@ impl RecorderManager {
         temporary: bool,
         auto_started: bool,
         call_app: Option<String>,
+        with_assistant: bool,
     ) -> Result<RecordingSnapshot, String> {
         let mut guard = self
             .session
@@ -1647,6 +1649,11 @@ impl RecorderManager {
             mic_dedupe,
         );
 
+        // Режим «без ассистента» ставит фонового агента на паузу (`live_dnd = true`):
+        // запись и живая локальная расшифровка работают полностью, но к LLM ничего не отправляется.
+        let dnd = !with_assistant;
+        self.live_dnd.store(dnd, Ordering::SeqCst);
+        self.emit_event("live:dnd_updated", &dnd);
         self.live_yolo.store(false, Ordering::SeqCst);
         self.emit_event("live:yolo_updated", &false);
         self.emit_event("live:auto_slides_updated", &default_auto_slides);
@@ -2011,6 +2018,8 @@ impl RecorderManager {
                 let _ = std::fs::remove_dir_all(tmp_dir);
             }
         }
+        self.live_dnd.store(false, Ordering::SeqCst);
+        self.emit_event("live:dnd_updated", &false);
         self.live_yolo.store(false, Ordering::SeqCst);
         self.emit_event("live:yolo_updated", &false);
         self.emit_event("live:agenda_updated", &Vec::<AgendaItem>::new());

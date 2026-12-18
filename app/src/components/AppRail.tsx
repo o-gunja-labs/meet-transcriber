@@ -16,6 +16,12 @@ import { useRecordingStore } from "../lib/recordingStore";
 import { useUiStore, type AppSection } from "../lib/store";
 import { RecordingElapsed } from "./RecordingLiveTelemetry";
 import { Button } from "./ui/button";
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "./ui/dropdown-menu";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
 
 interface Props {
@@ -25,6 +31,7 @@ interface Props {
   availableUpdateVersion?: string | null;
   onSync: () => void;
   onToggleRecord: () => void;
+  onStartRecord: (withAssistant: boolean) => void;
   onOpenWhatsNew?: () => void;
   onOpenUpdate?: () => void;
 }
@@ -63,6 +70,7 @@ export function AppRail({
   availableUpdateVersion,
   onSync,
   onToggleRecord,
+  onStartRecord,
   onOpenWhatsNew,
   onOpenUpdate,
 }: Props) {
@@ -88,32 +96,56 @@ export function AppRail({
       }`}
     >
       <div className={`flex flex-col items-center gap-2 ${isMac ? "pt-8" : "pt-1"}`}>
-        <Tooltip>
-          <TooltipTrigger asChild>
-            <Button
-              size="icon"
-              variant={recording.active ? "destructive" : "default"}
-              aria-label={recording.active ? "Остановить запись" : "Начать запись"}
-              className={`meet-glass-cta relative h-9 w-9 rounded-xl ${
-                recording.active ? "animate-pulse" : ""
-              }`}
-              onClick={onToggleRecord}
-            >
-              {recording.active ? (
+        {recording.active ? (
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <Button
+                size="icon"
+                variant="destructive"
+                aria-label="Остановить запись"
+                className="meet-glass-cta relative h-9 w-9 animate-pulse rounded-xl"
+                onClick={onToggleRecord}
+              >
                 <Square className="h-3.5 w-3.5 fill-current" />
-              ) : (
-                <Mic className="h-4 w-4" />
-              )}
-              {hasCallDetected && (
-                <span
-                  aria-hidden="true"
-                  className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface bg-emerald-500"
-                />
-              )}
-            </Button>
-          </TooltipTrigger>
-          <TooltipContent side="right">{recordTooltip}</TooltipContent>
-        </Tooltip>
+              </Button>
+            </TooltipTrigger>
+            <TooltipContent side="right">{recordTooltip}</TooltipContent>
+          </Tooltip>
+        ) : (
+          <DropdownMenu>
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <DropdownMenuTrigger asChild>
+                  <Button
+                    size="icon"
+                    variant="default"
+                    aria-label="Начать запись"
+                    className="meet-glass-cta relative h-9 w-9 rounded-xl"
+                  >
+                    <Mic className="h-4 w-4" />
+                    {hasCallDetected && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute -right-0.5 -top-0.5 h-2.5 w-2.5 rounded-full border-2 border-surface bg-emerald-500"
+                      />
+                    )}
+                  </Button>
+                </DropdownMenuTrigger>
+              </TooltipTrigger>
+              <TooltipContent side="right">{recordTooltip}</TooltipContent>
+            </Tooltip>
+            <DropdownMenuContent side="right" align="start" className="w-56">
+              <DropdownMenuItem onSelect={() => onStartRecord(true)}>
+                <Sparkles className="mr-2 h-3.5 w-3.5 text-accent" />
+                Запись с ассистентом
+              </DropdownMenuItem>
+              <DropdownMenuItem onSelect={() => onStartRecord(false)}>
+                <Mic className="mr-2 h-3.5 w-3.5 text-muted" />
+                Запись без ассистента
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        )}
 
         {recording.active && (
           <RecordingElapsed className="font-mono text-[10px] font-semibold tabular-nums text-rose-500" />

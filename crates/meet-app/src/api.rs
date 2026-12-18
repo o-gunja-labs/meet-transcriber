@@ -912,7 +912,7 @@ async fn rec_status(State(st): State<ApiState>) -> Json<Value> {
 
 async fn rec_start(State(st): State<ApiState>) -> Result<Json<Value>, (StatusCode, String)> {
     let recorder = st.recorder.clone();
-    let snap = tokio::task::spawn_blocking(move || recorder.start_recording(None, false))
+    let snap = tokio::task::spawn_blocking(move || recorder.start_recording(None, false, true))
         .await
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| (StatusCode::CONFLICT, e))?;

@@ -80,8 +80,8 @@ describe("TrayPanel E2E", () => {
 
     expect(await screen.findByText("Архитектурный созвон")).toBeInTheDocument();
 
-    const recBtn = screen.getByRole("button", { name: /Начать запись/i });
+    const recBtn = screen.getByRole("button", { name: /Запись без ассистента/i });
     fireEvent.click(recBtn);
-    await waitFor(() => expect(mockApi.startRecording).toHaveBeenCalledWith(null, false));
+    await waitFor(() => expect(mockApi.startRecording).toHaveBeenCalledWith(null, false, false));
   });
 });

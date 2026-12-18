@@ -245,10 +245,10 @@ export function TrayPanel() {
                   variant="default"
                   className="w-full justify-start"
                   disabled={busy}
-                  onClick={() => run(() => api.startRecording(null, false))}
+                  onClick={() => run(() => api.startRecording(null, false, false))}
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  Начать запись
+                  Запись без ассистента
                 </Button>
                 <Button
                   size="sm"
@@ -257,7 +257,7 @@ export function TrayPanel() {
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      await api.startRecording(null, false);
+                      await api.startRecording(null, false, true);
                       await api.openLiveHud();
                     })
                   }
@@ -272,7 +272,7 @@ export function TrayPanel() {
                   disabled={busy}
                   onClick={() =>
                     run(async () => {
-                      await api.startRecording("Временная встреча", true);
+                      await api.startRecording("Временная встреча", true, true);
                       await api.openLiveHud();
                     })
                   }
