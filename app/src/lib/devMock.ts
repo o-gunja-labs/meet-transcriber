@@ -936,6 +936,8 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
     case "start_recording": {
       const title = (args?.title as string | null) ?? null;
       const temporary = Boolean(args?.temporary);
+      const withAssistant = args?.withAssistant !== false;
+      (window as unknown as { __meetDnd?: boolean }).__meetDnd = !withAssistant;
       mockRecordingState = {
         ...mockRecordingState,
         active: true,
@@ -963,6 +965,7 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
 
     case "stop_recording": {
       const discard = Boolean(args?.discard);
+      (window as unknown as { __meetDnd?: boolean }).__meetDnd = false;
       const id = mockRecordingState.id ?? `rec-${Date.now()}`;
       mockRecordingState = {
         ...mockRecordingState,

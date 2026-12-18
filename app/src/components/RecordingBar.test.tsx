@@ -40,6 +40,7 @@ vi.mock("../lib/ipc", () => ({
       discarded: discard,
     })),
     getRecordingStatus: vi.fn(async () => ({ ...BASE_REC })),
+    getLiveDnd: vi.fn(async () => false),
     openLiveHud: vi.fn(async () => {}),
   },
 }));

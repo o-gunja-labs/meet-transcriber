@@ -212,7 +212,8 @@ impl RecorderManager {
             let mut has_said_in_session = false;
             let mut fail_notified = false;
             let mut auth_paused = false;
-            let mut last_llm_provider = String::new();
+            let mut last_llm_sig = (String::new(), Option::<String>::None, Option::<String>::None);
+            let mut last_dnd = false;
 
             loop {
                 thread::sleep(Duration::from_millis(500));
@@ -223,12 +224,20 @@ impl RecorderManager {
                     continue;
                 }
 
-                // При старте новой записи или смене ИИ-провайдера в настройках сбрасываем паузу по авторизации
-                let cur_provider = this
+                // При старте новой записи, смене провайдера/прокси/URL или ручном снятии паузы (DND)
+                // сбрасываем паузу по авторизации
+                let cur_sig = this
                     .settings
                     .read()
-                    .map(|s| s.llm.provider.clone())
+                    .map(|s| {
+                        (
+                            s.llm.provider.clone(),
+                            s.llm.proxy.clone(),
+                            s.llm.openai_base_url.clone(),
+                        )
+                    })
                     .unwrap_or_default();
+                let cur_dnd = this.live_dnd.load(Ordering::Relaxed);
                 let cur_gen = this.session_gen.load(Ordering::Relaxed);
                 if cur_gen != last_gen {
                     last_gen = cur_gen;
@@ -240,15 +249,19 @@ impl RecorderManager {
                     has_said_in_session = false;
                     fail_notified = false;
                     auth_paused = false;
-                    last_llm_provider = cur_provider;
-                } else if cur_provider != last_llm_provider {
-                    last_llm_provider = cur_provider;
+                    last_llm_sig = cur_sig;
+                    last_dnd = cur_dnd;
+                } else if cur_sig != last_llm_sig || (last_dnd && !cur_dnd) {
+                    last_llm_sig = cur_sig;
+                    last_dnd = cur_dnd;
                     auth_paused = false;
                     consecutive_fails = 0;
                     fail_notified = false;
+                } else {
+                    last_dnd = cur_dnd;
                 }
 
-                if this.live_dnd.load(Ordering::Relaxed) || auth_paused {
+                if cur_dnd || auth_paused {
                     continue;
                 }
                 // Если провайдер падает 3 раза подряд, снижаем частоту до 60 с, чтобы не спамить ошибками
@@ -421,6 +434,7 @@ impl RecorderManager {
                 // 2. Спокойное обновление структурированной сводки раз в ~60 с речи (не засоряет чат)
                 let summary_seen = this.live_summary_seen.lock().map(|g| *g).unwrap_or(0);
                 if !auth_paused
+                    && !this.live_dnd.load(Ordering::Relaxed)
                     && total_segs >= summary_seen + SUMMARY_MIN_NEW_SEGS
                     && last_summary_at.elapsed().as_secs_f64() >= SUMMARY_INTERVAL_S
                 {
@@ -441,6 +455,7 @@ impl RecorderManager {
 
                 // 3. Автовычёркивание пунктов живой повестки раз в ~35 с при наличии открытых пунктов
                 let has_open_agenda = !auth_paused
+                    && !this.live_dnd.load(Ordering::Relaxed)
                     && this
                         .live_agenda
                         .lock()
@@ -456,6 +471,12 @@ impl RecorderManager {
                             warn!(error = %e, "Фоновая проверка живой повестки не удалась");
                             if meet_llm::is_auth_error(&e) {
                                 auth_paused = true;
+                                if !fail_notified {
+                                    fail_notified = true;
+                                    this.push_live_system_note(&format!(
+                                        "Фоновый ассистент приостановлен: {e}"
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1572,12 +1593,12 @@ impl RecorderManager {
         let pcm_tap = session.pcm_tap();
         let snap = session.snapshot();
         let session_folder = (!temporary).then(|| session.folder().to_path_buf());
-        *guard = Some(session);
-        self.session_gen.fetch_add(1, Ordering::SeqCst);
-        drop(guard);
 
-        // Очищаем живые реплики, сводку и курсоры прошлой сессии; пре-митинг сообщения из памяти
-        // переносим в `assistant/chat.jsonl` новой записи (если она не временная).
+        // ВАЖНО: выставляем `live_dnd` и сбрасываем живые буферы ДО публикации сессии (`*guard = Some`),
+        // чтобы фоновый цикл ассистента не успел увидеть старые сегменты при `with_assistant = false`.
+        let dnd = !with_assistant;
+        self.live_dnd.store(dnd, Ordering::SeqCst);
+        self.live_yolo.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.live_segments.lock() {
             g.clear();
         }
@@ -1614,6 +1635,11 @@ impl RecorderManager {
         if let Ok(mut g) = self.live_agenda_seen.lock() {
             *g = 0;
         }
+
+        *guard = Some(session);
+        self.session_gen.fetch_add(1, Ordering::SeqCst);
+        drop(guard);
+
         // Если пользователь набил повестку до старта записи — сразу сохраним её в папку встречи
         if let Some(ref dir) = session_folder {
             let pre_agenda = self.live_agenda();
@@ -1649,12 +1675,7 @@ impl RecorderManager {
             mic_dedupe,
         );
 
-        // Режим «без ассистента» ставит фонового агента на паузу (`live_dnd = true`):
-        // запись и живая локальная расшифровка работают полностью, но к LLM ничего не отправляется.
-        let dnd = !with_assistant;
-        self.live_dnd.store(dnd, Ordering::SeqCst);
         self.emit_event("live:dnd_updated", &dnd);
-        self.live_yolo.store(false, Ordering::SeqCst);
         self.emit_event("live:yolo_updated", &false);
         self.emit_event("live:auto_slides_updated", &default_auto_slides);
         self.emit_event("live:briefing_updated", &Vec::<SpeakerBriefing>::new());

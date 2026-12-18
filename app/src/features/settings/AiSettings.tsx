@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -36,6 +36,12 @@ export function AiSettings({ settings, onPatch }: Props) {
   });
 
   const checkProvider = async (providerId: string) => {
+    // Если пользователь только что отредактировал поле (прокси/URL/ключ) и кликнул «Тест»,
+    // даём onBlur сохранить патч в бэкенд перед запуском проверки.
+    if (document.activeElement instanceof HTMLInputElement) {
+      document.activeElement.blur();
+      await new Promise((r) => window.setTimeout(r, 120));
+    }
     setCheckingIds((prev) => ({ ...prev, [providerId]: true }));
     try {
       const res = await api.testLlmProvider(providerId);
@@ -58,17 +64,36 @@ export function AiSettings({ settings, onPatch }: Props) {
   };
 
   const checkAllAvailable = async () => {
-    await refetch();
-    const targets = providers.filter((p) => p.available).map((p) => p.id);
+    if (document.activeElement instanceof HTMLInputElement) {
+      document.activeElement.blur();
+      await new Promise((r) => window.setTimeout(r, 120));
+    }
+    const { data: fresh = providers } = await refetch();
+    const targets = fresh.filter((p) => p.available).map((p) => p.id);
     await Promise.all(targets.map((id) => checkProvider(id)));
   };
+
+  useEffect(() => {
+    setCheckResults({});
+  }, [
+    settings.llm.proxy,
+    settings.llm.openai_base_url,
+    settings.llm.openai_api_key,
+    settings.llm.model,
+  ]);
 
   const {
     data: models = [],
     refetch: refetchModels,
     isFetching: modelsFetching,
   } = useQuery({
-    queryKey: ["llm-models", settings.llm.provider, settings.llm.openai_base_url],
+    queryKey: [
+      "llm-models",
+      settings.llm.provider,
+      settings.llm.openai_base_url,
+      settings.llm.proxy,
+      settings.llm.openai_api_key,
+    ],
     queryFn: () => api.listLlmModels(settings.llm.provider),
     staleTime: 30_000,
   });
@@ -109,8 +134,9 @@ export function AiSettings({ settings, onPatch }: Props) {
             <TooltipTrigger asChild>
               <button
                 type="button"
+                disabled={isFetching || Object.values(checkingIds).some(Boolean)}
                 onClick={checkAllAvailable}
-                className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground"
+                className="flex items-center gap-1 text-[11px] text-muted hover:text-foreground disabled:opacity-50"
               >
                 <RefreshCw
                   className={`h-3 w-3 ${
@@ -281,7 +307,7 @@ export function AiSettings({ settings, onPatch }: Props) {
               />
             ) : (
               <input
-                key={settings.llm.provider}
+                key={`${settings.llm.provider}:${settings.llm.model ?? ""}`}
                 defaultValue={settings.llm.model ?? ""}
                 onBlur={(e) =>
                   onPatch({ llm: { model: e.target.value.trim() || null } })
@@ -397,6 +423,7 @@ export function AiSettings({ settings, onPatch }: Props) {
                     : raw.toLowerCase() === "off" || raw.toLowerCase() === "direct"
                       ? "none"
                       : raw;
+                e.currentTarget.value = norm ?? "";
                 onPatch({
                   llm: { proxy: norm },
                 });

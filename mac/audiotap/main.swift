@@ -1106,18 +1106,20 @@ final class ProcessTap {
     }
 
     /// Первичный запуск перехвата, aggregate-устройства, IOProc и подписок.
-    /// Сбой при первом старте — исключение, созданное до него уже убрано.
+    /// Выполняется на `controlQueue`, чтобы исключить гонку с `tapFormatListener`.
     func start() throws {
-        try setupTapHardware()
-        listenForSystemChanges()
+        try controlQueue.sync {
+            try setupTapHardware()
+            listenForSystemChanges()
+        }
     }
 
     /// Запланировать пересборку тапа (например, при смене выхода, Bluetooth A2DP ↔ HFP или зависании IOProc).
     /// Немедленно отпускает старый tap/aggregate, чтобы `coreaudiod` мог мгновенно завершить
     /// переключение Bluetooth без `HALS_MultiTap` конфликта, а через `delay` пересобирает его.
-    func requestRebuild(reason: String, delay: Double = 0.65) {
+    func requestRebuild(reason: String, delay: Double = 0.65, ifIdle: Bool = false) {
         controlQueue.async { [weak self] in
-            self?.scheduleRebuildOnControlQueue(reason: reason, delay: delay)
+            self?.scheduleRebuildOnControlQueue(reason: reason, delay: delay, ifIdle: ifIdle)
         }
     }
 
@@ -1302,8 +1304,11 @@ final class ProcessTap {
         tapFormatTarget = AudioObjectID(kAudioObjectUnknown)
     }
 
-    private func scheduleRebuildOnControlQueue(reason: String, delay: Double) {
+    private func scheduleRebuildOnControlQueue(reason: String, delay: Double, ifIdle: Bool = false) {
         guard !stopping else { return }
+        if ifIdle && rebuildWork != nil {
+            return
+        }
         rebuildWork?.cancel()
         // Сразу освобождаем старый tap/aggregate, чтобы не мешать переключению Bluetooth
         if tapID != AudioObjectID(kAudioObjectUnknown) || aggregateID != AudioObjectID(kAudioObjectUnknown) {
@@ -1319,6 +1324,7 @@ final class ProcessTap {
 
     private func performRebuild() {
         guard !stopping else { return }
+        rebuildWork = nil
         do {
             try setupTapHardware()
             rebuildAttempts = 0
@@ -1464,7 +1470,11 @@ final class ProcessTapStream {
         let sinceRebuild = Double(now.uptimeNanoseconds - lastWatchdogRebuild.uptimeNanoseconds) / 1e9
         if stallGap > stallRebuildAfter && sinceRebuild > watchdogCooldown {
             lastWatchdogRebuild = now
-            tap.requestRebuild(reason: "IOProc молчит \(String(format: "%.1f", stallGap)) с", delay: 0.5)
+            tap.requestRebuild(
+                reason: "IOProc молчит \(String(format: "%.1f", stallGap)) с",
+                delay: 0.5,
+                ifIdle: true
+            )
         }
         let gap = Double(now.uptimeNanoseconds - lastWrite.uptimeNanoseconds) / 1e9
         guard gap > silenceAfter else { return }

@@ -27,11 +27,16 @@ pub fn is_auth_error(msg: &str) -> bool {
         "authentication",
         "unauthenticated",
         "unauthorized",
+        "http status: 401",
+        "status 401",
+        "invalid_api_key",
+        "incorrect api key",
         "авториз",
         "требуется вход",
         "agy login",
         "agy acp --login",
         "claude login",
+        "codex login",
         "not logged in",
         "login required",
         "sign in",
@@ -254,6 +259,8 @@ fn apply_proxy_env(cmd: &mut Command, cfg: &LlmConfig) {
             .env("http_proxy", &p);
         if p.to_ascii_lowercase().starts_with("socks") {
             cmd.env("ALL_PROXY", &p).env("all_proxy", &p);
+        } else {
+            cmd.env_remove("ALL_PROXY").env_remove("all_proxy");
         }
     }
 }
@@ -365,30 +372,29 @@ fn parse_windows_reg_proxy(text: &str) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    // Формат реестра может быть `host:port` или `http=1.2.3.4:8080;https=1.2.3.4:8443`
-    let picked = if raw.contains('=') {
-        raw.split(';')
-            .find_map(|entry| {
+    // Формат реестра может быть `host:port` или `http=1.2.3.4:8080;https=1.2.3.4:8443;socks=1.2.3.4:1080`
+    let (picked, default_scheme) = if raw.contains('=') {
+        if let Some(v) = raw.split(';').find_map(|entry| {
+            let (k, v) = entry.trim().split_once('=')?;
+            k.eq_ignore_ascii_case("https").then(|| v.trim().to_string())
+        }) {
+            (v, "http")
+        } else if let Some(v) = raw.split(';').find_map(|entry| {
+            let (k, v) = entry.trim().split_once('=')?;
+            k.eq_ignore_ascii_case("http").then(|| v.trim().to_string())
+        }) {
+            (v, "http")
+        } else {
+            let v = raw.split(';').find_map(|entry| {
                 let (k, v) = entry.trim().split_once('=')?;
-                k.eq_ignore_ascii_case("https").then(|| v.trim().to_string())
-            })
-            .or_else(|| {
-                raw.split(';').find_map(|entry| {
-                    let (k, v) = entry.trim().split_once('=')?;
-                    k.eq_ignore_ascii_case("http").then(|| v.trim().to_string())
-                })
-            })?
+                k.eq_ignore_ascii_case("socks").then(|| v.trim().to_string())
+            })?;
+            (v, "socks5")
+        }
     } else {
-        raw
+        (raw, "http")
     };
-    if picked.starts_with("http://")
-        || picked.starts_with("https://")
-        || picked.starts_with("socks")
-    {
-        Some(picked)
-    } else {
-        Some(format!("http://{picked}"))
-    }
+    normalize_proxy_url(&picked, default_scheme)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -711,6 +717,15 @@ pub fn test_provider_connection(
             proxy_used,
         };
     };
+
+    // Если проверяем провайдер, отличный от выбранного в настройках, сбрасываем `model`,
+    // чтобы модель от другого агента (например `gemini-4-*`) не сломала проверку `claude`/`codex`.
+    let mut effective_cfg = cfg.clone();
+    let configured_prov = normalize_provider_alias(&cfg.provider);
+    if !configured_prov.is_empty() && configured_prov != "auto" && configured_prov != prov {
+        effective_cfg.model = None;
+    }
+    let cfg = &effective_cfg;
 
     match prov.as_str() {
         "agy" => {
@@ -1145,11 +1160,19 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
 fn build_http_agent(timeout_secs: u64, proxy: Option<&str>) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(timeout_secs)));
-    if let Some(p) = proxy.map(str::trim).filter(|s| !s.is_empty()) {
-        if let Ok(parsed) = ureq::Proxy::new(p) {
-            builder = builder.proxy(Some(parsed));
-        } else {
-            warn!(proxy = %p, "Некорректный URL прокси для OpenAI API — игнорирую");
+    match proxy.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => {
+            if let Ok(parsed) = ureq::Proxy::new(p) {
+                builder = builder.proxy(Some(parsed));
+            } else {
+                warn!(proxy = %p, "Некорректный URL прокси для HTTP-клиента — работаю напрямую");
+                builder = builder.proxy(None);
+            }
+        }
+        // Явно отключаем авто-подхват env-прокси в ureq 3, чтобы `llm.proxy = "none"`
+        // гарантированно ходил напрямую (например, к локальной Ollama).
+        None => {
+            builder = builder.proxy(None);
         }
     }
     ureq::Agent::new_with_config(builder.build())

@@ -353,7 +353,13 @@ fn build_agent_command(
             if resume {
                 c.arg("--continue");
             }
-            c.env_remove("ANTHROPIC_API_KEY");
+            if std::env::var("ANTHROPIC_BASE_URL")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .is_none()
+            {
+                c.env_remove("ANTHROPIC_API_KEY");
+            }
             c
         }
         "agy" => {
@@ -439,6 +445,9 @@ fn sanitize_pty_env(
         if proxy.to_ascii_lowercase().starts_with("socks") {
             cmd.env("ALL_PROXY", &proxy);
             cmd.env("all_proxy", &proxy);
+        } else {
+            cmd.env_remove("ALL_PROXY");
+            cmd.env_remove("all_proxy");
         }
     }
 }

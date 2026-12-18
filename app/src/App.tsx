@@ -541,10 +541,13 @@ export function App() {
     patchSettingsMut.mutate({ ui: { theme: isDark ? "light" : "dark" } });
   }, [isDark, patchSettingsMut]);
 
+  const startingRecordRef = useRef(false);
+
   const handleStartRecord = useCallback(
     async (withAssistant: boolean) => {
+      if (startingRecordRef.current || useRecordingStore.getState().recording.active) return;
+      startingRecordRef.current = true;
       try {
-        if (useRecordingStore.getState().recording.active) return;
         const snap = await api.startRecording(null, false, withAssistant);
         if (snap) useRecordingStore.getState().setRecording(snap);
         setSection("recordings");
@@ -552,6 +555,8 @@ export function App() {
         clearToast();
       } catch (err) {
         showToast(String(err), "error");
+      } finally {
+        startingRecordRef.current = false;
       }
     },
     [clearToast, selectRecording, setSection, showToast],

@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { Button } from "./ui/button";
 import { MeetRingMark } from "./MeetRingMark";
 import { ConfirmDialog } from "./ui/confirm-dialog";
 import { Tooltip, TooltipContent, TooltipTrigger } from "./ui/tooltip";
-import { AlertTriangle, BookmarkCheck, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
+import { AlertTriangle, BellOff, BookmarkCheck, Mic, Sparkles, Square, Trash2, Volume2 } from "lucide-react";
 import { api } from "../lib/ipc";
 import { useRecordingStore } from "../lib/recordingStore";
 import { LiveTrackMeter, RecordingElapsed } from "./RecordingLiveTelemetry";
@@ -18,10 +19,38 @@ export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
   const [title, setTitle] = useState(rec.title ?? "");
   const [busy, setBusy] = useState(false);
   const [discardOpen, setDiscardOpen] = useState(false);
+  const [dnd, setDnd] = useState(false);
 
   useEffect(() => {
     setTitle(rec.title ?? "");
   }, [rec.id, rec.title]);
+
+  useEffect(() => {
+    if (!rec.active) {
+      setDnd(false);
+      return;
+    }
+    let cancelled = false;
+    api
+      .getLiveDnd()
+      .then((v) => {
+        if (!cancelled) setDnd(v);
+      })
+      .catch(() => {});
+    let unlisten: (() => void) | null = null;
+    listen<boolean>("live:dnd_updated", (e) => {
+      if (!cancelled) setDnd(Boolean(e.payload));
+    })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [rec.active, rec.id]);
 
   if (!rec.active) return null;
 
@@ -92,6 +121,13 @@ export function RecordingBar({ onStopped, onOpenActiveView }: Props) {
               </TooltipContent>
             </Tooltip>
           </div>
+        )}
+
+        {dnd && (
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-muted ring-1 ring-border/60">
+            <BellOff className="h-3 w-3" />
+            Без ассистента
+          </span>
         )}
 
         {rec.auto_started && rec.call_app && (

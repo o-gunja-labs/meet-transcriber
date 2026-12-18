@@ -39,7 +39,7 @@ tower-http = { version = "0.6", features = ["cors", "fs"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 unicode-normalization = "0.1"
-ureq = "3"
+ureq = { version = "3", features = ["socks-proxy"] }
 uuid = { version = "1", features = ["v4"] }
 
 meet-audio = { path = "crates/meet-audio" }

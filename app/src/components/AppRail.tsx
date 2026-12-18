@@ -1,3 +1,4 @@
+import { useState } from "react";
 import {
   AlertTriangle,
   ArrowDownToLine,
@@ -79,6 +80,7 @@ export function AppRail({
   const setCommandPaletteOpen = useUiStore((s) => s.setCommandPaletteOpen);
   const recording = useRecordingStore((s) => s.recording);
   const watcher = useRecordingStore((s) => s.watcher);
+  const [recordMenuOpen, setRecordMenuOpen] = useState(false);
 
   const settingsActive = section === "settings";
   const hasCallDetected = !recording.active && watcher.in_call;
@@ -112,8 +114,8 @@ export function AppRail({
             <TooltipContent side="right">{recordTooltip}</TooltipContent>
           </Tooltip>
         ) : (
-          <DropdownMenu>
-            <Tooltip>
+          <DropdownMenu open={recordMenuOpen} onOpenChange={setRecordMenuOpen}>
+            <Tooltip open={recordMenuOpen ? false : undefined}>
               <TooltipTrigger asChild>
                 <DropdownMenuTrigger asChild>
                   <Button
@@ -134,13 +136,18 @@ export function AppRail({
               </TooltipTrigger>
               <TooltipContent side="right">{recordTooltip}</TooltipContent>
             </Tooltip>
-            <DropdownMenuContent side="right" align="start" className="w-56">
+            <DropdownMenuContent
+              side="right"
+              align="start"
+              className="w-56"
+              onCloseAutoFocus={(e) => e.preventDefault()}
+            >
               <DropdownMenuItem onSelect={() => onStartRecord(true)}>
-                <Sparkles className="mr-2 h-3.5 w-3.5 text-accent" />
+                <Sparkles className="h-3.5 w-3.5 text-accent" />
                 Запись с ассистентом
               </DropdownMenuItem>
               <DropdownMenuItem onSelect={() => onStartRecord(false)}>
-                <Mic className="mr-2 h-3.5 w-3.5 text-muted" />
+                <Mic className="h-3.5 w-3.5 text-muted" />
                 Запись без ассистента
               </DropdownMenuItem>
             </DropdownMenuContent>

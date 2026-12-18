@@ -770,9 +770,16 @@ fn empty_update_info(current: &str, error: Option<String>) -> UpdateInfo {
 fn build_update_http_agent(timeout_secs: u64) -> ureq::Agent {
     let mut cfg_builder = ureq::Agent::config_builder()
         .timeout_global(Some(std::time::Duration::from_secs(timeout_secs)));
-    if let Some(p) = meet_llm::resolve_proxy_url(None) {
-        if let Ok(parsed) = ureq::Proxy::new(&p) {
-            cfg_builder = cfg_builder.proxy(Some(parsed));
+    match meet_llm::resolve_proxy_url(None) {
+        Some(p) => {
+            if let Ok(parsed) = ureq::Proxy::new(&p) {
+                cfg_builder = cfg_builder.proxy(Some(parsed));
+            } else {
+                cfg_builder = cfg_builder.proxy(None);
+            }
+        }
+        None => {
+            cfg_builder = cfg_builder.proxy(None);
         }
     }
     ureq::Agent::new_with_config(cfg_builder.build())

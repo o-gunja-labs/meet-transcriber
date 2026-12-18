@@ -574,8 +574,9 @@ export function ActiveRecordingView({
             <MeetRingMark variant="ring" size={44} recording glow className="mb-3 opacity-85" />
             <div className="text-xs font-medium text-foreground">Слушаю встречу</div>
             <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed text-muted">
-              Реплики появятся через пару секунд после начала речи. Вы можете обратиться к
-              ассистенту голосом прямо во время встречи («Ассистент, …» или «Мит, …»).
+              {dnd
+                ? "Реплики появятся через пару секунд после начала речи. Фоновый ассистент отключён — запись и расшифровка работают локально."
+                : "Реплики появятся через пару секунд после начала речи. Вы можете обратиться к ассистенту голосом прямо во время встречи («Ассистент, …» или «Мит, …»)."}
             </p>
           </div>
         ) : (
@@ -620,7 +621,9 @@ export function ActiveRecordingView({
     <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] text-muted">
-          Обновляется автоматически по ходу встречи
+          {dnd
+            ? "Автообновление выключено (режим без ассистента)"
+            : "Обновляется автоматически по ходу встречи"}
         </span>
         <Button
           size="sm"
@@ -741,8 +744,24 @@ export function ActiveRecordingView({
         {chat.length === 0 && !streamingText && !thinking && (
           <div className="space-y-3 py-4">
             <div className="rounded-xl bg-surface-secondary/45 px-3.5 py-3 text-xs leading-relaxed text-muted">
-              Ассистент слушает встречу вместе с вами, подсказывает по ходу и отвечает на
-              голосовые обращения («Ассистент, …», «Мит, …») или вопросы в этом чате.
+              {dnd ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Запись идёт без фонового ассистента — ИИ-запросы не отправляются. Вы всё равно
+                    можете задать вопрос вручную или включить ассистента.
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={handleToggleDnd}
+                    className="h-7 rounded-lg px-2.5 text-[11px]"
+                  >
+                    Включить ассистента
+                  </Button>
+                </div>
+              ) : (
+                "Ассистент слушает встречу вместе с вами, подсказывает по ходу и отвечает на голосовые обращения («Ассистент, …», «Мит, …») или вопросы в этом чате."
+              )}
             </div>
             <div className="flex flex-wrap gap-1.5">
               {QUICK_CHIPS.map((chip) => (
@@ -1221,6 +1240,23 @@ export function ActiveRecordingView({
                   ok={rec.sys_ok}
                   barWidthClass="w-14"
                 />
+
+                {dnd && (
+                  <div className="flex items-center gap-1.5">
+                    <span className="inline-flex items-center gap-1 rounded-full bg-surface px-2 py-0.5 text-[11px] font-medium text-muted ring-1 ring-border/60">
+                      <BellOff className="h-3 w-3" />
+                      Без ассистента
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={handleToggleDnd}
+                      className="h-6 rounded-lg px-2 text-[11px]"
+                    >
+                      Включить
+                    </Button>
+                  </div>
+                )}
 
                 {rec.auto_started && rec.call_app && (
                   <span className="rounded-full bg-surface px-2 py-0.5 text-[11px] text-muted ring-1 ring-border/50">
