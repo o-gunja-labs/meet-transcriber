@@ -17,34 +17,6 @@ const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
 const CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_MAX_RETRIES: u32 = 2;
-const AGY_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
-
-static AGY_AUTH_FAILED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-
-fn mark_agy_auth_failed() {
-    let cell = AGY_AUTH_FAILED_AT.get_or_init(|| Mutex::new(None));
-    if let Ok(mut g) = cell.lock() {
-        *g = Some(Instant::now());
-    }
-}
-
-fn clear_agy_auth_failed() {
-    if let Some(cell) = AGY_AUTH_FAILED_AT.get() {
-        if let Ok(mut g) = cell.lock() {
-            *g = None;
-        }
-    }
-}
-
-fn is_agy_auth_on_cooldown() -> bool {
-    let Some(cell) = AGY_AUTH_FAILED_AT.get() else {
-        return false;
-    };
-    cell.lock()
-        .ok()
-        .and_then(|g| *g)
-        .is_some_and(|ts| ts.elapsed() < AGY_AUTH_COOLDOWN)
-}
 
 /// Проверить, является ли ошибка провайдера ошибкой авторизации/входа.
 /// Используется, чтобы НИКОГДА не спамить интерактивным OAuth-браузером и
@@ -631,88 +603,30 @@ where
     FC: FnMut(ConsentPrompt) -> bool,
 {
     let chosen = resolve_provider(cfg)?;
-    let is_auto = {
-        let p = normalize_provider_alias(&cfg.provider);
-        p.is_empty() || p == "auto"
-    };
     let t0 = Instant::now();
     info!(provider = %chosen, model = ?cfg.model, "Запрос к ИИ-провайдеру");
 
-    let mut active_provider = chosen.clone();
     let text = match chosen.as_str() {
-        "agy" => match run_agy(cfg, req, &mut on_event, &mut on_consent) {
-            Ok(t) => {
-                clear_agy_auth_failed();
-                t
-            }
-            Err(err) => {
-                let err_str = err.to_string();
-                if is_auth_error(&err_str) {
-                    mark_agy_auth_failed();
-                    if is_auto {
-                        // В режиме «Авто» при неавторизованном agy сразу пробуем следующий доступный провайдер
-                        if let Some(alt) = next_available_provider_after(cfg, "agy") {
-                            warn!(
-                                from = "agy",
-                                to = %alt,
-                                "Antigravity CLI не авторизован — в режиме «Авто» переключаюсь на другой провайдер"
-                            );
-                            active_provider = alt.clone();
-                            run_provider_by_id(&alt, cfg, req, &mut on_event, &mut on_consent)?
-                        } else {
-                            return Err(err);
-                        }
-                    } else {
-                        return Err(err);
-                    }
-                } else {
-                    return Err(err);
-                }
-            }
-        },
-        other => run_provider_by_id(other, cfg, req, &mut on_event, &mut on_consent)?,
-    };
-
-    Ok(LlmResponse {
-        text: text.trim().to_string(),
-        provider: active_provider,
-        model: cfg.model.clone(),
-        elapsed_ms: t0.elapsed().as_millis() as u64,
-    })
-}
-
-fn run_provider_by_id<FE, FC>(
-    provider_id: &str,
-    cfg: &LlmConfig,
-    req: &LlmRequest,
-    on_event: &mut FE,
-    on_consent: &mut FC,
-) -> Result<String, LlmError>
-where
-    FE: FnMut(AssistantStreamEvent),
-    FC: FnMut(ConsentPrompt) -> bool,
-{
-    match provider_id {
-        "agy" => run_agy(cfg, req, on_event, on_consent),
-        "claude" => run_claude(cfg, req, on_event),
-        "codex" => run_codex(cfg, req),
+        "agy" => run_agy(cfg, req, &mut on_event, &mut on_consent)?,
+        "claude" => run_claude(cfg, req, &mut on_event)?,
+        "codex" => run_codex(cfg, req)?,
         "openai" => {
             let mut chunk_cb = |d: &str| {
                 on_event(AssistantStreamEvent::TextDelta {
                     delta: d.to_string(),
                 });
             };
-            run_openai(cfg, req, &mut chunk_cb)
+            run_openai(cfg, req, &mut chunk_cb)?
         }
-        _ => Err(LlmError::NoProviderAvailable),
-    }
-}
+        _ => return Err(LlmError::NoProviderAvailable),
+    };
 
-fn next_available_provider_after(cfg: &LlmConfig, skip: &str) -> Option<String> {
-    detect_providers(cfg)
-        .into_iter()
-        .find(|p| p.available && p.id != skip)
-        .map(|p| p.id)
+    Ok(LlmResponse {
+        text: text.trim().to_string(),
+        provider: chosen,
+        model: cfg.model.clone(),
+        elapsed_ms: t0.elapsed().as_millis() as u64,
+    })
 }
 
 pub(crate) fn normalize_provider_alias(raw: &str) -> String {
@@ -728,14 +642,7 @@ fn resolve_provider(cfg: &LlmConfig) -> Result<String, LlmError> {
     if pref != "auto" && !pref.is_empty() {
         return Ok(pref);
     }
-    let providers = detect_providers(cfg);
-    // Если agy недавно вернул ошибку авторизации, в режиме auto сначала пробуем другие доступные CLI/API
-    if is_agy_auth_on_cooldown() {
-        if let Some(alt) = providers.iter().find(|p| p.available && p.id != "agy") {
-            return Ok(alt.id.clone());
-        }
-    }
-    for p in providers {
+    for p in detect_providers(cfg) {
         if p.available {
             return Ok(p.id);
         }
