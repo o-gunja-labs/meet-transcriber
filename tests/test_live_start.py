@@ -93,13 +93,15 @@ def test_stage_progress_extends_the_start_deadline(make_live, tmp_path):
     """Медленный, но идущий старт не убивают: таймаут — на этап, а не на весь старт."""
     # start_timeout — с запасом: старт настоящего процесса под нагрузкой бывает дольше секунды;
     # тугой здесь только этапный таймаут.
-    live, stub, rec = make_live("staged", start_timeout=10.0, stage_timeout=1.5)
+    # Каждый этап длится 2,5 с при этапном таймауте 4 с (запас 1,5 с на машину CI
+    # под нагрузкой), а весь старт — 5 с, дольше этапного таймаута.
+    live, stub, rec = make_live("staged", start_timeout=10.0, stage_timeout=4.0)
     live.start(tmp_path / "recordings")
     _wait_for(lambda: live.status()["stage"] == "подключаюсь к записи…")
-    time.sleep(1.0)  # меньше этапного таймаута — жив
+    time.sleep(2.5)  # меньше этапного таймаута — жив
     _allow(stub, "capture")
     _wait_for(lambda: _active(live))
-    time.sleep(1.0)
+    time.sleep(2.5)
     assert live.busy() and live_control.LIVE_FAILED not in rec.kinds()
     _allow(stub, "ready")
     _wait_for(lambda: live.status()["ready"])
