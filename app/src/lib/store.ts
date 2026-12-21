@@ -39,6 +39,7 @@ interface UiStore {
   phraseTypeFilter: string | null;
   transcriptSpeakerFilter: string | null;
   trackMode: TrackMode;
+  playbackDenoise: boolean;
   settingsSection: SettingsSection;
   pendingAssistantPrompt: string | null;
   toast: ToastNotice | null;
@@ -58,6 +59,7 @@ interface UiStore {
   setPhraseTypeFilter: (t: string | null) => void;
   setTranscriptSpeakerFilter: (s: string | null) => void;
   setTrackMode: (m: TrackMode) => void;
+  setPlaybackDenoise: (on: boolean) => void;
   setSettingsSection: (s: SettingsSection) => void;
   setPendingAssistantPrompt: (prompt: string | null) => void;
   showToast: (message: string, kind?: ToastNotice["kind"]) => void;
@@ -82,6 +84,15 @@ export const useUiStore = create<UiStore>((set) => ({
   phraseTypeFilter: null,
   transcriptSpeakerFilter: null,
   trackMode: "both",
+  playbackDenoise: (() => {
+    try {
+      return typeof window === "undefined"
+        ? true
+        : localStorage.getItem("meet.player.denoise") !== "0";
+    } catch {
+      return true;
+    }
+  })(),
   settingsSection: "general",
   pendingAssistantPrompt: null,
   toast: null,
@@ -117,6 +128,14 @@ export const useUiStore = create<UiStore>((set) => ({
   setTranscriptSpeakerFilter: (transcriptSpeakerFilter) =>
     set({ transcriptSpeakerFilter }),
   setTrackMode: (trackMode) => set({ trackMode }),
+  setPlaybackDenoise: (playbackDenoise) => {
+    try {
+      localStorage.setItem("meet.player.denoise", playbackDenoise ? "1" : "0");
+    } catch {
+      // ignore storage errors
+    }
+    set({ playbackDenoise });
+  },
   setSettingsSection: (settingsSection) => set({ settingsSection }),
   setPendingAssistantPrompt: (pendingAssistantPrompt) =>
     set({ pendingAssistantPrompt }),

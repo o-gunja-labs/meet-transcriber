@@ -23,6 +23,7 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::services::ServeFile;
 
 const PLAYBACK_RATE: i32 = 24_000;
+const DENOISE_RATE: i32 = 16_000;
 const MIX_CHUNK_SAMPLES: usize = PLAYBACK_RATE as usize; // 1.0 с = 24 000 сэмплов (~96 КБ на дорожку)
 const SOFT_LIMIT_THRESHOLD: f32 = 0.85;
 const MAX_CACHE_FILES: usize = 8;
@@ -42,12 +43,17 @@ fn cache_lock_for(path: &Path) -> Arc<Mutex<()>> {
     )
 }
 
+type CachedDenoiser = Option<(PathBuf, Arc<meet_ml::denoise::SpeechDenoiser>)>;
+
 #[derive(Clone)]
 struct MediaState {
+    paths: meet_core::AppPaths,
+    settings: Arc<std::sync::RwLock<meet_core::Settings>>,
     store: Arc<Store>,
     recorder: Arc<RecorderManager>,
     token: String,
     cache_dir: PathBuf,
+    denoiser: Arc<Mutex<CachedDenoiser>>,
 }
 
 #[derive(Deserialize)]
@@ -55,6 +61,32 @@ struct AudioQuery {
     token: String,
     #[serde(default = "default_track")]
     track: String,
+    #[serde(default)]
+    denoise: Option<String>,
+}
+
+fn parse_denoise_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "on" | "yes")
+    )
+}
+
+fn get_or_load_denoiser(state: &MediaState) -> Option<Arc<meet_ml::denoise::SpeechDenoiser>> {
+    let models_dir = state
+        .settings
+        .read()
+        .ok()
+        .map(|s| s.models_dir(&state.paths))?;
+    let mut guard = state.denoiser.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((cached_dir, d)) = &*guard {
+        if *cached_dir == models_dir {
+            return Some(Arc::clone(d));
+        }
+    }
+    let loaded = Arc::new(meet_ml::denoise::SpeechDenoiser::load(&models_dir)?);
+    *guard = Some((models_dir, Arc::clone(&loaded)));
+    Some(loaded)
 }
 
 fn default_track() -> String {
@@ -67,6 +99,8 @@ pub struct MediaServer {
 }
 
 pub async fn start_media_server(
+    paths: meet_core::AppPaths,
+    settings: Arc<std::sync::RwLock<meet_core::Settings>>,
     store: Arc<Store>,
     recorder: Arc<RecorderManager>,
 ) -> Result<MediaServer, std::io::Error> {
@@ -77,10 +111,13 @@ pub async fn start_media_server(
     let _ = fs::create_dir_all(&cache_dir);
 
     let state = MediaState {
+        paths,
+        settings,
         store,
         recorder,
         token: token.clone(),
         cache_dir,
+        denoiser: Arc::new(Mutex::new(None)),
     };
 
     let cors = CorsLayer::new().allow_origin(Any).allow_methods(Any);
@@ -111,18 +148,29 @@ async fn serve_audio(
         return StatusCode::UNAUTHORIZED.into_response();
     }
 
-    let store = state.store.clone();
-    let cache_dir = state.cache_dir.clone();
+    let want_denoise = parse_denoise_flag(query.denoise.as_deref());
+    let state_for_job = state.clone();
     let rec_id = id.clone();
     let track = query.track.clone();
 
     let resolved = tokio::task::spawn_blocking(move || {
-        prepare_playable_file(&store, &cache_dir, &rec_id, &track)
+        let denoiser = if want_denoise {
+            get_or_load_denoiser(&state_for_job)
+        } else {
+            None
+        };
+        prepare_playable_file(
+            &state_for_job.store,
+            &state_for_job.cache_dir,
+            &rec_id,
+            &track,
+            denoiser.as_deref(),
+        )
     })
     .await;
 
-    let path = match resolved {
-        Ok(Ok(p)) => p,
+    let (path, applied_denoise) = match resolved {
+        Ok(Ok(res)) => res,
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
 
@@ -139,7 +187,13 @@ async fn serve_audio(
     };
     let svc = ServeFile::new_with_mime(path, &mime.parse().unwrap());
     match tower::ServiceExt::oneshot(svc, req).await {
-        Ok(res) => res.into_response(),
+        Ok(mut res) => {
+            res.headers_mut().insert(
+                axum::http::header::HeaderName::from_static("x-meet-denoised"),
+                axum::http::HeaderValue::from_static(if applied_denoise { "1" } else { "0" }),
+            );
+            res.into_response()
+        }
         Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     }
 }
@@ -418,7 +472,8 @@ fn prepare_playable_file(
     cache_dir: &Path,
     id: &str,
     track: &str,
-) -> Result<PathBuf, String> {
+    denoiser: Option<&meet_ml::denoise::SpeechDenoiser>,
+) -> Result<(PathBuf, bool), String> {
     let dir = store.recording_dir(id).map_err(|e| e.to_string())?;
     let sys_opus = dir.join("sys.opus");
     let mic_opus = dir.join("mic.opus");
@@ -426,6 +481,25 @@ fn prepare_playable_file(
     let off_ms = (mic_offset_s * 1000.0).round() as i64;
 
     if track == "both" && sys_opus.is_file() && mic_opus.is_file() {
+        if let Some(dn) = denoiser {
+            let key = format!(
+                "{}_both_dn1_{}_{}_off{}.wav",
+                sanitize(id),
+                file_stamp(&sys_opus),
+                file_stamp(&mic_opus),
+                off_ms
+            );
+            let out = cache_dir.join(key);
+            if out.is_file() {
+                return Ok((out, true));
+            }
+            if stream_mix_both_denoised_to_wav(&sys_opus, &mic_opus, mic_offset_s, dn, &out)
+                .is_ok()
+            {
+                prune_cache(cache_dir);
+                return Ok((out, true));
+            }
+        }
         let key = format!(
             "{}_both_{}_{}_off{}.wav",
             sanitize(id),
@@ -435,11 +509,11 @@ fn prepare_playable_file(
         );
         let out = cache_dir.join(key);
         if out.is_file() {
-            return Ok(out);
+            return Ok((out, false));
         }
         stream_mix_both_to_wav(&sys_opus, &mic_opus, mic_offset_s, &out)?;
         prune_cache(cache_dir);
-        return Ok(out);
+        return Ok((out, false));
     }
 
     let raw_path = store
@@ -450,10 +524,28 @@ fn prepare_playable_file(
         .and_then(|e| e.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
+    let apply_off = if track == "mic" { mic_offset_s } else { 0.0 };
+    let apply_off_ms = (apply_off * 1000.0).round() as i64;
+
+    if let Some(dn) = denoiser {
+        let key = format!(
+            "{}_{}_dn1_{}_off{}.wav",
+            sanitize(id),
+            sanitize(track),
+            file_stamp(&raw_path),
+            apply_off_ms
+        );
+        let out = cache_dir.join(key);
+        if out.is_file() {
+            return Ok((out, true));
+        }
+        if stream_single_denoised_to_wav(&raw_path, apply_off, dn, &out).is_ok() {
+            prune_cache(cache_dir);
+            return Ok((out, true));
+        }
+    }
 
     if ext == "opus" || ext == "ogg" {
-        let apply_off = if track == "mic" { mic_offset_s } else { 0.0 };
-        let apply_off_ms = (apply_off * 1000.0).round() as i64;
         let key = format!(
             "{}_{}_{}_off{}.wav",
             sanitize(id),
@@ -463,15 +555,15 @@ fn prepare_playable_file(
         );
         let out = cache_dir.join(key);
         if out.is_file() {
-            return Ok(out);
+            return Ok((out, false));
         }
         if stream_single_opus_to_wav(&raw_path, apply_off, &out).is_ok() {
             prune_cache(cache_dir);
-            return Ok(out);
+            return Ok((out, false));
         }
     }
 
-    Ok(raw_path)
+    Ok((raw_path, false))
 }
 
 /// Потоковый декодер Ogg/Opus в 24 кГц моно без загрузки всего файла в память.
@@ -494,16 +586,24 @@ impl OpusMonoStream {
     }
 
     fn open_with_offset(path: &Path, offset_s: f64) -> Result<Self, String> {
+        Self::open_with_rate_and_offset(path, offset_s, PLAYBACK_RATE)
+    }
+
+    fn open_with_rate_and_offset(
+        path: &Path,
+        offset_s: f64,
+        sample_rate: i32,
+    ) -> Result<Self, String> {
         let file = File::open(path).map_err(|e| e.to_string())?;
         let reader = OggOpusReader::new(BufReader::new(file)).map_err(|e| format!("{e:?}"))?;
         let head = reader.head().clone();
         let ch = head.channel_count.max(1) as usize;
         let decoder = head
-            .decoder(PLAYBACK_RATE)
+            .decoder(sample_rate)
             .map_err(|e| format!("{e:?}"))?;
-        let trim = Trim::new(&head, PLAYBACK_RATE, ch).map_err(|e| format!("{e:?}"))?;
-        let max_frame = (PLAYBACK_RATE as usize / 1000) * 120;
-        let shift = (offset_s * PLAYBACK_RATE as f64).round() as isize;
+        let trim = Trim::new(&head, sample_rate, ch).map_err(|e| format!("{e:?}"))?;
+        let max_frame = (sample_rate as usize / 1000) * 120;
+        let shift = (offset_s * sample_rate as f64).round() as isize;
         let (prepend_silence, skip_samples) = if shift > 0 {
             (shift as usize, 0)
         } else {
@@ -617,13 +717,178 @@ fn soft_limit(x: f32) -> f32 {
     limited.copysign(x)
 }
 
-fn wav_spec_24k() -> hound::WavSpec {
+fn wav_spec(sample_rate: u32) -> hound::WavSpec {
     hound::WavSpec {
         channels: 1,
-        sample_rate: PLAYBACK_RATE as u32,
+        sample_rate,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     }
+}
+
+fn wav_spec_24k() -> hound::WavSpec {
+    wav_spec(PLAYBACK_RATE as u32)
+}
+
+fn decode_track_16k(path: &Path, offset_s: f64) -> Result<Vec<f32>, String> {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext == "opus" || ext == "ogg" {
+        let mut stream = OpusMonoStream::open_with_rate_and_offset(path, offset_s, DENOISE_RATE)?;
+        let mut chunk = Vec::with_capacity(DENOISE_RATE as usize);
+        let mut out = Vec::new();
+        loop {
+            let n = stream.read_chunk(&mut chunk, DENOISE_RATE as usize)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        return Ok(out);
+    }
+
+    let mut samples = meet_ml::audio::decode_to_mono_16k(path).map_err(|e| e.to_string())?;
+    let shift = (offset_s * DENOISE_RATE as f64).round() as isize;
+    if shift > 0 {
+        let mut shifted = Vec::with_capacity(samples.len() + shift as usize);
+        shifted.resize(shift as usize, 0.0);
+        shifted.extend_from_slice(&samples);
+        samples = shifted;
+    } else if shift < 0 {
+        let drop_n = (-shift) as usize;
+        if drop_n >= samples.len() {
+            samples.clear();
+        } else {
+            samples.drain(..drop_n);
+        }
+    }
+    Ok(samples)
+}
+
+fn measure_active_rms_slice(samples: &[f32]) -> f32 {
+    const STRIDE: usize = 4;
+    let mut sum_sq = 0.0f64;
+    let mut count = 0usize;
+    let mut i = 0usize;
+    while i < samples.len() {
+        let v = samples[i].abs();
+        if v > 0.01 {
+            sum_sq += (v as f64) * (v as f64);
+            count += 1;
+        }
+        i += STRIDE;
+    }
+    if count == 0 {
+        0.0
+    } else {
+        (sum_sq / count as f64).sqrt() as f32
+    }
+}
+
+fn stream_mix_both_denoised_to_wav(
+    sys_opus: &Path,
+    mic_opus: &Path,
+    mic_offset_s: f64,
+    denoiser: &meet_ml::denoise::SpeechDenoiser,
+    out: &Path,
+) -> Result<(), String> {
+    let lock = cache_lock_for(out);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if out.is_file() {
+        return Ok(());
+    }
+
+    let (sys_raw, mic_raw) = std::thread::scope(|s| {
+        let mic_h = s.spawn(|| decode_track_16k(mic_opus, mic_offset_s));
+        let sys_r = decode_track_16k(sys_opus, 0.0);
+        let mic_r = mic_h
+            .join()
+            .unwrap_or_else(|_| Err("Поток декодирования mic прерван".into()));
+        (sys_r, mic_r)
+    });
+    let sys_raw = sys_raw?;
+    let mic_raw = mic_raw?;
+
+    let (sys_clean, mic_clean) = std::thread::scope(|s| {
+        let mic_h = s.spawn(|| denoiser.denoise_full_track(&mic_raw));
+        let sys_c = denoiser.denoise_full_track(&sys_raw);
+        let mic_c = mic_h.join().unwrap_or_default();
+        (sys_c, mic_c)
+    });
+
+    // Громкость микрофона выравниваем по уже очищенным дорожкам, чтобы не усиливать фоновый шум.
+    let sys_rms = measure_active_rms_slice(&sys_clean);
+    let mic_rms = measure_active_rms_slice(&mic_clean);
+    let target_sys = sys_rms.max(0.06);
+    let raw_gain = if mic_rms < 0.002 {
+        1.0
+    } else {
+        (target_sys / mic_rms).clamp(0.8, 3.5)
+    };
+    let mic_gain = if (raw_gain - 1.0).abs() > 0.12 {
+        raw_gain
+    } else {
+        1.0
+    };
+
+    let tmp = unique_tmp_path(out);
+    let write_res = (|| -> Result<(), String> {
+        let mut writer =
+            hound::WavWriter::create(&tmp, wav_spec(DENOISE_RATE as u32)).map_err(|e| e.to_string())?;
+        let total = sys_clean.len().max(mic_clean.len());
+        for i in 0..total {
+            let s = sys_clean.get(i).copied().unwrap_or(0.0);
+            let m = (mic_clean.get(i).copied().unwrap_or(0.0) * mic_gain).clamp(-0.98, 0.98);
+            let mixed = soft_limit(s + m);
+            let sample_i16 = (mixed.clamp(-1.0, 1.0) * 32767.0) as i16;
+            writer.write_sample(sample_i16).map_err(|e| e.to_string())?;
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+fn stream_single_denoised_to_wav(
+    raw_path: &Path,
+    offset_s: f64,
+    denoiser: &meet_ml::denoise::SpeechDenoiser,
+    out: &Path,
+) -> Result<(), String> {
+    let lock = cache_lock_for(out);
+    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if out.is_file() {
+        return Ok(());
+    }
+
+    let raw = decode_track_16k(raw_path, offset_s)?;
+    let clean = denoiser.denoise_full_track(&raw);
+
+    let tmp = unique_tmp_path(out);
+    let write_res = (|| -> Result<(), String> {
+        let mut writer =
+            hound::WavWriter::create(&tmp, wav_spec(DENOISE_RATE as u32)).map_err(|e| e.to_string())?;
+        for &s in &clean {
+            let sample_i16 = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+            writer.write_sample(sample_i16).map_err(|e| e.to_string())?;
+        }
+        writer.finalize().map_err(|e| e.to_string())?;
+        fs::rename(&tmp, out).map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
 }
 
 fn unique_tmp_path(out: &Path) -> PathBuf {
@@ -795,5 +1060,22 @@ mod tests {
         assert!(hi > 0.85 && hi < 1.0, "unexpected limited value: {hi}");
         let lo = soft_limit(-1.8);
         assert!(lo < -0.85 && lo > -1.0, "unexpected limited value: {lo}");
+    }
+
+    #[test]
+    fn measure_active_rms_slice_and_denoise_flag_work() {
+        assert!(parse_denoise_flag(Some("1")));
+        assert!(parse_denoise_flag(Some("true")));
+        assert!(parse_denoise_flag(Some("ON")));
+        assert!(!parse_denoise_flag(Some("0")));
+        assert!(!parse_denoise_flag(Some("false")));
+        assert!(!parse_denoise_flag(None));
+
+        let quiet = vec![0.001f32; 100];
+        assert_eq!(measure_active_rms_slice(&quiet), 0.0);
+
+        let loud = vec![0.25f32; 100];
+        let rms = measure_active_rms_slice(&loud);
+        assert!((rms - 0.25).abs() < 1e-4, "expected ~0.25, got {rms}");
     }
 }

@@ -57,6 +57,8 @@ pub struct UiSettings {
     pub aurora: String,
     pub motion: bool,
     pub autostart: bool,
+    /// Показывать красную иконку и таймер записи в трее/строке меню.
+    pub tray_recording_indicator: bool,
     pub terms_accepted: Option<String>,
     pub wizard_completed: bool,
     #[serde(flatten)]
@@ -70,6 +72,7 @@ impl Default for UiSettings {
             aurora: "blue".to_string(),
             motion: true,
             autostart: false,
+            tray_recording_indicator: true,
             terms_accepted: None,
             wizard_completed: false,
             extra: Map::new(),
@@ -542,6 +545,7 @@ fn migrate_in_memory(val: &mut Value) {
             "motion",
             "minimize_to_tray",
             "autostart",
+            "tray_recording_indicator",
             "wizard_completed",
         ],
     );

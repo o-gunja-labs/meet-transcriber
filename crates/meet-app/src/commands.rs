@@ -135,13 +135,14 @@ pub fn patch_settings(
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<Settings, String> {
-    let (prev_aurora, prev_autonomy, updated) = {
+    let (prev_aurora, prev_autonomy, prev_tray_indicator, updated) = {
         let mut guard = state.settings.write().unwrap();
         let prev = guard.ui.aurora.clone();
         let prev_auto = guard.assist.autonomy.clone();
+        let prev_tray = guard.ui.tray_recording_indicator;
         guard.apply_patch(patch).map_err(|e| e.to_string())?;
         guard.save(&state.paths).map_err(|e| e.to_string())?;
-        (prev, prev_auto, guard.clone())
+        (prev, prev_auto, prev_tray, guard.clone())
     };
     let dirs_changed = state.store.update_dirs(
         updated.recordings_dir(&state.paths),
@@ -154,6 +155,8 @@ pub fn patch_settings(
     let _ = app.emit("settings:updated", &updated);
     if prev_aurora != updated.ui.aurora {
         crate::icons::apply_app_accent_icon(&app, &updated.ui.aurora);
+        state.recorder.sync_tray();
+    } else if prev_tray_indicator != updated.ui.tray_recording_indicator {
         state.recorder.sync_tray();
     }
     if prev_autonomy != updated.assist.autonomy {

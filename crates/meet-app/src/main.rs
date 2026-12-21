@@ -100,7 +100,12 @@ fn main() {
 
     let rt = tokio::runtime::Runtime::new().expect("Не удалось запустить tokio runtime");
     let media_srv = rt
-        .block_on(media::start_media_server(store.clone(), recorder.clone()))
+        .block_on(media::start_media_server(
+            paths.clone(),
+            settings.clone(),
+            store.clone(),
+            recorder.clone(),
+        ))
         .expect("Не удалось запустить локальный медиа-сервер");
 
     {

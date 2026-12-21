@@ -409,8 +409,10 @@ export function audioUrl(
   mediaToken: string,
   recordingId: string,
   track: "both" | "sys" | "mic",
+  denoise = false,
 ): string {
   const params = new URLSearchParams({ token: mediaToken, track });
+  if (denoise) params.set("denoise", "1");
   return `http://127.0.0.1:${mediaPort}/audio/${encodeURIComponent(recordingId)}?${params.toString()}`;
 }
 

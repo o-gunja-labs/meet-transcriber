@@ -20,6 +20,10 @@ const ISLAND_MERGE_GAP_S: f64 = 1.2;
 const ISLAND_PAD_S: f64 = 0.35;
 const MAX_ISLAND_S: f64 = 45.0;
 const FADE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize * 25) / 1000; // 25 ms
+const FULL_CHUNK_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) * 30; // 30 с
+const FULL_OVERLAP_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 2; // 0.5 с
+const FULL_TRIM_HEAD: usize = (TARGET_SAMPLE_RATE as usize) / 8; // 125 мс разогрева RNN
+const FULL_FADE_SAMPLES: usize = (TARGET_SAMPLE_RATE as usize) / 8; // 125 мс crossfade
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DenoiseMode {
@@ -245,6 +249,70 @@ impl SpeechDenoiser {
         (out_buf, true)
     }
 
+    /// Очистить всю 16 кГц дорожку целиком через GTCRN с перекрытием чанков
+    /// и плавной склейкой (без перепадов шумового пола между речью и паузами при прослушивании).
+    pub fn denoise_full_track(&self, pcm: &[f32]) -> Vec<f32> {
+        let total_len = pcm.len();
+        if total_len == 0 {
+            return Vec::new();
+        }
+        if total_len <= FULL_CHUNK_SAMPLES {
+            let out = self.denoiser.run(pcm, TARGET_SAMPLE_RATE as i32);
+            let mut buf = out.samples;
+            buf.resize(total_len, 0.0);
+            return buf;
+        }
+
+        let step = FULL_CHUNK_SAMPLES.saturating_sub(FULL_OVERLAP_SAMPLES).max(1);
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        while start < total_len {
+            let end = (start + FULL_CHUNK_SAMPLES).min(total_len);
+            ranges.push((start, end));
+            if end >= total_len {
+                break;
+            }
+            start += step;
+        }
+
+        type DenoisedChunk = (usize, Vec<f32>);
+        let total_chunks = ranges.len();
+        let workers = (perf_cores() as usize).clamp(1, 4).min(total_chunks);
+        let slots: Vec<Mutex<Option<DenoisedChunk>>> =
+            (0..total_chunks).map(|_| Mutex::new(None)).collect();
+
+        if workers > 1 && total_chunks >= 2 {
+            let next_idx = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..workers {
+                    let next_ref = &next_idx;
+                    let ranges_ref = &ranges;
+                    let slots_ref = &slots;
+                    s.spawn(move || loop {
+                        let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if idx >= total_chunks {
+                            break;
+                        }
+                        let (i0, i1) = ranges_ref[idx];
+                        let out = self.denoiser.run(&pcm[i0..i1], TARGET_SAMPLE_RATE as i32);
+                        *slots_ref[idx].lock().unwrap() = Some((i0, out.samples));
+                    });
+                }
+            });
+        } else {
+            for (idx, &(i0, i1)) in ranges.iter().enumerate() {
+                let out = self.denoiser.run(&pcm[i0..i1], TARGET_SAMPLE_RATE as i32);
+                *slots[idx].lock().unwrap() = Some((i0, out.samples));
+            }
+        }
+
+        let chunks: Vec<(usize, Vec<f32>)> = slots
+            .into_iter()
+            .filter_map(|m| m.into_inner().ok().flatten())
+            .collect();
+        stitch_chunks(total_len, &chunks)
+    }
+
     /// Быстрая очистка короткого живого речевого фрагмента в Live HUD (только если он шумный).
     pub fn denoise_live_if_noisy(&self, pcm: &[f32]) -> Option<Vec<f32>> {
         if pcm.len() < 3200 {
@@ -261,6 +329,40 @@ impl SpeechDenoiser {
             Some(res.samples)
         }
     }
+}
+
+/// Бесшовно склеить перекрывающиеся чанки шумоподавления в буфер точной длины `total_len`.
+/// Для каждого последующего чанка пропускает первые `FULL_TRIM_HEAD` сэмплов разогрева RNN,
+/// затем делает линейный crossfade на `FULL_FADE_SAMPLES`.
+fn stitch_chunks(total_len: usize, chunks: &[(usize, Vec<f32>)]) -> Vec<f32> {
+    let mut out = vec![0.0f32; total_len];
+    for &(start, ref samples) in chunks {
+        if samples.is_empty() || start >= total_len {
+            continue;
+        }
+        if start == 0 {
+            let n = samples.len().min(total_len);
+            out[..n].copy_from_slice(&samples[..n]);
+            continue;
+        }
+        let trim = FULL_TRIM_HEAD.min(samples.len());
+        let dst_start = start + trim;
+        if dst_start >= total_len {
+            continue;
+        }
+        let src = &samples[trim..];
+        let avail = src.len().min(total_len - dst_start);
+        let fade = FULL_FADE_SAMPLES.min(avail);
+        for (k, &sample) in src.iter().enumerate().take(fade) {
+            let alpha = (k + 1) as f32 / (fade + 1) as f32;
+            let idx = dst_start + k;
+            out[idx] = out[idx] * (1.0 - alpha) + sample * alpha;
+        }
+        if avail > fade {
+            out[dst_start + fade..dst_start + avail].copy_from_slice(&src[fade..avail]);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -303,5 +405,21 @@ mod tests {
         assert!((islands[0].1 as f64 / sr as f64 - 8.35).abs() < 0.02);
         // Third separate
         assert!((islands[1].0 as f64 / sr as f64 - 14.65).abs() < 0.02);
+    }
+
+    #[test]
+    fn stitch_chunks_preserves_length_and_smooths_boundaries() {
+        let total = 20_000usize;
+        let c0 = (0usize, vec![0.0f32; 12_000]);
+        let c1 = (8_000usize, vec![1.0f32; 12_000]);
+        let out = stitch_chunks(total, &[c0, c1]);
+        assert_eq!(out.len(), total);
+        // До зоны кроссфейда (start + FULL_TRIM_HEAD = 10_000) остаётся первый чанк
+        assert!((out[9_999] - 0.0).abs() < 1e-6);
+        // В середине зоны кроссфейда (10_000..12_000) плавный переход между 0 и 1
+        let mid = out[11_000];
+        assert!(mid > 0.4 && mid < 0.6, "expected smooth crossfade, got {mid}");
+        // После кроссфейда — второй чанк
+        assert!((out[12_500] - 1.0).abs() < 1e-6);
     }
 }
