@@ -488,11 +488,6 @@ impl MlEngine {
         } else {
             None
         };
-        let diar_opts = DiarizeOptions {
-            voice_threshold: opts.voice_threshold,
-            owner_name: Some(opts.owner_name.clone()),
-            num_speakers: opts.num_speakers,
-        };
 
         // 3. Подготовка копий аудио для VAD + ASR (High-Pass 70 Гц + мягкая нормализация тихой речи).
         // Сырые `sys_pcm`/`mic_pcm` сохраняются нетронутыми для анти-эхо и диаризации.
@@ -563,6 +558,12 @@ impl MlEngine {
         let has_sys_speech = !sys_pcm.is_empty() && !sys_vad.is_empty();
         let room_only_diar =
             !has_sys_speech && opts.mic_speakers && !mic_pcm.is_empty() && !mic_vad.is_empty();
+        let diar_opts = DiarizeOptions {
+            voice_threshold: opts.voice_threshold,
+            owner_name: Some(opts.owner_name.clone()),
+            num_speakers: opts.num_speakers,
+            is_room_only: room_only_diar,
+        };
         let run_primary_diar = need_diar && (has_sys_speech || room_only_diar);
         let (diar_pcm_ref, diar_vad_ref): (&[f32], &[(f64, f64)]) = if room_only_diar {
             (mic_pcm.as_slice(), mic_vad.as_slice())
@@ -949,6 +950,7 @@ impl MlEngine {
                         opts.voice_threshold,
                         &clusters,
                         opts.num_speakers,
+                        has_sys_speech,
                     );
                     final_items.extend(split.segments);
                     clusters.extend(split.extra_clusters);
@@ -1361,6 +1363,7 @@ impl MlEngine {
                 voice_threshold,
                 owner_name: owner_name.map(String::from),
                 num_speakers: None,
+                is_room_only: !has_sys_segs,
             },
             |done, total| {
                 let pct = 25 + ((done as f64 / total.max(1) as f64) * 70.0) as u8;

@@ -15,6 +15,7 @@ interface Props {
   segments: Segment[];
   hasAudio: boolean;
   initialFind?: string;
+  targetSegIdx?: number | null;
   onOpenChange: (open: boolean) => void;
   onApplied: () => void;
 }
@@ -23,12 +24,19 @@ function escapeRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function replaceFirstWordOrExact(text: string, find: string, replace: string): string {
+  const idx = text.toLowerCase().indexOf(find.toLowerCase());
+  if (idx === -1) return text;
+  return text.slice(0, idx) + replace + text.slice(idx + find.length);
+}
+
 export function TextFixDialog({
   open,
   recordingId,
   segments,
   hasAudio,
   initialFind = "",
+  targetSegIdx = null,
   onOpenChange,
   onApplied,
 }: Props) {
@@ -37,15 +45,24 @@ export function TextFixDialog({
 
   const [find, setFind] = useState("");
   const [replace, setReplace] = useState("");
+  const [scope, setScope] = useState<"one" | "all">(
+    targetSegIdx !== null ? "one" : "all",
+  );
   const [saveRule, setSaveRule] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const findRef = useRef<HTMLInputElement>(null);
   const replaceRef = useRef<HTMLInputElement>(null);
 
+  const targetSeg =
+    targetSegIdx !== null && targetSegIdx >= 0 && targetSegIdx < segments.length
+      ? segments[targetSegIdx]
+      : null;
+
   useEffect(() => {
     if (!open) return;
     setFind(initialFind);
     setReplace("");
+    setScope(targetSegIdx !== null ? "one" : "all");
     setSaveRule(false);
     setErr(null);
     const raf = requestAnimationFrame(() => {
@@ -56,7 +73,7 @@ export function TextFixDialog({
       }
     });
     return () => cancelAnimationFrame(raf);
-  }, [initialFind, open]);
+  }, [initialFind, open, targetSegIdx]);
 
   const matches = useMemo(() => {
     const q = find.trim();
@@ -95,16 +112,47 @@ export function TextFixDialog({
     [matches],
   );
 
+  const effectiveScope: "one" | "all" =
+    scope === "one" && targetSeg && targetSegIdx !== null ? "one" : "all";
+
+  const canApplyOne =
+    Boolean(targetSeg) &&
+    Boolean(find.trim()) &&
+    targetSeg!.text.toLowerCase().includes(find.trim().toLowerCase());
+
   const applyMut = useMutation({
-    mutationFn: () =>
-      api.applyTextFix(recordingId, find.trim(), replace, saveRule),
+    mutationFn: async () => {
+      const q = find.trim();
+      if (effectiveScope === "one" && targetSeg && targetSegIdx !== null) {
+        const updated = replaceFirstWordOrExact(targetSeg.text, q, replace);
+        if (updated === targetSeg.text) return 0;
+        const ok = await api.editSegmentText(recordingId, targetSegIdx, updated);
+        if (ok && saveRule && q) {
+          const rules = await api.getReplacements().catch(() => []);
+          const key = q.toLowerCase().replace(/ё/g, "е");
+          if (!rules.some((r) => r.find.trim().toLowerCase().replace(/ё/g, "е") === key)) {
+            await api.saveReplacements([
+              ...rules,
+              { find: q, replace, case_sensitive: false },
+            ]);
+          }
+        }
+        return ok ? 1 : 0;
+      }
+      return api.applyTextFix(recordingId, q, replace, saveRule);
+    },
     onSuccess: (count) => {
       if (saveRule) {
         qc.invalidateQueries({ queryKey: ["replacements"] });
       }
       if (count > 0) {
         onApplied();
-        showToast(`Заменено в репликах: ${count}`, "success");
+        showToast(
+          effectiveScope === "one"
+            ? "Фрагмент исправлен в этой реплике"
+            : `Заменено в репликах: ${count}`,
+          "success",
+        );
         onOpenChange(false);
       } else {
         setErr("Совпадений в этой расшифровке не найдено");
@@ -149,28 +197,44 @@ export function TextFixDialog({
               </div>
               <div>
                 <DialogPrimitive.Title className="text-[15px] font-semibold tracking-tight text-foreground">
-                  Заменить слово в расшифровке
+                  {targetSeg ? "Исправить фрагмент" : "Заменить слово в расшифровке"}
                 </DialogPrimitive.Title>
                 <DialogPrimitive.Description className="mt-0.5 text-xs text-muted">
-                  Найдёт все вхождения во встрече и покажет превью перед заменой
+                  {targetSeg
+                    ? "Исправьте только в этой реплике или замените сразу во всей встрече"
+                    : "Найдёт все вхождения во встрече и покажет превью перед заменой"}
                 </DialogPrimitive.Description>
               </div>
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenChange(false)}
-              aria-label="Закрыть окно"
-              className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
-            >
-              <X className="h-4 w-4" />
-            </button>
+            <div className="flex items-center gap-1">
+              {targetSeg && hasAudio && (
+                <button
+                  type="button"
+                  onClick={() => playClock.seek(targetSeg.start)}
+                  className="inline-flex items-center gap-1 rounded-lg bg-accent/12 px-2 py-1 font-mono text-[11px] tabular-nums text-accent hover:bg-accent/22"
+                >
+                  <Play className="h-3 w-3 fill-current" />
+                  {formatDuration(targetSeg.start)}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                aria-label="Закрыть окно"
+                className="rounded-lg p-1 text-muted hover:bg-surface-secondary hover:text-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
           </div>
 
           <form
             className="flex min-h-0 flex-1 flex-col"
             onSubmit={(e) => {
               e.preventDefault();
-              if (find.trim() && matches.length > 0 && !applyMut.isPending) {
+              const canSubmit =
+                effectiveScope === "one" ? canApplyOne : matches.length > 0;
+              if (find.trim() && canSubmit && !applyMut.isPending) {
                 applyMut.mutate();
               }
             }}
@@ -202,6 +266,33 @@ export function TextFixDialog({
                 />
               </div>
 
+              {targetSeg && (
+                <div className="inline-flex w-full rounded-xl bg-surface-secondary/70 p-0.5 text-xs sm:w-auto">
+                  <button
+                    type="button"
+                    onClick={() => setScope("one")}
+                    className={`flex-1 rounded-lg px-3 py-1 font-medium transition-colors sm:flex-none ${
+                      effectiveScope === "one"
+                        ? "bg-surface text-foreground shadow-2xs"
+                        : "text-muted hover:text-foreground"
+                    }`}
+                  >
+                    Только в этой реплике
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setScope("all")}
+                    className={`flex-1 rounded-lg px-3 py-1 font-medium transition-colors sm:flex-none ${
+                      effectiveScope === "all"
+                        ? "bg-surface text-foreground shadow-2xs"
+                        : "text-muted hover:text-foreground"
+                    }`}
+                  >
+                    Во всей встрече{totalOccurrences > 0 ? ` (${totalOccurrences})` : ""}
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <label className="flex cursor-pointer items-center gap-2 text-xs text-muted hover:text-foreground">
                   <Checkbox
@@ -229,6 +320,20 @@ export function TextFixDialog({
                 <p className="py-10 text-center text-xs text-muted">
                   Введите слово или выделите его в расшифровке, чтобы увидеть все совпадения
                 </p>
+              ) : effectiveScope === "one" && targetSeg && targetSegIdx !== null ? (
+                <div className="rounded-xl border border-accent/40 bg-surface-secondary/35 px-3 py-2.5 text-xs">
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="font-medium text-foreground">
+                      {targetSeg.speaker || "Собеседник"}
+                    </span>
+                    <span className="font-mono text-[10.5px] tabular-nums text-muted">
+                      {formatDuration(targetSeg.start)}
+                    </span>
+                  </div>
+                  <p className="leading-relaxed text-foreground/90">
+                    {renderPreviewLine(targetSeg.text)}
+                  </p>
+                </div>
               ) : matches.length === 0 ? (
                 <p className="py-10 text-center text-xs text-muted">
                   По запросу «{find.trim()}» в этой расшифровке ничего не найдено
@@ -287,14 +392,20 @@ export function TextFixDialog({
                 type="submit"
                 size="sm"
                 variant="default"
-                disabled={!find.trim() || matches.length === 0 || applyMut.isPending}
+                disabled={
+                  !find.trim() ||
+                  (effectiveScope === "one" ? !canApplyOne : matches.length === 0) ||
+                  applyMut.isPending
+                }
                 className="h-8 rounded-xl px-4 text-xs"
               >
                 {applyMut.isPending
                   ? "Заменяю…"
-                  : matches.length > 0
-                    ? `Заменить (${totalOccurrences})`
-                    : "Заменить"}
+                  : effectiveScope === "one"
+                    ? "Исправить здесь"
+                    : matches.length > 0
+                      ? `Заменить (${totalOccurrences})`
+                      : "Заменить"}
               </Button>
             </div>
           </form>

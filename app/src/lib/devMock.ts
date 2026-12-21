@@ -1071,6 +1071,27 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
       );
       return undefined as T;
     }
+    case "get_hud_mode":
+      return "wide" as T;
+    case "get_hud_protected":
+      return true as T;
+    case "set_hud_protected":
+      return Boolean(args?.protected) as T;
+    case "get_hud_screen_info":
+      return {
+        monitor_count: 2,
+        single_monitor: false,
+        work_width: 1920,
+        work_height: 1080,
+      } as T;
+    case "get_toast_payload":
+      return {
+        title: "Автозапись звонка",
+        body: "Meet записывает звонок (Dion)",
+        recording: true,
+      } as T;
+    case "hide_protected_toast":
+      return undefined as T;
     case "get_hud_pinned":
       return hudPinned as T;
     case "set_hud_pinned":

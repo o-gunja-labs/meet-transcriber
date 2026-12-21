@@ -24,16 +24,20 @@ use std::path::Path;
 
 const WIN_GAP_S: f64 = 0.30;
 const WIN_MAX_S: f64 = 3.0;
-const EMBED_MIN_S: f64 = 0.80;
+const EMBED_MIN_S: f64 = 1.40;
 const FAST_MIN_VOICED_S: f64 = 4.0;
-const FAST_SHARE: f64 = 0.95;
-const T_WIN_FAST: f32 = 0.45;
-const AHC_STOP: f32 = 0.35;
-const T_OWN: f32 = 0.72;
-const T_OWN_SOFT: f32 = 0.58;
+const FAST_SHARE: f64 = 0.88;
+const T_WIN_FAST: f32 = 0.40;
+const AHC_STOP: f32 = 0.30;
+const T_OWN: f32 = 0.60;
+const T_OWN_SOFT: f32 = 0.48;
 const T_OWN_MARGIN: f32 = 0.08;
-const T_OTHER: f32 = 0.62;
-const MIN_ROOM_S: f64 = 2.5;
+const T_OTHER: f32 = 0.48;
+const MIN_ROOM_S_WITH_SYS: f64 = 6.0;
+const MIN_ROOM_WINDOWS_WITH_SYS: usize = 3;
+const MIN_ROOM_S_ROOM_ONLY: f64 = 3.5;
+const MIN_ROOM_WINDOWS_ROOM_ONLY: usize = 2;
+const ROOM_CLUSTER_MERGE_COS: f32 = 0.55;
 const NO_OWNER_SEPARATION_COS: f32 = 0.50;
 const SYS_LINK_COS: f32 = 0.65;
 const INHERIT_MAX_GAP_S: f64 = 2.0;
@@ -66,7 +70,7 @@ struct MicWindow {
 
 const FAST_PROBE_MAX_WINDOWS: usize = 24;
 const FAST_PROBE_MIN_SAMPLES: usize = 12;
-const FAST_PROBE_OWNER_COS: f32 = 0.50;
+const FAST_PROBE_OWNER_COS: f32 = 0.42;
 
 /// Разделить реплики микрофона между владельцем и коллегами в комнате.
 #[allow(clippy::too_many_arguments)]
@@ -79,6 +83,7 @@ pub fn split_mic_segments(
     voice_threshold: f32,
     sys_clusters: &[SpeakerCluster],
     num_speakers_hint: Option<i32>,
+    has_sys_track: bool,
 ) -> MicSplitOutput {
     if mic_segs.is_empty() || mic_pcm.is_empty() {
         return passthrough_owner(mic_segs, owner_name, false, "empty");
@@ -202,6 +207,7 @@ pub fn split_mic_segments(
         voice_threshold,
         sys_clusters,
         num_speakers_hint,
+        has_sys_track,
     );
 
     if report.fast || report.speakers_found <= 1 {
@@ -340,6 +346,7 @@ type WindowLabelResult = (
     MicSplitReport,
 );
 
+#[allow(clippy::too_many_arguments)]
 fn cluster_and_label_windows(
     windows: &[MicWindow],
     owner_name: &str,
@@ -348,7 +355,13 @@ fn cluster_and_label_windows(
     voice_threshold: f32,
     sys_clusters: &[SpeakerCluster],
     num_speakers_hint: Option<i32>,
+    has_sys_track: bool,
 ) -> WindowLabelResult {
+    let (min_room_s, min_room_windows) = if has_sys_track {
+        (MIN_ROOM_S_WITH_SYS, MIN_ROOM_WINDOWS_WITH_SYS)
+    } else {
+        (MIN_ROOM_S_ROOM_ONLY, MIN_ROOM_WINDOWS_ROOM_ONLY)
+    };
     let voiced_indices: Vec<usize> = windows
         .iter()
         .enumerate()
@@ -360,7 +373,7 @@ fn cluster_and_label_windows(
         .map(|&i| (windows[i].end - windows[i].start).max(0.0))
         .sum();
 
-    if voiced_indices.len() < 2 || total_voiced_s < MIN_ROOM_S {
+    if voiced_indices.len() < 2 || total_voiced_s < min_room_s {
         let ans = vec![(Some(owner_name.to_string()), false); windows.len()];
         return (
             ans,
@@ -472,6 +485,66 @@ fn cluster_and_label_windows(
             .map(|(_, &s)| s)
             .fold(-1.0f32, f32::max);
 
+        // Предварительно объединяем близкие не-владельческие кластеры (один человек в комнате),
+        // чтобы он не распадался на несколько «Спикер N».
+        let mut is_room_cand = vec![false; clusters.len()];
+        for (ci, c) in clusters.iter().enumerate() {
+            let sc = scores[ci];
+            let is_owner = sc >= T_OWN
+                || (Some(ci) == best_idx
+                    && sc >= T_OWN_SOFT
+                    && (sc - second_best) >= T_OWN_MARGIN);
+            if !is_owner
+                && sc < T_OTHER
+                && c.duration_s >= min_room_s
+                && c.members.len() >= min_room_windows
+            {
+                is_room_cand[ci] = true;
+            }
+        }
+        let room_indices: Vec<usize> = is_room_cand
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &flag)| flag.then_some(i))
+            .collect();
+        let merged_room_into = merge_room_clusters(
+            &clusters,
+            &room_indices,
+            sys_clusters,
+            voice_db,
+            voice_threshold,
+        );
+        if !merged_room_into.is_empty() {
+            let mut next_clusters: Vec<WindowCluster> = Vec::new();
+            let mut remap: HashMap<usize, usize> = HashMap::new();
+            for (ci, c) in clusters.into_iter().enumerate() {
+                let root = merged_room_into.get(&ci).copied().unwrap_or(ci);
+                if let Some(&pos) = remap.get(&root) {
+                    merge_window_cluster_into(&mut next_clusters[pos], c);
+                } else {
+                    remap.insert(root, next_clusters.len());
+                    next_clusters.push(c);
+                }
+            }
+            clusters = next_clusters;
+        }
+
+        let scores: Vec<f32> = clusters
+            .iter()
+            .map(|c| cosine_sim(&c.centroid, owner_emb))
+            .collect();
+        let best_idx = scores
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(i, _)| i);
+        let second_best = scores
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| Some(*i) != best_idx)
+            .map(|(_, &s)| s)
+            .fold(-1.0f32, f32::max);
+
         for (ci, c) in clusters.iter().enumerate() {
             let sc = scores[ci];
             let is_owner = sc >= T_OWN
@@ -481,7 +554,10 @@ fn cluster_and_label_windows(
             if is_owner {
                 cluster_names.push((owner_display.to_string(), false, false));
                 used_names.insert(owner_display.to_string());
-            } else if sc < T_OTHER && c.duration_s >= MIN_ROOM_S {
+            } else if sc < T_OTHER
+                && c.duration_s >= min_room_s
+                && c.members.len() >= min_room_windows
+            {
                 let name = resolve_room_cluster_name(
                     &c.centroid,
                     sys_clusters,
@@ -500,7 +576,7 @@ fn cluster_and_label_windows(
         let major_indices: Vec<usize> = clusters
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.duration_s >= MIN_ROOM_S)
+            .filter(|(_, c)| c.duration_s >= min_room_s && c.members.len() >= min_room_windows)
             .map(|(i, _)| i)
             .collect();
 
@@ -536,7 +612,7 @@ fn cluster_and_label_windows(
         // Есть ≥2 отчётливых голоса в комнате без профиля владельца:
         // сопоставляем с sys / базой голосов, остальных нумеруем «Спикер N»
         for c in &clusters {
-            if c.duration_s < MIN_ROOM_S {
+            if c.duration_s < min_room_s || c.members.len() < min_room_windows {
                 // Короткий осколок притягиваем к ближайшему крупному кластеру
                 let nearest_major = major_indices
                     .iter()
@@ -603,7 +679,10 @@ fn cluster_and_label_windows(
         }
     }
 
-    // Короткие окна наследуют спикера ближайшего озвученного окна в пределах INHERIT_MAX_GAP_S
+    // Короткие окна (< EMBED_MIN_S, например «угу», «ага»):
+    // - если есть профиль владельца, отдаём их комнатному спикеру ТОЛЬКО когда окно
+    //   зажато с обеих сторон между окнами этого же спикера в пределах INHERIT_MAX_GAP_S;
+    //   иначе оставляем за владельцем (защита от раскола коротких поддакиваний).
     let assigned_windows: Vec<(f64, f64, String, bool)> = windows
         .iter()
         .enumerate()
@@ -614,12 +693,45 @@ fn cluster_and_label_windows(
                 .map(|spk| (w.start, w.end, spk.clone(), win_out[i].1))
         })
         .collect();
+    let owner_label_final = owner_voice
+        .map(|(n, _)| n.to_string())
+        .unwrap_or_else(|| owner_name.to_string());
 
     for (i, w) in windows.iter().enumerate() {
         if win_out[i].0.is_some() {
             continue;
         }
         let mid = (w.start + w.end) * 0.5;
+        if owner_voice.is_some() {
+            let prev = assigned_windows
+                .iter()
+                .filter(|(_, e, _, _)| *e <= mid)
+                .min_by(|a, b| {
+                    (mid - a.1)
+                        .partial_cmp(&(mid - b.1))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let next = assigned_windows
+                .iter()
+                .filter(|(s, _, _, _)| *s >= mid)
+                .min_by(|a, b| {
+                    (a.0 - mid)
+                        .partial_cmp(&(b.0 - mid))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            if let (Some((_, pe, p_spk, p_unc)), Some((ns, _, n_spk, n_unc))) = (prev, next) {
+                if p_spk == n_spk
+                    && (mid - *pe) <= INHERIT_MAX_GAP_S
+                    && (*ns - mid) <= INHERIT_MAX_GAP_S
+                {
+                    win_out[i] = (Some(p_spk.clone()), *p_unc && *n_unc);
+                    continue;
+                }
+            }
+            win_out[i] = (Some(owner_label_final.clone()), false);
+            continue;
+        }
+
         let nearest = assigned_windows
             .iter()
             .map(|(s, e, spk, unc)| {
@@ -637,10 +749,10 @@ fn cluster_and_label_windows(
             if dist <= INHERIT_MAX_GAP_S {
                 win_out[i] = (Some(spk.clone()), unc);
             } else {
-                win_out[i] = (Some(owner_name.to_string()), false);
+                win_out[i] = (Some(owner_label_final.clone()), false);
             }
         } else {
-            win_out[i] = (Some(owner_name.to_string()), false);
+            win_out[i] = (Some(owner_label_final.clone()), false);
         }
     }
 
@@ -669,6 +781,96 @@ struct WindowCluster {
     members: Vec<usize>,
     centroid: Vec<f32>,
     duration_s: f64,
+}
+
+fn merge_window_cluster_into(target: &mut WindowCluster, other: WindowCluster) {
+    let w_l = target.duration_s as f32;
+    let w_r = other.duration_s as f32;
+    let mut merged = vec![0.0f32; target.centroid.len()];
+    for ((m, &a), &b) in merged
+        .iter_mut()
+        .zip(&target.centroid)
+        .zip(&other.centroid)
+    {
+        *m = a * w_l + b * w_r;
+    }
+    l2_normalize(&mut merged);
+    target.centroid = merged;
+    target.duration_s += other.duration_s;
+    target.members.extend(other.members);
+}
+
+fn best_match_name(centroid: &[f32], candidates: &[(String, Vec<f32>)], threshold: f32) -> Option<String> {
+    candidates
+        .iter()
+        .filter(|(_, emb)| !emb.is_empty())
+        .map(|(name, emb)| (name.as_str(), cosine_sim(centroid, emb)))
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .filter(|(_, sim)| *sim >= threshold)
+        .map(|(name, _)| name.to_string())
+}
+
+/// Объединить не-владельческие комнатные кластеры, если они близки по косинусному сходству
+/// (`>= ROOM_CLUSTER_MERGE_COS`) или оба уверенно матчатся с одним человеком из `sys_clusters` / `voice_db`.
+fn merge_room_clusters(
+    clusters: &[WindowCluster],
+    room_indices: &[usize],
+    sys_clusters: &[SpeakerCluster],
+    voice_db: &[(String, Vec<f32>)],
+    voice_threshold: f32,
+) -> HashMap<usize, usize> {
+    let mut map: HashMap<usize, usize> = HashMap::new();
+    if room_indices.len() < 2 {
+        return map;
+    }
+    let sys_pairs: Vec<(String, Vec<f32>)> = sys_clusters
+        .iter()
+        .map(|sc| (sc.display.clone(), sc.embedding.clone()))
+        .collect();
+    let matched_sys: HashMap<usize, String> = room_indices
+        .iter()
+        .filter_map(|&ci| {
+            best_match_name(&clusters[ci].centroid, &sys_pairs, SYS_LINK_COS).map(|n| (ci, n))
+        })
+        .collect();
+    let matched_db: HashMap<usize, String> = room_indices
+        .iter()
+        .filter_map(|&ci| {
+            best_match_name(&clusters[ci].centroid, voice_db, voice_threshold).map(|n| (ci, n))
+        })
+        .collect();
+
+    let mut ordered = room_indices.to_vec();
+    ordered.sort_by(|&a, &b| {
+        clusters[b]
+            .duration_s
+            .partial_cmp(&clusters[a].duration_s)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    for pos in 0..ordered.len() {
+        let primary = ordered[pos];
+        if map.contains_key(&primary) {
+            continue;
+        }
+        for &cand in &ordered[(pos + 1)..] {
+            if map.contains_key(&cand) {
+                continue;
+            }
+            let same_cos = cosine_sim(&clusters[primary].centroid, &clusters[cand].centroid)
+                >= ROOM_CLUSTER_MERGE_COS;
+            let same_sys = matched_sys
+                .get(&primary)
+                .is_some_and(|n| matched_sys.get(&cand) == Some(n));
+            let same_db = matched_db
+                .get(&primary)
+                .is_some_and(|n| matched_db.get(&cand) == Some(n));
+            if same_cos || same_sys || same_db {
+                map.insert(cand, primary);
+            }
+        }
+    }
+    map
 }
 
 fn ahc_cluster_windows(
@@ -942,6 +1144,7 @@ mod tests {
             0.72,
             &[],
             None,
+            false,
         );
         assert_eq!(report.speakers_found, 2);
         assert_eq!(ans[0].0.as_deref(), Some("Вы"));
@@ -992,6 +1195,7 @@ mod tests {
             0.72,
             &[],
             None,
+            false,
         );
         assert_eq!(report.speakers_found, 2);
         assert_eq!(report.status, "ok_no_profile");
@@ -1027,10 +1231,181 @@ mod tests {
             0.72,
             &[],
             None,
+            false,
         );
         assert!(report.fast);
         assert_eq!(report.speakers_found, 1);
         assert_eq!(ans[0].0.as_deref(), Some("Андрей"));
         assert!(extra.is_empty());
+    }
+
+    #[test]
+    fn short_owner_backchannels_stay_owner_and_online_mic_rejects_short_noise() {
+        let owner = unit_vec(8, 0);
+        let noise = unit_vec(8, 1);
+        // На онлайн-звонке (has_sys_track = true) 4 с чужого/шумного звука < 6 с не создают комнатного спикера
+        let windows = vec![
+            MicWindow {
+                start: 0.0,
+                end: 2.5,
+                embedding: Some(owner.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 3.0,
+                end: 5.5,
+                embedding: Some(owner.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 7.0,
+                end: 9.0,
+                embedding: Some(noise.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 10.0,
+                end: 12.0,
+                embedding: Some(noise.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            // Короткое «угу» владельца (< EMBED_MIN_S) рядом с чужим окном остаётся за владельцем
+            MicWindow {
+                start: 12.4,
+                end: 13.0,
+                embedding: None,
+                assigned_speaker: None,
+                uncertain: false,
+            },
+        ];
+        let (ans, extra, report) = cluster_and_label_windows(
+            &windows,
+            "Вы",
+            Some(("Вы", owner.as_slice())),
+            &[],
+            0.72,
+            &[],
+            None,
+            true,
+        );
+        assert_eq!(report.speakers_found, 1);
+        assert!(extra.is_empty());
+        assert_eq!(ans[4].0.as_deref(), Some("Вы"));
+    }
+
+    #[test]
+    fn merges_shorter_earlier_room_cluster_into_longer_later_cluster() {
+        let owner = unit_vec(8, 0);
+        // Два близких вектора комнаты: cos ≈ 0.80 (больше порога слияния комнаты, но могут оказаться
+        // в разных кластерах AHC при разбросе вокруг порога).
+        let mut room_short = vec![0.0f32; 8];
+        room_short[1] = 1.0;
+        let mut room_long = vec![0.0f32; 8];
+        room_long[1] = 0.80;
+        room_long[2] = 0.60;
+
+        // Индекс 0 (владелец), затем короткий кластер комнаты (индекс 1, ~4.0 с),
+        // затем более длинный кластер того же собеседника (индекс 2, ~8.0 с).
+        let windows = vec![
+            MicWindow {
+                start: 0.0,
+                end: 2.5,
+                embedding: Some(owner.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 3.0,
+                end: 5.5,
+                embedding: Some(owner.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 10.0,
+                end: 12.0,
+                embedding: Some(room_short.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 12.5,
+                end: 14.5,
+                embedding: Some(room_short.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 20.0,
+                end: 24.0,
+                embedding: Some(room_long.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+            MicWindow {
+                start: 24.5,
+                end: 28.5,
+                embedding: Some(room_long.clone()),
+                assigned_speaker: None,
+                uncertain: false,
+            },
+        ];
+
+        // Сначала напрямую проверяем merge_room_clusters + ремап при ci < target_ci.
+        let mut clusters = vec![
+            WindowCluster {
+                members: vec![0, 1],
+                centroid: owner.clone(),
+                duration_s: 5.0,
+            },
+            WindowCluster {
+                members: vec![2, 3],
+                centroid: room_short.clone(),
+                duration_s: 4.0,
+            },
+            WindowCluster {
+                members: vec![4, 5],
+                centroid: room_long.clone(),
+                duration_s: 8.0,
+            },
+        ];
+        let merged = merge_room_clusters(&clusters, &[1, 2], &[], &[], 0.72);
+        assert_eq!(merged.get(&1).copied(), Some(2));
+        let mut next_clusters: Vec<WindowCluster> = Vec::new();
+        let mut remap: HashMap<usize, usize> = HashMap::new();
+        for (ci, c) in clusters.into_iter().enumerate() {
+            let root = merged.get(&ci).copied().unwrap_or(ci);
+            if let Some(&pos) = remap.get(&root) {
+                merge_window_cluster_into(&mut next_clusters[pos], c);
+            } else {
+                remap.insert(root, next_clusters.len());
+                next_clusters.push(c);
+            }
+        }
+        clusters = next_clusters;
+        assert_eq!(clusters.len(), 2);
+        assert!((clusters[1].duration_s - 12.0).abs() < 1e-6);
+        assert_eq!(clusters[1].members.len(), 4);
+
+        // И сквозной вызов cluster_and_label_windows: владелец + 1 комнатный спикер.
+        let (ans, extra, report) = cluster_and_label_windows(
+            &windows,
+            "Вы",
+            Some(("Вы", owner.as_slice())),
+            &[],
+            0.72,
+            &[],
+            None,
+            false,
+        );
+        assert_eq!(report.speakers_found, 2);
+        assert_eq!(extra.len(), 1);
+        assert_eq!(ans[2].0, ans[4].0);
+        assert_eq!(ans[3].0, ans[5].0);
+        assert_ne!(ans[2].0.as_deref(), Some("Вы"));
     }
 }

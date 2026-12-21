@@ -5,6 +5,10 @@ import { Check, Pencil, Play, Sparkles, Wand2, X } from "lucide-react";
 import { Button } from "../../components/ui/button";
 import { Checkbox } from "../../components/ui/checkbox";
 import { Spinner } from "../../components/ui/spinner";
+import {
+  AiModelPickerSection,
+  type AiRunTarget,
+} from "../../components/AiModelRunMenu";
 import { formatDuration, speakerBadgeClass } from "../../lib/format";
 import { trackActivity } from "../../lib/activityStore";
 import { api } from "../../lib/ipc";
@@ -36,6 +40,10 @@ export function ImproveDialog({
 
   const [phase, setPhase] = useState<Phase>("setup");
   const [scope, setScope] = useState<"terms" | "all">("terms");
+  const [runTarget, setRunTarget] = useState<AiRunTarget>({
+    provider: null,
+    model: null,
+  });
   const [edits, setEdits] = useState<DraftEdit[]>([]);
   const [editingIdx, setEditingIdx] = useState<number | null>(null);
   const [err, setErr] = useState<string | null>(null);
@@ -54,10 +62,18 @@ export function ImproveDialog({
       trackActivity(
         {
           id: `improve-preview-${recordingId}`,
-          label: "Проверяю термины и ошибки",
+          label: runTarget.label
+            ? `Проверяю термины (${runTarget.label})`
+            : "Проверяю термины и ошибки",
           recordingId,
         },
-        () => api.previewImproveTranscript(recordingId, chosenScope),
+        () =>
+          api.previewImproveTranscript(
+            recordingId,
+            chosenScope,
+            runTarget.provider,
+            runTarget.model,
+          ),
       ),
     onMutate: () => {
       setErr(null);
@@ -176,6 +192,13 @@ export function ImproveDialog({
                       </p>
                     </button>
                   </div>
+                </div>
+
+                <div className="rounded-xl border border-border/60 bg-surface-secondary/25 p-3">
+                  <AiModelPickerSection
+                    value={runTarget}
+                    onChange={setRunTarget}
+                  />
                 </div>
 
                 {err && (
@@ -344,6 +367,13 @@ export function ImproveDialog({
                     </ul>
                   </div>
                 )}
+
+                <div className="rounded-xl border border-border/60 bg-surface-secondary/25 p-3">
+                  <AiModelPickerSection
+                    value={runTarget}
+                    onChange={setRunTarget}
+                  />
+                </div>
 
                 {err && (
                   <div className="rounded-xl border border-danger/35 bg-danger/10 px-3 py-2 text-xs text-danger">

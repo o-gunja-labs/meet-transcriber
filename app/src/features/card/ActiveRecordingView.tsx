@@ -7,20 +7,15 @@ import {
   BookmarkCheck,
   Camera,
   Check,
-  CheckCircle2,
-  CircleHelp,
-  Clock,
   Copy,
   ExternalLink,
   HelpCircle,
-  Lightbulb,
-  ListChecks,
   Mic,
   Monitor,
   Paperclip,
   Pin,
-  RefreshCw,
   Send,
+  SlidersHorizontal,
   Sparkles,
   Square,
   ThumbsDown,
@@ -33,6 +28,8 @@ import {
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
 import { MeetRingMark } from "../../components/MeetRingMark";
+import { ScrollToBottomButton } from "../../components/ScrollToBottomButton";
+import { useAutoScroll } from "../../hooks/useAutoScroll";
 import {
   AutoStopSilenceBanner,
   LiveTrackMeter,
@@ -59,12 +56,14 @@ import type {
   LiveSegment,
   LiveSummaryState,
   LiveToolCall,
+  Settings,
   SlideCapture,
   SpeakerBriefing,
   ToolEventPayload,
 } from "../../lib/types";
 import { LiveAgendaPanel } from "./LiveAgendaPanel";
 import { LiveBriefingStrip } from "./LiveBriefingStrip";
+import { LiveSummaryBanner } from "./LiveSummaryBanner";
 import { SlidesStrip } from "./SlidesStrip";
 
 interface Props {
@@ -84,6 +83,30 @@ const QUICK_CHIPS = [
 function fileBasename(p: string): string {
   const parts = p.split(/[\\/]/);
   return parts[parts.length - 1] || p;
+}
+
+function useIsDesktop(): boolean {
+  const [desktop, setDesktop] = useState(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return true;
+    }
+    const mq = window.matchMedia("(min-width: 1024px)");
+    return mq ? mq.matches : true;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+      return;
+    }
+    const mq = window.matchMedia("(min-width: 1024px)");
+    if (!mq || typeof mq.addEventListener !== "function") return;
+    const onChange = (e: MediaQueryListEvent) => setDesktop(e.matches);
+    setDesktop(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  return desktop;
 }
 
 export function ActiveRecordingView({
@@ -110,11 +133,14 @@ export function ActiveRecordingView({
   const [capturingSlide, setCapturingSlide] = useState(false);
   const [briefings, setBriefings] = useState<SpeakerBriefing[]>([]);
   const [agenda, setAgenda] = useState<AgendaItem[]>([]);
-  const [rightTab, setRightTab] = useState<"chat" | "summary" | "agenda">("chat");
-  const [mobileTab, setMobileTab] = useState<"transcript" | "chat" | "summary" | "agenda">(
+  const [rightTab, setRightTab] = useState<"chat" | "agenda">("chat");
+  const [mobileTab, setMobileTab] = useState<"transcript" | "chat" | "agenda">(
     "transcript",
   );
   const [dnd, setDnd] = useState(false);
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [prefsOpen, setPrefsOpen] = useState(false);
+  const isDesktop = useIsDesktop();
 
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
@@ -122,6 +148,7 @@ export function ActiveRecordingView({
   const [slashIdx, setSlashIdx] = useState(0);
   const [thinking, setThinking] = useState(false);
   const [proactiveThinking, setProactiveThinking] = useState(false);
+  const [pendingUserMsg, setPendingUserMsg] = useState<ChatEntry | null>(null);
   const [streamingText, setStreamingText] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [consents, setConsents] = useState<ConsentRequestPayload[]>([]);
@@ -131,8 +158,14 @@ export function ActiveRecordingView({
   const [err, setErr] = useState<string | null>(null);
 
   const inputRef = useRef<HTMLTextAreaElement>(null);
-  const feedEndRef = useRef<HTMLDivElement>(null);
-  const chatEndRef = useRef<HTMLDivElement>(null);
+  const feedScroll = useAutoScroll<HTMLDivElement>(
+    [segments.length, isDesktop, mobileTab],
+    { count: segments.length },
+  );
+  const chatScroll = useAutoScroll<HTMLDivElement>(
+    [chat.length, pendingUserMsg, streamingText, liveTools.length, consents.length, isDesktop, mobileTab, rightTab],
+    { instant: Boolean(streamingText), count: chat.length + (pendingUserMsg ? 1 : 0) },
+  );
 
   useEffect(() => {
     setTitle(rec.title ?? "");
@@ -148,6 +181,7 @@ export function ActiveRecordingView({
     api.getLiveAutoSlides().then(setAutoSlides).catch(() => {});
     api.getLiveBriefings().then(setBriefings).catch(() => {});
     api.getLiveAgenda().then(setAgenda).catch(() => {});
+    api.getSettings?.().then(setSettings).catch(() => {});
     api
       .listHarnessCommands(null)
       .then((res) => {
@@ -179,6 +213,7 @@ export function ActiveRecordingView({
           setSlides([]);
           setBriefings([]);
           setStreamingText("");
+          setPendingUserMsg(null);
           setLiveTools([]);
           setConsents([]);
           setProactiveThinking(false);
@@ -206,8 +241,17 @@ export function ActiveRecordingView({
         const uAgenda = await listen<AgendaItem[]>("live:agenda_updated", (e) => {
           if (Array.isArray(e.payload)) setAgenda(e.payload);
         });
+        const uUser = await listen<ChatEntry>("live:user_message", (e) => {
+          const entry = e.payload;
+          if (!entry?.id) return;
+          setPendingUserMsg(null);
+          setChat((prev) =>
+            prev.some((m) => m.id === entry.id) ? prev : [...prev, entry],
+          );
+        });
         const uChat = await listen("live:chat_updated", () => {
           setStreamingText("");
+          setPendingUserMsg(null);
           setLiveTools([]);
           api.getLiveChat().then(setChat).catch(() => {});
         });
@@ -267,6 +311,9 @@ export function ActiveRecordingView({
             prev.some((c) => c.request_id === p.request_id) ? prev : [...prev, p],
           );
         });
+        const uSettings = await listen<Settings>("settings:updated", (e) => {
+          if (e.payload) setSettings(e.payload);
+        });
         const list = [
           uSeg,
           uRel,
@@ -277,12 +324,14 @@ export function ActiveRecordingView({
           uAutoSlides,
           uBrief,
           uAgenda,
+          uUser,
           uChat,
           uSummary,
           uPro,
           uChunk,
           uTool,
           uConsent,
+          uSettings,
         ];
         if (cancelled) {
           list.forEach((fn) => fn());
@@ -300,13 +349,10 @@ export function ActiveRecordingView({
     };
   }, []);
 
-  useEffect(() => {
-    feedEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [segments.length]);
-
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: streamingText ? "auto" : "smooth" });
-  }, [chat.length, streamingText, liveTools.length, consents.length]);
+  const patchSettings = async (patch: Record<string, unknown>) => {
+    const updated = await api.patchSettings(patch).catch(() => null);
+    if (updated) setSettings(updated);
+  };
 
   const slashSuggestions: SlashSuggestion[] = useMemo(
     () => matchSlashSuggestions(harnessCommands, input),
@@ -362,9 +408,18 @@ export function ActiveRecordingView({
       }
     }
 
+    setPendingUserMsg({
+      id: `optimistic-user-${Date.now()}`,
+      kind: "user",
+      text: trimmed || "Посмотри приложенные файлы в контексте звонка.",
+      at: Date.now() / 1000,
+      seq: null,
+      after_meeting: false,
+    });
     setThinking(true);
     setStreamingText("");
     setLiveTools([]);
+    chatScroll.scrollToBottom();
     try {
       await api.askLiveAssistant(finalPrompt, filesToSend);
       const fresh = await api.getLiveChat().catch(() => null);
@@ -373,6 +428,7 @@ export function ActiveRecordingView({
       setErr(String(e));
     } finally {
       setThinking(false);
+      setPendingUserMsg(null);
       setStreamingText("");
       setLiveTools([]);
     }
@@ -381,6 +437,14 @@ export function ActiveRecordingView({
   const handleClickButton = async (label: string) => {
     if (thinking) return;
     setErr(null);
+    setPendingUserMsg({
+      id: `optimistic-btn-${Date.now()}`,
+      kind: "user",
+      text: label,
+      at: Date.now() / 1000,
+      seq: null,
+      after_meeting: false,
+    });
     setThinking(true);
     setStreamingText("");
     setLiveTools([]);
@@ -392,6 +456,7 @@ export function ActiveRecordingView({
       setErr(String(e));
     } finally {
       setThinking(false);
+      setPendingUserMsg(null);
       setStreamingText("");
       setLiveTools([]);
     }
@@ -568,14 +633,19 @@ export function ActiveRecordingView({
         )}
       </div>
 
-      <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 py-3">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={feedScroll.containerRef}
+          onScroll={feedScroll.onScroll}
+          className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-3 py-3"
+        >
         {segments.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-6 text-center">
             <MeetRingMark variant="ring" size={44} recording glow className="mb-3 opacity-85" />
             <div className="text-xs font-medium text-foreground">Слушаю встречу</div>
             <p className="mt-1 max-w-xs text-[11.5px] leading-relaxed text-muted">
               {dnd
-                ? "Реплики появятся через пару секунд после начала речи. Фоновый ассистент отключён — запись и расшифровка работают локально."
+                ? "Запись идёт без ассистента и живой расшифровки для экономии батареи. Аудио сохраняется — полная расшифровка запустится после остановки (или включите ассистента сверху)."
                 : "Реплики появятся через пару секунд после начала речи. Вы можете обратиться к ассистенту голосом прямо во время встречи («Ассистент, …» или «Мит, …»)."}
             </p>
           </div>
@@ -612,136 +682,33 @@ export function ActiveRecordingView({
             </div>
           ))
         )}
-        <div ref={feedEndRef} />
+        </div>
+        <ScrollToBottomButton
+          visible={!feedScroll.isAtBottom}
+          unreadCount={feedScroll.unreadCount}
+          onClick={() => feedScroll.scrollToBottom()}
+        />
       </div>
     </section>
   );
 
-  const summaryPane = (
-    <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3.5 py-3">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] text-muted">
-          {dnd
-            ? "Автообновление выключено (режим без ассистента)"
-            : "Обновляется автоматически по ходу встречи"}
-        </span>
-        <Button
-          size="sm"
-          variant="secondary"
-          disabled={summaryBusy || segments.length === 0}
-          onClick={handleRefreshSummary}
-          className="h-7 gap-1.5 rounded-lg px-2.5 text-xs"
-        >
-          <RefreshCw className={`h-3 w-3 ${summaryBusy ? "animate-spin" : ""}`} />
-          Обновить
-        </Button>
-      </div>
-
-      {!liveSummary ||
-      (!liveSummary.topic &&
-        liveSummary.points.length === 0 &&
-        liveSummary.decisions.length === 0 &&
-        liveSummary.tasks.length === 0 &&
-        liveSummary.open_questions.length === 0) ? (
-        <div className="rounded-xl border border-dashed border-border/70 px-4 py-8 text-center text-xs text-muted">
-          Сводка появится после первых нескольких минут разговора или по кнопке «Обновить».
-        </div>
-      ) : (
-        <div className="space-y-3">
-          {liveSummary.topic && (
-            <div className="rounded-xl bg-surface-secondary/50 px-3 py-2">
-              <div className="text-[10.5px] font-semibold uppercase tracking-wide text-muted">
-                Тема
-              </div>
-              <div className="mt-0.5 text-xs font-medium text-foreground">
-                {liveSummary.topic}
-              </div>
-            </div>
-          )}
-
-          {liveSummary.points.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground/90">
-                <Lightbulb className="h-3.5 w-3.5 text-amber-500" />
-                Ключевое
-              </div>
-              <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
-                {liveSummary.points.map((p) => (
-                  <li key={p.id} className="rounded-lg bg-surface-secondary/35 px-2.5 py-1.5">
-                    {p.text}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {liveSummary.decisions.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground/90">
-                <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-                Решения
-              </div>
-              <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
-                {liveSummary.decisions.map((d) => (
-                  <li key={d.id} className="rounded-lg bg-emerald-500/10 px-2.5 py-1.5">
-                    {d.text}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {liveSummary.tasks.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground/90">
-                <ListChecks className="h-3.5 w-3.5 text-accent" />
-                Задачи
-              </div>
-              <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
-                {liveSummary.tasks.map((t) => (
-                  <li key={t.id} className="rounded-lg bg-surface-secondary/45 px-2.5 py-1.5">
-                    <span className="font-medium text-foreground">{t.what}</span>
-                    {(t.who || t.due) && (
-                      <div className="mt-0.5 flex items-center gap-2 text-[11px] text-muted">
-                        {t.who && <span>{t.who}</span>}
-                        {t.due && (
-                          <span className="inline-flex items-center gap-1">
-                            <Clock className="h-2.5 w-2.5" />
-                            {t.due}
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-
-          {liveSummary.open_questions.length > 0 && (
-            <div className="space-y-1.5">
-              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-foreground/90">
-                <CircleHelp className="h-3.5 w-3.5 text-violet-500" />
-                Открытые вопросы
-              </div>
-              <ul className="space-y-1 text-xs leading-relaxed text-foreground/90">
-                {liveSummary.open_questions.map((q) => (
-                  <li key={q.id} className="rounded-lg bg-surface-secondary/35 px-2.5 py-1.5">
-                    {q.text}
-                  </li>
-                ))}
-              </ul>
-            </div>
-          )}
-        </div>
-      )}
-    </div>
-  );
-
   const chatPane = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
-      <div className="min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3.5 py-3">
-        {chat.length === 0 && !streamingText && !thinking && (
+      <LiveSummaryBanner
+        summary={liveSummary}
+        busy={summaryBusy}
+        hasSegments={segments.length > 0}
+        dnd={dnd}
+        storageKey="meet.active.summary.expanded"
+        onRefresh={handleRefreshSummary}
+      />
+      <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={chatScroll.containerRef}
+          onScroll={chatScroll.onScroll}
+          className="min-h-0 min-w-0 flex-1 space-y-2.5 overflow-x-hidden overflow-y-auto px-3.5 py-3"
+        >
+        {chat.length === 0 && !pendingUserMsg && !streamingText && !thinking && (
           <div className="space-y-3 py-4">
             <div className="rounded-xl bg-surface-secondary/45 px-3.5 py-3 text-xs leading-relaxed text-muted">
               {dnd ? (
@@ -903,6 +870,21 @@ export function ActiveRecordingView({
           );
         })}
 
+        {pendingUserMsg &&
+          !chat.some(
+            (m) =>
+              m.kind === "user" &&
+              m.text === pendingUserMsg.text &&
+              m.id !== pendingUserMsg.id &&
+              (m.at ?? 0) >= (pendingUserMsg.at ?? 0) - 5,
+          ) && (
+            <div className="flex justify-end">
+              <div className="max-w-[85%] rounded-2xl bg-accent px-3.5 py-2 text-xs leading-relaxed text-accent-foreground">
+                <p className="whitespace-pre-wrap">{pendingUserMsg.text}</p>
+              </div>
+            </div>
+          )}
+
         {liveTools.length > 0 && <LiveToolsList tools={liveTools} />}
 
         {consents.map((c) => (
@@ -931,7 +913,12 @@ export function ActiveRecordingView({
             {err}
           </div>
         )}
-        <div ref={chatEndRef} />
+        </div>
+        <ScrollToBottomButton
+          visible={!chatScroll.isAtBottom}
+          unreadCount={chatScroll.unreadCount}
+          onClick={() => chatScroll.scrollToBottom()}
+        />
       </div>
 
       {/* Ввод сообщения с / командами и вложениями */}
@@ -1086,17 +1073,6 @@ export function ActiveRecordingView({
           </button>
           <button
             type="button"
-            onClick={() => setRightTab("summary")}
-            className={`rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-              rightTab === "summary"
-                ? "bg-surface text-foreground shadow-2xs"
-                : "text-muted hover:text-foreground"
-            }`}
-          >
-            Сводка
-          </button>
-          <button
-            type="button"
             onClick={() => setRightTab("agenda")}
             className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
               rightTab === "agenda"
@@ -1113,7 +1089,59 @@ export function ActiveRecordingView({
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {settings && (
+            <div
+              role="group"
+              aria-label="Частота ответов ассистента"
+              className="inline-flex rounded-lg bg-surface-secondary/75 p-0.5 text-[10.5px]"
+            >
+              {(
+                [
+                  ["less", "Реже"],
+                  ["normal", "Обычно"],
+                  ["more", "Чаще"],
+                ] as const
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => patchSettings({ assist: { frequency: id } })}
+                  className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                    settings.assist.frequency === id
+                      ? "bg-accent text-accent-foreground shadow-2xs"
+                      : "text-muted hover:text-foreground"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {settings && !yolo && settings.assist.autonomy === "readonly" && (
+            <span className="rounded-md border border-amber-500/35 bg-amber-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700 dark:text-amber-300">
+              Чтение
+            </span>
+          )}
+
+          {settings && (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant={prefsOpen ? "secondary" : "ghost"}
+                  aria-label="Параметры сессии: профиль и права"
+                  onClick={() => setPrefsOpen((v) => !v)}
+                  className="h-7 w-7 rounded-lg text-muted hover:text-foreground"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent side="bottom">Профиль и права ассистента</TooltipContent>
+            </Tooltip>
+          )}
+
           <Tooltip>
             <TooltipTrigger asChild>
               <Button
@@ -1185,10 +1213,58 @@ export function ActiveRecordingView({
         </div>
       </div>
 
+      {prefsOpen && settings && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-separator/60 bg-surface-secondary/50 px-3 py-2 text-xs">
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">Профиль:</span>
+            {(
+              [
+                ["work", "Рабочая"],
+                ["personal", "Личная"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => patchSettings({ assist: { profile: id } })}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  settings.assist.profile === id
+                    ? "bg-accent text-accent-foreground"
+                    : "bg-surface text-muted hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+          <div className="flex items-center gap-1">
+            <span className="text-[11px] text-muted">Права:</span>
+            {(
+              [
+                ["readonly", "Чтение"],
+                ["confirm", "Запрос"],
+                ["auto", "Авто"],
+              ] as const
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => patchSettings({ assist: { autonomy: id } })}
+                className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                  settings.assist.autonomy === id
+                    ? "bg-accent text-accent-foreground"
+                    : "bg-surface text-muted hover:text-foreground"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {rightTab === "chat" ? (
         chatPane
-      ) : rightTab === "summary" ? (
-        summaryPane
       ) : (
         <LiveAgendaPanel
           items={agenda}
@@ -1421,7 +1497,6 @@ export function ActiveRecordingView({
           [
             ["transcript", `Расшифровка (${segments.length})`],
             ["chat", "Ассистент"],
-            ["summary", "Сводка"],
             [
               "agenda",
               agenda.length > 0
@@ -1445,35 +1520,31 @@ export function ActiveRecordingView({
         ))}
       </div>
 
-      {/* Двухколоночная рабочая область на широких экранах */}
-      <div className="hidden min-h-0 flex-1 grid-cols-[minmax(280px,44%)_1fr] gap-3 overflow-hidden p-4 lg:grid">
-        {transcriptPane}
-        {assistantCard}
-      </div>
-
-      {/* Одноколоночная область на узких экранах */}
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3 lg:hidden">
-        {mobileTab === "transcript" && transcriptPane}
-        {mobileTab === "chat" && (
-          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
-            {chatPane}
-          </section>
-        )}
-        {mobileTab === "summary" && (
-          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
-            {summaryPane}
-          </section>
-        )}
-        {mobileTab === "agenda" && (
-          <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
-            <LiveAgendaPanel
-              items={agenda}
-              onSaveItems={handleSaveAgenda}
-              onToggleItem={handleToggleAgenda}
-            />
-          </section>
-        )}
-      </div>
+      {/* Рабочая область: на широких экранах две колонки, на узких одна — в DOM всегда ровно один экземпляр лент */}
+      {isDesktop ? (
+        <div className="grid min-h-0 flex-1 grid-cols-[minmax(280px,44%)_1fr] gap-3 overflow-hidden p-4">
+          {transcriptPane}
+          {assistantCard}
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden p-3">
+          {mobileTab === "transcript" && transcriptPane}
+          {mobileTab === "chat" && (
+            <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
+              {chatPane}
+            </section>
+          )}
+          {mobileTab === "agenda" && (
+            <section className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-2xl border border-border/70 bg-surface/65">
+              <LiveAgendaPanel
+                items={agenda}
+                onSaveItems={handleSaveAgenda}
+                onToggleItem={handleToggleAgenda}
+              />
+            </section>
+          )}
+        </div>
+      )}
 
       <ConfirmDialog
         open={discardOpen}

@@ -10,11 +10,12 @@ use std::io::{BufRead, BufReader};
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const BROWSER_MIN_MIC_S: f64 = 15.0;
+const MANUAL_STOP_IDLE_S: f64 = 5.0;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallSignal {
@@ -98,6 +99,8 @@ pub struct CallWatcher {
     in_call: bool,
     active_app: Option<String>,
     grace_since: Option<f64>,
+    suppressed_until_idle: bool,
+    suppress_idle_since: Option<f64>,
     browser_mic_since: HashMap<String, f64>,
 }
 
@@ -108,6 +111,8 @@ impl CallWatcher {
             in_call: false,
             active_app: None,
             grace_since: None,
+            suppressed_until_idle: false,
+            suppress_idle_since: None,
             browser_mic_since: HashMap::new(),
         }
     }
@@ -118,11 +123,52 @@ impl CallWatcher {
             self.in_call = false;
             self.active_app = None;
             self.grace_since = None;
+            self.suppressed_until_idle = false;
+            self.suppress_idle_since = None;
             self.browser_mic_since.clear();
         }
     }
 
+    /// Пользователь остановил запись вручную (или она остановилась не по детектору).
+    /// Если сигнал от приложения уже пропал (шёл 10-минутный грейс), сбрасываем `in_call` сразу.
+    /// Если сигнал ещё идёт (запись остановили посреди звонка), не перезапускаем текущий звонок,
+    /// пока сигнал не пропадёт на `MANUAL_STOP_IDLE_S`, после чего сбрасываем без грейса.
+    pub fn notify_manual_stop(&mut self) {
+        if !self.in_call {
+            self.suppressed_until_idle = false;
+            self.suppress_idle_since = None;
+            return;
+        }
+        if self.grace_since.is_some() {
+            self.in_call = false;
+            self.active_app = None;
+            self.grace_since = None;
+            self.suppressed_until_idle = false;
+            self.suppress_idle_since = None;
+            self.browser_mic_since.clear();
+        } else {
+            self.suppressed_until_idle = true;
+            self.suppress_idle_since = None;
+            self.grace_since = None;
+        }
+    }
+
+    /// Нужен ли периодический 1-секундный тик таймера (грейс, порог браузера или ожидание тишины
+    /// после ручной остановки). Когда `false` — поток вотчера может спать до реального события ОС.
+    pub fn needs_timer_tick(&self) -> bool {
+        self.in_call || !self.browser_mic_since.is_empty() || self.suppressed_until_idle
+    }
+
     pub fn snapshot(&self, now_s: f64, supported: bool) -> WatcherSnapshot {
+        if self.suppressed_until_idle {
+            return WatcherSnapshot {
+                enabled: self.cfg.enabled,
+                in_call: false,
+                active_app: None,
+                grace_remaining_s: None,
+                supported,
+            };
+        }
         let grace_remaining_s = self
             .grace_since
             .map(|since| (self.cfg.grace_s - (now_s - since)).max(0.0));
@@ -193,6 +239,10 @@ impl CallWatcher {
 
         match active_call {
             Some((app, title)) => {
+                if self.suppressed_until_idle {
+                    self.suppress_idle_since = None;
+                    return WatcherAction::None;
+                }
                 self.grace_since = None;
                 if !self.in_call {
                     self.in_call = true;
@@ -205,6 +255,18 @@ impl CallWatcher {
             }
             None => {
                 if !self.in_call {
+                    return WatcherAction::None;
+                }
+                if self.suppressed_until_idle {
+                    let since = *self.suppress_idle_since.get_or_insert(now_s);
+                    if now_s - since >= MANUAL_STOP_IDLE_S {
+                        self.in_call = false;
+                        self.active_app = None;
+                        self.grace_since = None;
+                        self.suppressed_until_idle = false;
+                        self.suppress_idle_since = None;
+                        self.browser_mic_since.clear();
+                    }
                     return WatcherAction::None;
                 }
                 let since = *self.grace_since.get_or_insert(now_s);
@@ -408,11 +470,23 @@ pub fn merge_windows_signals(
     out
 }
 
+#[cfg(target_os = "macos")]
+enum WatcherMsg {
+    Snapshot(MacMicUsersSnapshot),
+    Wake,
+}
+
+#[cfg(target_os = "macos")]
+type MacWakeTx = Arc<Mutex<Option<mpsc::Sender<WatcherMsg>>>>;
+
 /// Фоновый наблюдатель, слушающий ОС (на macOS — `meet-audiotap --watch-mic-users`)
 /// и вызывающий колбэк при `Start` / `Stop`.
 pub struct CallWatcherRunner {
     stop: Arc<AtomicBool>,
     watcher: Arc<Mutex<CallWatcher>>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    #[cfg(target_os = "macos")]
+    mac_wake_tx: MacWakeTx,
     started: Instant,
     supported: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
@@ -425,6 +499,9 @@ impl CallWatcherRunner {
     {
         let stop = Arc::new(AtomicBool::new(false));
         let watcher = Arc::new(Mutex::new(CallWatcher::new(cfg)));
+        let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+        #[cfg(target_os = "macos")]
+        let mac_wake_tx: MacWakeTx = Arc::new(Mutex::new(None));
         let supported = Arc::new(AtomicBool::new(cfg!(any(
             target_os = "macos",
             target_os = "windows"
@@ -433,20 +510,36 @@ impl CallWatcherRunner {
 
         let stop_bg = Arc::clone(&stop);
         let watcher_bg = Arc::clone(&watcher);
+        let wake_bg = Arc::clone(&wake);
+        #[cfg(target_os = "macos")]
+        let mac_wake_bg = Arc::clone(&mac_wake_tx);
         let supp_bg = Arc::clone(&supported);
 
         let handle = thread::spawn(move || {
             #[cfg(target_os = "macos")]
-            run_macos_watcher(stop_bg, watcher_bg, supp_bg, started, &mut on_action);
+            run_macos_watcher(
+                stop_bg,
+                watcher_bg,
+                wake_bg,
+                mac_wake_bg,
+                supp_bg,
+                started,
+                &mut on_action,
+            );
 
             #[cfg(target_os = "windows")]
-            run_windows_watcher(stop_bg, watcher_bg, supp_bg, started, &mut on_action);
+            run_windows_watcher(stop_bg, watcher_bg, wake_bg, supp_bg, started, &mut on_action);
 
             #[cfg(not(any(target_os = "macos", target_os = "windows")))]
             {
                 let _ = (watcher_bg, supp_bg, started);
+                let (lock, cv) = &*wake_bg;
                 while !stop_bg.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_secs(1));
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    drop(cv.wait(guard));
                 }
                 let _ = &mut on_action;
             }
@@ -455,9 +548,26 @@ impl CallWatcherRunner {
         Self {
             stop,
             watcher,
+            wake,
+            #[cfg(target_os = "macos")]
+            mac_wake_tx,
             started,
             supported,
             handle: Some(handle),
+        }
+    }
+
+    fn signal_wake(&self) {
+        let (lock, cv) = &*self.wake;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cv.notify_all();
+        }
+        #[cfg(target_os = "macos")]
+        if let Ok(g) = self.mac_wake_tx.lock() {
+            if let Some(ref tx) = *g {
+                let _ = tx.send(WatcherMsg::Wake);
+            }
         }
     }
 
@@ -465,6 +575,15 @@ impl CallWatcherRunner {
         if let Ok(mut w) = self.watcher.lock() {
             w.update_config(cfg);
         }
+        self.signal_wake();
+    }
+
+    /// Уведомить детектор о ручной остановке записи (Issue #12).
+    pub fn notify_manual_stop(&self) {
+        if let Ok(mut w) = self.watcher.lock() {
+            w.notify_manual_stop();
+        }
+        self.signal_wake();
     }
 
     pub fn snapshot(&self) -> WatcherSnapshot {
@@ -480,6 +599,7 @@ impl CallWatcherRunner {
 impl Drop for CallWatcherRunner {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
+        self.signal_wake();
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -511,10 +631,33 @@ fn mac_processes_to_signals(
         .collect()
 }
 
+fn wait_while_disabled(stop: &AtomicBool, wake: &(Mutex<u64>, Condvar), watcher: &Mutex<CallWatcher>) {
+    let (lock, cv) = wake;
+    while !stop.load(Ordering::Relaxed) {
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = watcher.lock().map(|w| w.cfg.enabled).unwrap_or(false);
+        if enabled || stop.load(Ordering::Relaxed) {
+            return;
+        }
+        drop(cv.wait(guard));
+    }
+}
+
+fn sleep_or_wake(stop: &AtomicBool, wake: &(Mutex<u64>, Condvar), dur: Duration) {
+    let (lock, cv) = wake;
+    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+    drop(cv.wait_timeout(guard, dur));
+}
+
 #[cfg(target_os = "macos")]
 fn run_macos_watcher<F>(
     stop: Arc<AtomicBool>,
     watcher: Arc<Mutex<CallWatcher>>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    mac_wake_tx: MacWakeTx,
     supported: Arc<AtomicBool>,
     started: Instant,
     on_action: &mut F,
@@ -524,29 +667,28 @@ fn run_macos_watcher<F>(
     while !stop.load(Ordering::Relaxed) {
         let enabled = watcher.lock().map(|w| w.cfg.enabled).unwrap_or(false);
         if !enabled {
-            thread::sleep(Duration::from_millis(500));
+            wait_while_disabled(&stop, &wake, &watcher);
             continue;
         }
         let Ok(mut child) = audiotap::spawn_watch_mic_users() else {
             supported.store(false, Ordering::Relaxed);
-            for _ in 0..10 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
+            sleep_or_wake(&stop, &wake, Duration::from_secs(5));
             continue;
         };
         let Some(stdout) = child.stdout.take() else {
             let _ = child.kill();
             let _ = child.wait();
-            thread::sleep(Duration::from_secs(2));
+            sleep_or_wake(&stop, &wake, Duration::from_secs(2));
             continue;
         };
 
-        // Читаем stdout помощника в отдельном потоке, чтобы основной цикл мог тикать каждую
-        // 1 секунду (грейс-период и 15-секундный порог браузера) и мгновенно реагировать на stop.
-        let (tx, rx) = mpsc::channel::<MacMicUsersSnapshot>();
+        // Читаем stdout помощника в отдельном потоке. В простое (нет звонка, нет браузерного
+        // таймера и нет ожидания тишины после ручной остановки) блокируемся на `rx.recv()`
+        // без лишних пробуждений CPU; когда тик нужен — `rx.recv_timeout(1s)`.
+        let (tx, rx) = mpsc::channel::<WatcherMsg>();
+        if let Ok(mut slot) = mac_wake_tx.lock() {
+            *slot = Some(tx.clone());
+        }
         let reader_handle = thread::spawn(move || {
             let reader = BufReader::new(stdout);
             for line in reader.lines() {
@@ -554,7 +696,7 @@ fn run_macos_watcher<F>(
                     break;
                 };
                 if let Ok(snap) = serde_json::from_str::<MacMicUsersSnapshot>(line.trim()) {
-                    if tx.send(snap).is_err() {
+                    if tx.send(WatcherMsg::Snapshot(snap)).is_err() {
                         break;
                     }
                 }
@@ -565,25 +707,41 @@ fn run_macos_watcher<F>(
         let mut child_alive = true;
 
         while !stop.load(Ordering::Relaxed) && child_alive {
-            let still_enabled = watcher.lock().map(|w| w.cfg.enabled).unwrap_or(false);
+            let (still_enabled, need_tick) = watcher
+                .lock()
+                .map(|w| (w.cfg.enabled, w.needs_timer_tick()))
+                .unwrap_or((false, false));
             if !still_enabled {
                 break;
             }
-            match rx.recv_timeout(Duration::from_secs(1)) {
-                Ok(snap) => {
-                    supported.store(snap.supported, Ordering::Relaxed);
-                    if !snap.supported {
-                        break;
+            let msg = if need_tick {
+                match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        child_alive = false;
+                        None
                     }
-                    last_procs = snap.processes;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    child_alive = false;
+            } else {
+                match rx.recv() {
+                    Ok(m) => Some(m),
+                    Err(mpsc::RecvError) => {
+                        child_alive = false;
+                        None
+                    }
                 }
+            };
+
+            if let Some(WatcherMsg::Snapshot(snap)) = msg {
+                supported.store(snap.supported, Ordering::Relaxed);
+                if !snap.supported {
+                    break;
+                }
+                last_procs = snap.processes;
             }
 
-            if !child_alive {
+            if !child_alive || stop.load(Ordering::Relaxed) {
                 break;
             }
 
@@ -603,6 +761,9 @@ fn run_macos_watcher<F>(
             }
         }
 
+        if let Ok(mut slot) = mac_wake_tx.lock() {
+            *slot = None;
+        }
         // Закрываем stdin и убиваем помощника, чтобы reader_handle немедленно завершился
         drop(child.stdin.take());
         let _ = child.kill();
@@ -610,12 +771,7 @@ fn run_macos_watcher<F>(
         let _ = reader_handle.join();
 
         if !stop.load(Ordering::Relaxed) {
-            for _ in 0..4 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
+            sleep_or_wake(&stop, &wake, Duration::from_secs(2));
         }
     }
 }
@@ -872,6 +1028,7 @@ fn list_windows_browser_titles(
 fn run_windows_watcher<F>(
     stop: Arc<AtomicBool>,
     watcher: Arc<Mutex<CallWatcher>>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
     supported: Arc<AtomicBool>,
     started: Instant,
     on_action: &mut F,
@@ -883,7 +1040,7 @@ fn run_windows_watcher<F>(
     while !stop.load(Ordering::Relaxed) {
         let enabled = watcher.lock().map(|w| w.cfg.enabled).unwrap_or(false);
         if !enabled {
-            thread::sleep(Duration::from_millis(500));
+            wait_while_disabled(&stop, &wake, &watcher);
             continue;
         }
 
@@ -894,12 +1051,7 @@ fn run_windows_watcher<F>(
 
         if wasapi.is_none() && consent_entries.is_none() {
             supported.store(false, Ordering::Relaxed);
-            for _ in 0..10 {
-                if stop.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_millis(500));
-            }
+            sleep_or_wake(&stop, &wake, Duration::from_secs(5));
             continue;
         }
         supported.store(true, Ordering::Relaxed);
@@ -971,12 +1123,7 @@ fn run_windows_watcher<F>(
             on_action(action, ws);
         }
 
-        for _ in 0..4 {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            thread::sleep(Duration::from_millis(500));
-        }
+        sleep_or_wake(&stop, &wake, Duration::from_secs(2));
     }
 }
 
@@ -1171,6 +1318,99 @@ mod tests {
         assert!(matches_process_list("Zoom.exe", &mac_list));
         assert!(matches_process_list("ms-teams.exe", &mac_list));
         assert!(matches_process_list("chrome.exe", &mac_list));
+    }
+
+    #[test]
+    fn manual_stop_during_grace_resets_immediately_and_next_call_starts() {
+        let mut w = CallWatcher::new(WatcherConfig {
+            enabled: true,
+            grace_s: 600.0,
+            ..Default::default()
+        });
+        let dion = CallSignal {
+            app: "Dion.exe".into(),
+            mic_active: true,
+            render_active: true,
+            is_browser: false,
+            window_title: None,
+        };
+        assert_eq!(
+            w.step(0.0, std::slice::from_ref(&dion)),
+            WatcherAction::Start {
+                app: "Dion.exe".into(),
+                title: None
+            }
+        );
+        // Сигнал пропал — начался 10-минутный грейс
+        assert_eq!(w.step(10.0, &[]), WatcherAction::None);
+        assert!(w.snapshot(10.0, true).in_call);
+
+        // Пользователь нажал «Остановить запись» вручную
+        w.notify_manual_stop();
+        let snap = w.snapshot(11.0, true);
+        assert!(!snap.in_call);
+        assert!(snap.active_app.is_none());
+        assert!(snap.grace_remaining_s.is_none());
+        assert!(!w.needs_timer_tick());
+
+        // Следующий звонок через 5 с должен стартовать сразу
+        assert_eq!(
+            w.step(15.0, std::slice::from_ref(&dion)),
+            WatcherAction::Start {
+                app: "Dion.exe".into(),
+                title: None
+            }
+        );
+    }
+
+    #[test]
+    fn manual_stop_mid_call_suppresses_current_call_until_5s_idle() {
+        let mut w = CallWatcher::new(WatcherConfig {
+            enabled: true,
+            grace_s: 600.0,
+            ..Default::default()
+        });
+        let dion = CallSignal {
+            app: "Dion.exe".into(),
+            mic_active: false,
+            render_active: true,
+            is_browser: false,
+            window_title: None,
+        };
+        assert_eq!(
+            w.step(0.0, std::slice::from_ref(&dion)),
+            WatcherAction::Start {
+                app: "Dion.exe".into(),
+                title: None
+            }
+        );
+
+        // Остановили запись посреди идущего звонка (сигнал ещё есть)
+        w.notify_manual_stop();
+        assert!(!w.snapshot(1.0, true).in_call);
+        assert!(w.needs_timer_tick());
+        // Пока сигнал идёт — не перезапускаем
+        assert_eq!(w.step(5.0, std::slice::from_ref(&dion)), WatcherAction::None);
+
+        // Короткий провал < 5 с — таймер тишины сбрасывается при возврате сигнала
+        assert_eq!(w.step(10.0, &[]), WatcherAction::None);
+        assert_eq!(w.step(13.0, &[]), WatcherAction::None);
+        assert_eq!(w.step(14.0, std::slice::from_ref(&dion)), WatcherAction::None);
+
+        // Звонок реально закончился: 5 с тишины сбрасывают детектор без 10-минутного грейса
+        assert_eq!(w.step(20.0, &[]), WatcherAction::None);
+        assert_eq!(w.step(24.9, &[]), WatcherAction::None);
+        assert_eq!(w.step(25.0, &[]), WatcherAction::None);
+        assert!(!w.needs_timer_tick());
+
+        // Следующий звонок запускается сразу
+        assert_eq!(
+            w.step(26.0, std::slice::from_ref(&dion)),
+            WatcherAction::Start {
+                app: "Dion.exe".into(),
+                title: None
+            }
+        );
     }
 
     #[test]

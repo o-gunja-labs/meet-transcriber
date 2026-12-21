@@ -638,8 +638,8 @@ where
     };
     let mode_hint = match gate.mode {
         AutonomyMode::Readonly => "Режим: только чтение, поиск, скиллы и ответы (без изменений файлов и команд).",
-        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP свободно; перед любыми изменениями предлагай план.",
-        AutonomyMode::Auto => "Режим: автономный помощник с полным доступом к скиллам, инструментам и MCP окружения.",
+        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP на чтение свободны; для изменений файлов, команд и внешних действий вызывай инструмент — Meet сам покажет пользователю карточку подтверждения.",
+        AutonomyMode::Auto => "Режим: Авто — по просьбе пользователя разрешены чтение, создание и редактирование файлов, запуск команд, скиллы и MCP (удаление спрашивает подтверждение).",
         AutonomyMode::Yolo => "Режим YOLO: полный доступ к редактированию файлов, командам, скиллам и MCP без подтверждения (кроме исключённых папок).",
     };
     let kb_hint = knowledge_dir
@@ -710,6 +710,12 @@ where
                     ));
                 }
             }
+        }
+    }
+    if !history.is_empty() {
+        if let Some(override_note) = crate::participant::autonomy_session_override_note(gate.mode) {
+            prompt.push_str(override_note);
+            prompt.push_str("\n\n");
         }
     }
     prompt.push_str(&format!("ВОПРОС ПОЛЬЗОВАТЕЛЯ:\n{trimmed_msg}"));
@@ -948,8 +954,8 @@ where
     };
     let mode_hint = match gate.mode {
         AutonomyMode::Readonly => "Режим: только ответы, поиск и подсказки.",
-        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP свободно; изменения только по подтверждению.",
-        AutonomyMode::Auto => "Режим: автономный помощник с доступом к скиллам и MCP окружения.",
+        AutonomyMode::Confirm => "Режим: чтение, скиллы и MCP на чтение свободны; для изменений файлов, команд и внешних действий вызывай инструмент — Meet покажет пользователю карточку подтверждения.",
+        AutonomyMode::Auto => "Режим: Авто — по просьбе пользователя разрешены чтение, создание и редактирование файлов, запуск команд, скиллы и MCP (удаление спрашивает подтверждение).",
         AutonomyMode::Yolo => "Режим YOLO: полный доступ к редактированию файлов, командам, скиллам и MCP без подтверждения (кроме исключённых папок).",
     };
     let glossary_hint = lexicon
@@ -982,6 +988,12 @@ where
         prompt.push('\n');
     }
     append_attachments_to_dirs_and_prompt(attachments, &mut add_dirs, &mut prompt);
+    if !history.is_empty() {
+        if let Some(override_note) = crate::participant::autonomy_session_override_note(gate.mode) {
+            prompt.push_str(override_note);
+            prompt.push_str("\n\n");
+        }
+    }
     prompt.push_str(&format!("ЗАПРОС:\n{}", message.trim()));
 
     let mut recorded_tools: Vec<RecordedTool> = Vec::new();

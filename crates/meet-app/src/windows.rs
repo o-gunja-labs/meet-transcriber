@@ -12,22 +12,41 @@ use std::path::PathBuf;
 #[cfg(target_os = "macos")]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
+    AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
     WebviewWindowBuilder, WindowEvent,
 };
 
 pub const MAIN_LABEL: &str = "main";
 pub const HUD_LABEL: &str = "live-hud";
 pub const TRAY_LABEL: &str = "tray-panel";
+pub const TOAST_LABEL: &str = "notify-toast";
 
 const LIVE_STATE_FILE: &str = "live_window.json";
 const TRAY_BLUR_DEBOUNCE_MS: u64 = 250;
 
 static LAST_TRAY_BLUR_MS: AtomicU64 = AtomicU64::new(0);
+static TOAST_GEN: AtomicU64 = AtomicU64::new(0);
+static LAST_TOAST: Mutex<Option<ToastPayload>> = Mutex::new(None);
 #[cfg(target_os = "macos")]
 static TRAY_OUTSIDE_MONITOR_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToastPayload {
+    pub title: String,
+    pub body: String,
+    pub recording: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HudScreenInfo {
+    pub monitor_count: usize,
+    pub single_monitor: bool,
+    pub work_width: f64,
+    pub work_height: f64,
+}
 
 fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -44,6 +63,9 @@ struct LiveWindowState {
     width: f64,
     height: f64,
     pinned: bool,
+    mode: String,
+    protected: bool,
+    mode_user_set: bool,
 }
 
 impl Default for LiveWindowState {
@@ -51,10 +73,72 @@ impl Default for LiveWindowState {
         Self {
             x: None,
             y: None,
-            width: 440.0,
+            width: 800.0,
             height: 560.0,
             pinned: true,
+            mode: "wide".to_string(),
+            protected: true,
+            mode_user_set: false,
         }
+    }
+}
+
+fn normalize_hud_mode(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "compact" => "compact",
+        "chat" => "chat",
+        _ => "wide",
+    }
+}
+
+fn hud_mode_size(mode: &str, info: &HudScreenInfo) -> (f64, f64) {
+    if info.single_monitor {
+        match mode {
+            "pill" => (300.0, 50.0),
+            "compact" => (340.0, 440.0),
+            "chat" => (380.0, 500.0),
+            _ => (
+                (info.work_width * 0.52).clamp(560.0, 720.0),
+                (info.work_height * 0.62).clamp(420.0, 500.0),
+            ),
+        }
+    } else {
+        match mode {
+            "pill" => (360.0, 56.0),
+            "compact" => (340.0, 440.0),
+            "chat" => (440.0, 560.0),
+            _ => (800.0, 560.0),
+        }
+    }
+}
+
+pub fn get_hud_screen_info(app: &AppHandle) -> HudScreenInfo {
+    let ref_win = app
+        .get_webview_window(HUD_LABEL)
+        .or_else(|| app.get_webview_window(MAIN_LABEL));
+    let monitor_count = ref_win
+        .as_ref()
+        .and_then(|w| w.available_monitors().ok())
+        .map(|m| m.len())
+        .unwrap_or(1);
+    let mon = ref_win.as_ref().and_then(|w| {
+        w.current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| w.primary_monitor().ok().flatten())
+    });
+    let (work_width, work_height) = if let Some(m) = mon {
+        let scale = m.scale_factor().max(0.5);
+        let area = m.work_area();
+        (area.size.width as f64 / scale, area.size.height as f64 / scale)
+    } else {
+        (1440.0, 900.0)
+    };
+    HudScreenInfo {
+        monitor_count,
+        single_monitor: monitor_count <= 1,
+        work_width,
+        work_height,
     }
 }
 
@@ -86,6 +170,7 @@ pub fn show_main_window(app: &AppHandle) {
 /// Открыть или поднять плавающее окно живого ассистента (HUD поверх звонка).
 pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window(HUD_LABEL) {
+        let _ = w.set_content_protected(load_live_state().protected);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -93,8 +178,30 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     }
 
     let saved = load_live_state();
-    let w_init = saved.width.clamp(320.0, 1200.0);
-    let h_init = saved.height.clamp(56.0, 960.0);
+    let screen_info = get_hud_screen_info(app);
+    let mode = if !saved.mode_user_set && screen_info.single_monitor {
+        "compact"
+    } else {
+        normalize_hud_mode(&saved.mode)
+    };
+    let (default_w, default_h) = hud_mode_size(mode, &screen_info);
+    let (mut w_init, mut h_init) = if !saved.mode_user_set && screen_info.single_monitor {
+        (default_w, default_h)
+    } else {
+        let min_width_for_mode = match mode {
+            "wide" => 560.0,
+            "compact" => 280.0,
+            _ => 320.0,
+        };
+        (
+            saved.width.max(min_width_for_mode).clamp(280.0, 1200.0),
+            saved.height.clamp(56.0, 960.0),
+        )
+    };
+    if mode == "wide" && screen_info.single_monitor {
+        w_init = w_init.min((screen_info.work_width * 0.52).max(560.0));
+        h_init = h_init.min((screen_info.work_height * 0.62).max(420.0));
+    }
 
     #[allow(unused_mut)]
     let mut builder = WebviewWindowBuilder::new(
@@ -104,7 +211,7 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     )
     .title("Meet — Живой ассистент")
     .inner_size(w_init, h_init)
-    .min_inner_size(300.0, 52.0)
+    .min_inner_size(280.0, 48.0)
     .always_on_top(saved.pinned)
     .decorations(false)
     .transparent(true)
@@ -120,6 +227,7 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
     }
 
     let win = builder.build().map_err(|e| e.to_string())?;
+    let _ = win.set_content_protected(saved.protected);
 
     let restored = saved
         .x
@@ -135,7 +243,8 @@ pub fn open_live_hud(app: &AppHandle) -> Result<(), String> {
         let ay = area.position.y as f64 / scale;
         let sw = area.size.width as f64 / scale;
         let sh = area.size.height as f64 / scale;
-        let x = ax + (sw - w_init - 20.0).max(20.0);
+        let margin = if screen_info.single_monitor { 16.0 } else { 20.0 };
+        let x = ax + (sw - w_init - margin).max(16.0);
         let y = ay + (sh - h_init - 36.0).max(40.0);
         let _ = win.set_position(LogicalPosition::new(x, y));
     }
@@ -218,22 +327,173 @@ pub(crate) fn position_is_visible_in_rects(
     })
 }
 
-/// Переключить геометрию HUD: "pill" (1 строка), "chat" (440×560), "wide" (800×560 с живой расшифровкой).
+/// Переключить геометрию HUD: "pill" (1 строка), "compact" (340×440), "chat" (380/440×500/560), "wide" (с живой расшифровкой).
+/// Последний развёрнутый режим сохраняется в `live_window.json` (Issue #10).
 pub fn set_hud_mode(app: &AppHandle, mode: &str) -> Result<(), String> {
+    let info = get_hud_screen_info(app);
+    let (width, height) = hud_mode_size(mode, &info);
+    if matches!(mode, "compact" | "chat" | "wide") {
+        let mut st = load_live_state();
+        st.mode = mode.to_string();
+        st.mode_user_set = true;
+        st.width = width;
+        st.height = height;
+        save_live_state(&st);
+    }
     let Some(w) = app.get_webview_window(HUD_LABEL) else {
         return Ok(());
     };
     if w.is_maximized().unwrap_or(false) {
         let _ = w.unmaximize();
     }
-    let (width, height) = match mode {
-        "pill" => (360.0, 56.0),
-        "wide" => (800.0, 560.0),
-        _ => (440.0, 560.0),
-    };
     w.set_size(LogicalSize::new(width, height))
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+pub fn get_hud_mode(app: &AppHandle) -> String {
+    let st = load_live_state();
+    if !st.mode_user_set && get_hud_screen_info(app).single_monitor {
+        "compact".to_string()
+    } else {
+        normalize_hud_mode(&st.mode).to_string()
+    }
+}
+
+pub fn get_hud_protected() -> bool {
+    load_live_state().protected
+}
+
+pub fn set_hud_protected(app: &AppHandle, protected: bool) -> Result<bool, String> {
+    if let Some(w) = app.get_webview_window(HUD_LABEL) {
+        w.set_content_protected(protected)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut st = load_live_state();
+    st.protected = protected;
+    save_live_state(&st);
+    let _ = app.emit("hud:protected_updated", protected);
+    Ok(protected)
+}
+
+pub fn get_toast_payload() -> Option<ToastPayload> {
+    LAST_TOAST.lock().ok().and_then(|g| g.clone())
+}
+
+pub fn hide_protected_toast(app: &AppHandle) {
+    TOAST_GEN.fetch_add(1, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window(TOAST_LABEL) {
+        let _ = w.hide();
+    }
+}
+
+/// Показать компактный защищённый тост в правом верхнем углу монитора (`set_content_protected(true)`),
+/// который не виден на демонстрации экрана и не крадёт фокус у активного звонка.
+pub fn show_protected_toast(
+    app: &AppHandle,
+    title: &str,
+    body: &str,
+    recording: bool,
+    auto_dismiss_ms: u64,
+) {
+    let payload = ToastPayload {
+        title: title.to_string(),
+        body: body.to_string(),
+        recording,
+    };
+    if let Ok(mut g) = LAST_TOAST.lock() {
+        *g = Some(payload.clone());
+    }
+    let my_gen = TOAST_GEN.fetch_add(1, Ordering::SeqCst) + 1;
+
+    let app_handle = app.clone();
+    std::thread::spawn(move || {
+        let toast_w = 340.0;
+        let toast_h = 84.0;
+        let win = if let Some(existing) = app_handle.get_webview_window(TOAST_LABEL) {
+            existing
+        } else {
+            let mut builder = WebviewWindowBuilder::new(
+                &app_handle,
+                TOAST_LABEL,
+                WebviewUrl::App("index.html?window=toast".into()),
+            )
+            .title("Meet")
+            .inner_size(toast_w, toast_h)
+            .visible(false)
+            .resizable(false)
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .shadow(false)
+            .focused(false);
+            #[cfg(target_os = "macos")]
+            {
+                builder = builder.visible_on_all_workspaces(true);
+            }
+            match builder.build() {
+                Ok(w) => w,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Не удалось создать защищённый тост");
+                    return;
+                }
+            }
+        };
+
+        let _ = win.set_content_protected(true);
+        let mon = app_handle
+            .get_webview_window(MAIN_LABEL)
+            .and_then(|m| m.current_monitor().ok().flatten())
+            .or_else(|| win.primary_monitor().ok().flatten());
+        if let Some(m) = mon {
+            let scale = m.scale_factor().max(0.5);
+            let area = m.work_area();
+            let ax = area.position.x as f64 / scale;
+            let ay = area.position.y as f64 / scale;
+            let sw = area.size.width as f64 / scale;
+            let x = ax + (sw - toast_w - 16.0).max(16.0);
+            let y = ay + 16.0;
+            let _ = win.set_position(LogicalPosition::new(x, y));
+        }
+
+        let _ = app_handle.emit_to(TOAST_LABEL, "toast:show", &payload);
+
+        #[cfg(target_os = "macos")]
+        {
+            let win_show = win.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                if let Ok(ptr) = win_show.ns_window() {
+                    use objc2_app_kit::NSWindow;
+                    // SAFETY: `ns_window()` возвращает валидный указатель на `NSWindow` на главном потоке AppKit.
+                    unsafe {
+                        let ns_win = &*(ptr as *const NSWindow);
+                        ns_win.setLevel(25);
+                        ns_win.setHidesOnDeactivate(false);
+                        ns_win.orderFrontRegardless();
+                    }
+                } else {
+                    let _ = win_show.show();
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = win.show();
+        }
+    });
+
+    if auto_dismiss_ms > 0 {
+        let app_hide = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(auto_dismiss_ms));
+            if TOAST_GEN.load(Ordering::SeqCst) == my_gen {
+                if let Some(w) = app_hide.get_webview_window(TOAST_LABEL) {
+                    let _ = w.hide();
+                }
+            }
+        });
+    }
 }
 
 pub fn set_hud_pinned(app: &AppHandle, pinned: bool) -> Result<bool, String> {

@@ -364,6 +364,7 @@ export function App() {
           qc.invalidateQueries({ queryKey: ["recordings-for-voices"] });
           if (e.payload) {
             qc.invalidateQueries({ queryKey: ["recording-detail", e.payload] });
+            qc.invalidateQueries({ queryKey: ["recording-speakers", e.payload] });
             qc.invalidateQueries({ queryKey: ["recording-slides", e.payload] });
             qc.invalidateQueries({ queryKey: ["recording-agenda", e.payload] });
           }

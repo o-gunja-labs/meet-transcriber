@@ -135,12 +135,13 @@ pub fn patch_settings(
     state: State<'_, AppState>,
     patch: Value,
 ) -> Result<Settings, String> {
-    let (prev_aurora, updated) = {
+    let (prev_aurora, prev_autonomy, updated) = {
         let mut guard = state.settings.write().unwrap();
         let prev = guard.ui.aurora.clone();
+        let prev_auto = guard.assist.autonomy.clone();
         guard.apply_patch(patch).map_err(|e| e.to_string())?;
         guard.save(&state.paths).map_err(|e| e.to_string())?;
-        (prev, guard.clone())
+        (prev, prev_auto, guard.clone())
     };
     let dirs_changed = state.store.update_dirs(
         updated.recordings_dir(&state.paths),
@@ -154,6 +155,9 @@ pub fn patch_settings(
     if prev_aurora != updated.ui.aurora {
         crate::icons::apply_app_accent_icon(&app, &updated.ui.aurora);
         state.recorder.sync_tray();
+    }
+    if prev_autonomy != updated.assist.autonomy {
+        state.recorder.notify_autonomy_changed(&updated.assist.autonomy);
     }
     state.recorder.reload_watcher_config();
     Ok(updated)
@@ -460,15 +464,37 @@ pub fn list_llm_providers(state: State<'_, AppState>) -> Vec<ProviderInfo> {
     detect_providers(&cfg)
 }
 
+fn llm_config_with_override(
+    llm: &meet_core::settings::LlmSettings,
+    provider: Option<String>,
+    model: Option<String>,
+) -> LlmConfig {
+    let mut cfg = LlmConfig::from(llm);
+    if let Some(p) = provider.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        if p != cfg.provider {
+            // При смене провайдера для разового запуска сбрасываем глобальную модель,
+            // чтобы идентификатор модели от другого агента не попал в новый провайдер.
+            cfg.model = None;
+        }
+        cfg.provider = p;
+    }
+    if let Some(m) = model.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+        cfg.model = Some(m);
+    }
+    cfg
+}
+
 #[tauri::command]
 pub async fn generate_summary(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<String, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
     let settings = state.settings.read().unwrap().clone();
-    let cfg = LlmConfig::from(&settings.llm);
+    let cfg = llm_config_with_override(&settings.llm, provider, model);
     let store = state.store.clone();
     let rec_id = id.clone();
     let folder_bg = folder.clone();
@@ -502,9 +528,11 @@ pub async fn generate_analysis(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<Analysis, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
     let store = state.store.clone();
     let rec_id = id.clone();
     let analysis = tokio::task::spawn_blocking(move || {
@@ -523,9 +551,11 @@ pub async fn generate_title(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<String, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
     let store = state.store.clone();
     let rec_id = id.clone();
     let title = tokio::task::spawn_blocking(move || {
@@ -544,9 +574,11 @@ pub async fn improve_transcript(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<usize, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
     let store = state.store.clone();
     let data_dir = state.paths.data_dir.clone();
     let rec_id = id.clone();
@@ -856,6 +888,36 @@ pub async fn close_live_hud(app: AppHandle) {
 #[tauri::command]
 pub async fn set_hud_mode(app: AppHandle, mode: String) -> Result<(), String> {
     windows::set_hud_mode(&app, &mode)
+}
+
+#[tauri::command]
+pub async fn get_hud_mode(app: AppHandle) -> String {
+    windows::get_hud_mode(&app)
+}
+
+#[tauri::command]
+pub fn get_hud_protected() -> bool {
+    windows::get_hud_protected()
+}
+
+#[tauri::command]
+pub async fn set_hud_protected(app: AppHandle, protected: bool) -> Result<bool, String> {
+    windows::set_hud_protected(&app, protected)
+}
+
+#[tauri::command]
+pub async fn get_hud_screen_info(app: AppHandle) -> windows::HudScreenInfo {
+    windows::get_hud_screen_info(&app)
+}
+
+#[tauri::command]
+pub fn get_toast_payload() -> Option<windows::ToastPayload> {
+    windows::get_toast_payload()
+}
+
+#[tauri::command]
+pub async fn hide_protected_toast(app: AppHandle) {
+    windows::hide_protected_toast(&app);
 }
 
 #[tauri::command]
@@ -1519,9 +1581,11 @@ pub async fn preview_improve_transcript(
     state: State<'_, AppState>,
     id: String,
     scope: Option<String>,
+    provider: Option<String>,
+    model: Option<String>,
 ) -> Result<Vec<ImproveEdit>, String> {
     let folder = state.store.recording_dir(&id).map_err(|e| e.to_string())?;
-    let cfg = LlmConfig::from(&state.settings.read().unwrap().llm);
+    let cfg = llm_config_with_override(&state.settings.read().unwrap().llm, provider, model);
     let data_dir = state.paths.data_dir.clone();
     let scope_val = scope.unwrap_or_else(|| "terms".to_string());
     tokio::task::spawn_blocking(move || {

@@ -119,6 +119,20 @@ vi.mock("../../lib/ipc", () => ({
     pickChatAttachment: vi.fn(async () => null),
     savePastedImage: vi.fn(async () => "/tmp/img.png"),
     respondAssistantConsent: vi.fn(async () => true),
+    getSettings: vi.fn(async () => ({
+      ui: { theme: "light", aurora: "crimson", motion: true },
+      assist: { profile: "work", autonomy: "confirm", frequency: "normal", kb_map: true, kb_exclude: [] },
+    })),
+    patchSettings: vi.fn(async (patch: { assist?: { profile?: string; autonomy?: string; frequency?: string } }) => ({
+      ui: { theme: "light", aurora: "crimson", motion: true },
+      assist: {
+        profile: patch.assist?.profile ?? "work",
+        autonomy: patch.assist?.autonomy ?? "confirm",
+        frequency: patch.assist?.frequency ?? "normal",
+        kb_map: true,
+        kb_exclude: [],
+      },
+    })),
   },
   slideUrl: vi.fn(() => "data:image/svg+xml;charset=utf-8,<svg/>"),
 }));
@@ -204,5 +218,53 @@ describe("ActiveRecordingView", () => {
     await waitFor(() => {
       expect(api.setLiveYolo).toHaveBeenCalledWith(true);
     });
+  });
+
+  it("renders frequency selector and session params panel inside ActiveRecordingView and avoids duplicate transcript pane", async () => {
+    render(
+      <TooltipProvider>
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={() => {}} />
+      </TooltipProvider>,
+    );
+
+    // В DOM ровно один экземпляр живой расшифровки
+    expect(screen.getAllByText("Живая расшифровка")).toHaveLength(1);
+
+    // Переключатель частоты прямо в шапке чата (Issue #15)
+    const moreBtn = await screen.findByRole("button", { name: "Чаще" });
+    fireEvent.click(moreBtn);
+    await waitFor(() => {
+      expect(api.patchSettings).toHaveBeenCalledWith({ assist: { frequency: "more" } });
+    });
+
+    // Кнопка параметров сессии: профиль и права
+    fireEvent.click(screen.getByRole("button", { name: "Параметры сессии: профиль и права" }));
+    fireEvent.click(screen.getByRole("button", { name: "Авто" }));
+    await waitFor(() => {
+      expect(api.patchSettings).toHaveBeenCalledWith({ assist: { autonomy: "auto" } });
+    });
+  });
+
+  it("shows combined summary banner in chat and displays user message immediately before reply resolves", async () => {
+    let resolveAsk!: (v: ChatEntry) => void;
+    vi.mocked(api.askLiveAssistant).mockImplementationOnce(
+      () => new Promise<ChatEntry>((r) => { resolveAsk = r; }),
+    );
+
+    render(
+      <TooltipProvider>
+        <ActiveRecordingView mediaPort={0} mediaToken="dev" autoStopMinutes={15} onStopped={() => {}} />
+      </TooltipProvider>,
+    );
+
+    expect((await screen.findAllByText("Релиз 1.0")).length).toBeGreaterThan(0);
+
+    const textarea = screen.getByPlaceholderText(/Спросите ассистента/i);
+    fireEvent.change(textarea, { target: { value: "Кто отвечает за стенд?" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(await screen.findByText("Кто отвечает за стенд?")).toBeInTheDocument();
+
+    resolveAsk(MOCK_CHAT[1]);
+    await waitFor(() => expect(api.askLiveAssistant).toHaveBeenCalledTimes(1));
   });
 });

@@ -120,12 +120,42 @@ export const api = {
     invoke<AudioPermissions>("request_audio_permission", { kind }),
   getWatcherStatus: () => invoke<WatcherSnapshot>("get_watcher_status"),
   listLlmProviders: () => invoke<ProviderInfo[]>("list_llm_providers"),
-  generateSummary: (id: string) => invoke<string>("generate_summary", { id }),
-  generateAnalysis: (id: string) => invoke<Analysis>("generate_analysis", { id }),
-  generateTitle: (id: string) => invoke<string>("generate_title", { id }),
-  improveTranscript: (id: string) => invoke<number>("improve_transcript", { id }),
-  previewImproveTranscript: (id: string, scope: "terms" | "all" = "terms") =>
-    invoke<ImproveEdit[]>("preview_improve_transcript", { id, scope }),
+  generateSummary: (id: string, provider?: string | null, model?: string | null) =>
+    invoke<string>("generate_summary", {
+      id,
+      provider: provider ?? null,
+      model: model ?? null,
+    }),
+  generateAnalysis: (id: string, provider?: string | null, model?: string | null) =>
+    invoke<Analysis>("generate_analysis", {
+      id,
+      provider: provider ?? null,
+      model: model ?? null,
+    }),
+  generateTitle: (id: string, provider?: string | null, model?: string | null) =>
+    invoke<string>("generate_title", {
+      id,
+      provider: provider ?? null,
+      model: model ?? null,
+    }),
+  improveTranscript: (id: string, provider?: string | null, model?: string | null) =>
+    invoke<number>("improve_transcript", {
+      id,
+      provider: provider ?? null,
+      model: model ?? null,
+    }),
+  previewImproveTranscript: (
+    id: string,
+    scope: "terms" | "all" = "terms",
+    provider?: string | null,
+    model?: string | null,
+  ) =>
+    invoke<ImproveEdit[]>("preview_improve_transcript", {
+      id,
+      scope,
+      provider: provider ?? null,
+      model: model ?? null,
+    }),
   applyImproveEdits: (
     id: string,
     edits: { index: number; new_text: string }[],
@@ -172,8 +202,24 @@ export const api = {
   deleteRecording: (id: string) => invoke<void>("delete_recording", { id }),
   openLiveHud: () => invoke<void>("open_live_hud"),
   closeLiveHud: () => invoke<void>("close_live_hud"),
-  setHudMode: (mode: "pill" | "chat" | "wide") =>
+  setHudMode: (mode: "pill" | "compact" | "chat" | "wide") =>
     invoke<void>("set_hud_mode", { mode }),
+  getHudMode: () => invoke<"compact" | "chat" | "wide">("get_hud_mode"),
+  getHudProtected: () => invoke<boolean>("get_hud_protected"),
+  setHudProtected: (protectedMode: boolean) =>
+    invoke<boolean>("set_hud_protected", { protected: protectedMode }),
+  getHudScreenInfo: () =>
+    invoke<{
+      monitor_count: number;
+      single_monitor: boolean;
+      work_width: number;
+      work_height: number;
+    }>("get_hud_screen_info"),
+  getToastPayload: () =>
+    invoke<{ title: string; body: string; recording: boolean } | null>(
+      "get_toast_payload",
+    ),
+  hideProtectedToast: () => invoke<void>("hide_protected_toast"),
   setHudPinned: (pinned: boolean) =>
     invoke<boolean>("set_hud_pinned", { pinned }),
   getHudPinned: () => invoke<boolean>("get_hud_pinned"),

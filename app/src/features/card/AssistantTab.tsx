@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { ArrowUp, Check, Copy, FileText, Paperclip, Quote, Trash2, X } from "lucide-react";
 import { ConsentCard, LiveToolsList, StoredToolEntry } from "../../components/ChatToolBlocks";
 import { MarkdownView } from "../../components/MarkdownView";
+import { ScrollToBottomButton } from "../../components/ScrollToBottomButton";
+import { useAutoScroll } from "../../hooks/useAutoScroll";
 import { Button } from "../../components/ui/button";
 import { ConfirmDialog } from "../../components/ui/confirm-dialog";
 import { Spinner } from "../../components/ui/spinner";
@@ -65,7 +67,6 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
   const [streamingText, setStreamingText] = useState("");
   const [liveTools, setLiveTools] = useState<LiveToolCall[]>([]);
   const [consents, setConsents] = useState<ConsentRequestPayload[]>([]);
-  const bottomRef = useRef<HTMLDivElement>(null);
 
   const visibleMessages = chat.filter(
     (m) => m.kind === "tool" || (m.text && m.text.trim().length > 0),
@@ -245,19 +246,21 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
     setErrorText(null);
   }, [recordingId]);
 
-  useEffect(() => {
-    const el = bottomRef.current;
-    if (!el) return;
-    // При стриминге прокручиваем мгновенно (без лагов WebKit smooth-анимаций)
-    el.scrollIntoView({ behavior: streamingText ? "auto" : "smooth" });
-  }, [
-    visibleMessages.length,
-    pendingMsg,
-    streamingText,
-    liveTools.length,
-    consents.length,
-    askMut.isPending,
-  ]);
+  const chatScroll = useAutoScroll<HTMLDivElement>(
+    [
+      visibleMessages.length,
+      pendingMsg,
+      streamingText,
+      liveTools.length,
+      consents.length,
+      askMut.isPending,
+      recordingId,
+    ],
+    {
+      instant: Boolean(streamingText),
+      count: visibleMessages.length + (pendingMsg ? 1 : 0),
+    },
+  );
 
   const handleConsent = (requestId: string, allow: boolean) => {
     setConsents((prev) => prev.filter((c) => c.request_id !== requestId));
@@ -318,6 +321,7 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
     onClearQuote();
     setStreamingText("");
     setLiveTools([]);
+    chatScroll.scrollToBottom();
     setConsents([]);
     setPendingMsg({ text: messageText, quote: activeQuote, attachments: activeAttachments });
     askMut.mutate({
@@ -337,7 +341,12 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
 
   return (
     <div className="flex min-h-0 flex-1 flex-col bg-background">
-      <div className="flex-1 overflow-y-auto px-6 py-6">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        <div
+          ref={chatScroll.containerRef}
+          onScroll={chatScroll.onScroll}
+          className="flex-1 overflow-y-auto px-6 py-6"
+        >
         <div className="mx-auto flex max-w-[700px] flex-col gap-5 pb-4">
           {visibleMessages.length === 0 && !askMut.isPending && (
             <div className="py-12">
@@ -507,8 +516,13 @@ export function AssistantTab({ recordingId, chat, quote, onClearQuote }: Props) 
             </div>
           )}
 
-          <div ref={bottomRef} />
         </div>
+        </div>
+        <ScrollToBottomButton
+          visible={!chatScroll.isAtBottom}
+          unreadCount={chatScroll.unreadCount}
+          onClick={() => chatScroll.scrollToBottom()}
+        />
       </div>
 
       {/* Спокойная панель ввода в единой карточке */}

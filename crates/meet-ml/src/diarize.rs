@@ -22,7 +22,8 @@ use unicode_normalization::UnicodeNormalization;
 
 const MICRO_CLUSTER_MAX_S: f64 = 20.0;
 const TINY_CLUSTER_MAX_S: f64 = 6.0;
-const GHOST_CLUSTER_MAX_S: f64 = 2.0;
+const GHOST_CLUSTER_MAX_S: f64 = 4.0;
+const GHOST_CLUSTER_MAX_S_ROOM: f64 = 5.0;
 const MICRO_MERGE_COSINE: f32 = 0.55;
 const MICRO_MARGIN_COSINE: f32 = 0.50;
 const MICRO_MARGIN_MIN: f32 = 0.12;
@@ -30,7 +31,8 @@ const TINY_MERGE_COSINE: f32 = 0.44;
 const TINY_MARGIN_COSINE: f32 = 0.38;
 const TINY_MARGIN_MIN: f32 = 0.10;
 const GHOST_MIN_COSINE: f32 = 0.25;
-const SAME_SPEAKER_MERGE_COSINE: f32 = 0.72;
+const SAME_SPEAKER_MERGE_COSINE: f32 = 0.65;
+const SAME_SPEAKER_MERGE_COSINE_ROOM: f32 = 0.58;
 const VOICE_MARGIN: f32 = 0.05;
 const OWNER_VOICE_EXTRA_THRESHOLD: f32 = 0.04;
 const ONE_WORD_FLIP_MAX_S: f64 = 0.4;
@@ -39,7 +41,8 @@ const BOUNDARY_PAUSE_MAX_S: f64 = 0.25;
 const OVERLAP_RATIO_THRESHOLD: f64 = 0.40;
 
 const DEFAULT_WINDOW_SHIFT_RATIO: f32 = 0.20;
-const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.58;
+const DEFAULT_CLUSTERING_THRESHOLD: f32 = 0.62;
+const ROOM_CLUSTERING_THRESHOLD: f32 = 0.66;
 const COMPACT_MERGE_GAP_S: f64 = 1.0;
 const COMPACT_ISLAND_PAD_S: f64 = 0.25;
 const COMPACT_SEPARATOR_S: f64 = 0.5;
@@ -86,6 +89,9 @@ pub struct DiarizeOptions {
     pub owner_name: Option<String>,
     /// Явное число спикеров (`--speakers N`); `None` — автоопределение.
     pub num_speakers: Option<i32>,
+    /// Очная встреча в один микрофон без системной дорожки: более агрессивное слияние
+    /// кластеров и поглощение коротких призрачных осколков.
+    pub is_room_only: bool,
 }
 
 impl Default for DiarizeOptions {
@@ -94,6 +100,7 @@ impl Default for DiarizeOptions {
             voice_threshold: 0.72,
             owner_name: None,
             num_speakers: None,
+            is_room_only: false,
         }
     }
 }
@@ -176,6 +183,7 @@ impl Diarizer {
                 voice_threshold,
                 owner_name: None,
                 num_speakers: None,
+                is_room_only: false,
             },
             on_progress,
         )
@@ -223,23 +231,30 @@ impl Diarizer {
             None => pcm,
         };
 
-        // Если задано явное число спикеров (--speakers N), меняем конфиг кластеризации на месте
-        // через `set_config` без повторной загрузки моделей Pyannote и WeSpeaker с диска.
+        // Если задано явное число спикеров (--speakers N) или это очная встреча (`is_room_only`),
+        // меняем конфиг кластеризации на месте через `set_config` без повторной загрузки моделей с диска.
         let custom_clusters = opts.num_speakers.filter(|&n| n > 0);
-        if let Some(n) = custom_clusters {
-            let cfg = build_diar_config(
+        let needs_custom_cfg = custom_clusters.is_some() || opts.is_room_only;
+        if needs_custom_cfg {
+            let threshold = if opts.is_room_only {
+                ROOM_CLUSTERING_THRESHOLD
+            } else {
+                DEFAULT_CLUSTERING_THRESHOLD
+            };
+            let cfg = build_diar_config_with_threshold(
                 &self.seg_path,
                 &self.emb_path,
                 &self.seg_provider,
                 &self.emb_provider,
-                n,
+                custom_clusters.unwrap_or(-1),
+                threshold,
             );
             self.diar.set_config(&cfg);
         }
 
         let proc_res = self.diar.process_with_callback(work_pcm, on_progress);
 
-        if custom_clusters.is_some() {
+        if needs_custom_cfg {
             let default_cfg = build_diar_config(
                 &self.seg_path,
                 &self.emb_path,
@@ -277,6 +292,7 @@ impl Diarizer {
             voices_dir,
             opts.voice_threshold,
             opts.owner_name.as_deref(),
+            opts.is_room_only,
         ))
     }
 
@@ -532,6 +548,24 @@ fn build_diar_config(
     emb_provider: &str,
     num_clusters: i32,
 ) -> OfflineSpeakerDiarizationConfig {
+    build_diar_config_with_threshold(
+        seg_path,
+        emb_path,
+        seg_provider,
+        emb_provider,
+        num_clusters,
+        DEFAULT_CLUSTERING_THRESHOLD,
+    )
+}
+
+fn build_diar_config_with_threshold(
+    seg_path: &Path,
+    emb_path: &Path,
+    seg_provider: &str,
+    emb_provider: &str,
+    num_clusters: i32,
+    clustering_threshold: f32,
+) -> OfflineSpeakerDiarizationConfig {
     let cores = perf_cores();
     let emb_is_gpu = emb_provider == "coreml" || emb_provider == "cuda";
     let seg_threads = if emb_is_gpu {
@@ -563,7 +597,7 @@ fn build_diar_config(
         },
         clustering: FastClusteringConfig {
             num_clusters,
-            threshold: DEFAULT_CLUSTERING_THRESHOLD,
+            threshold: clustering_threshold,
             compute_confidence: false,
         },
         min_duration_on: 0.3,
@@ -766,6 +800,7 @@ pub fn build_diarization_result_from_cached(
         voices_dir,
         voice_threshold,
         owner_name,
+        false,
     )
 }
 
@@ -776,11 +811,20 @@ fn finalize_diarization(
     voices_dir: &Path,
     voice_threshold: f32,
     owner_name: Option<&str>,
+    is_room_only: bool,
 ) -> DiarizationResult {
-    // 1. Сливаем любые два кластера одного человека (cos >= 0.72) + короткие осколки
+    // 1. Итеративно сливаем кластеры одного человека (`cos >= 0.65`, для очной встречи `0.58`)
     // с прямым взвешенным пересчётом центроидов (без повторного прохода WeSpeaker!).
-    let sim_merge = merge_similar_clusters(&turns, &centroids);
-    if !sim_merge.is_empty() {
+    let merge_cos = if is_room_only {
+        SAME_SPEAKER_MERGE_COSINE_ROOM
+    } else {
+        SAME_SPEAKER_MERGE_COSINE
+    };
+    for _ in 0..4 {
+        let sim_merge = merge_similar_clusters_with_threshold(&turns, &centroids, merge_cos);
+        if sim_merge.is_empty() {
+            break;
+        }
         apply_cluster_merge(&mut turns, &mut centroids, &mut weights, &sim_merge);
     }
 
@@ -803,9 +847,15 @@ fn finalize_diarization(
         apply_cluster_merge(&mut turns, &mut centroids, &mut weights, &db_merge);
     }
 
-    // 3. Поглощаем «призрачные» кластеры (< 2 с суммарной речи, не опознанные по базе голосов),
-    // чтобы единичные обрывки вроде «Ну ладно» на 0.4 с не плодили лишних спикеров.
-    let ghost_merge = absorb_ghost_clusters(&turns, &centroids, &voice_db, voice_threshold);
+    // 3. Поглощаем «призрачные» кластеры (< 4 с для sys / < 5 с для очной встречи, не опознанные по базе голосов),
+    // чтобы единичные обрывки не плодили лишних спикеров.
+    let ghost_max_s = if is_room_only {
+        GHOST_CLUSTER_MAX_S_ROOM
+    } else {
+        GHOST_CLUSTER_MAX_S
+    };
+    let ghost_merge =
+        absorb_ghost_clusters_with_max(&turns, &centroids, &voice_db, voice_threshold, ghost_max_s);
     if !ghost_merge.is_empty() {
         apply_cluster_merge(&mut turns, &mut centroids, &mut weights, &ghost_merge);
     }
@@ -818,12 +868,13 @@ fn finalize_diarization(
         }
     }
 
-    let assigned = assign_voices_global(
+    let assigned = assign_voices_global_ex(
         &order,
         &centroids,
         &voice_db,
         owner_voice.as_ref().map(|(n, e)| (n.as_str(), e.as_slice())),
         voice_threshold,
+        is_room_only,
     );
 
     let mut clusters = Vec::new();
@@ -1546,11 +1597,12 @@ fn apply_cluster_merge(
     *weights = next_weights;
 }
 
-/// Слить любые два кластера одного и того же человека (`cos >= SAME_SPEAKER_MERGE_COSINE`),
+/// Слить любые два кластера одного и того же человека (`cos >= min_cosine`),
 /// объединяя более короткий кластер в более длинный.
-fn merge_similar_clusters(
+fn merge_similar_clusters_with_threshold(
     turns: &[DiarTurn],
     centroids: &HashMap<i32, Vec<f32>>,
+    min_cosine: f32,
 ) -> HashMap<i32, i32> {
     let mut dur_by_spk: HashMap<i32, f64> = HashMap::new();
     for t in turns {
@@ -1589,7 +1641,7 @@ fn merge_similar_clusters(
             let Some(emb_b) = centroids.get(&cand) else {
                 continue;
             };
-            if cosine_sim(emb_a, emb_b) >= SAME_SPEAKER_MERGE_COSINE {
+            if cosine_sim(emb_a, emb_b) >= min_cosine {
                 parent.insert(cand, major);
             }
         }
@@ -1729,14 +1781,25 @@ fn merge_micro_clusters(
     map
 }
 
-/// Поглотить «призрачные» кластеры короче `GHOST_CLUSTER_MAX_S` (2 с), не совпавшие с известным голосом:
+/// Поглотить «призрачные» кластеры короче `ghost_max_s`, не совпавшие с известным голосом:
 /// сначала по ближайшему центроиду среди крупных спикеров (`cos >= 0.25`), а если центроида нет вообще —
 /// в ближайшего по времени крупного спикера.
+#[cfg(test)]
 fn absorb_ghost_clusters(
     turns: &[DiarTurn],
     centroids: &HashMap<i32, Vec<f32>>,
     voice_db: &[(String, Vec<f32>)],
     voice_threshold: f32,
+) -> HashMap<i32, i32> {
+    absorb_ghost_clusters_with_max(turns, centroids, voice_db, voice_threshold, GHOST_CLUSTER_MAX_S)
+}
+
+fn absorb_ghost_clusters_with_max(
+    turns: &[DiarTurn],
+    centroids: &HashMap<i32, Vec<f32>>,
+    voice_db: &[(String, Vec<f32>)],
+    voice_threshold: f32,
+    ghost_max_s: f64,
 ) -> HashMap<i32, i32> {
     let mut dur_by_spk: HashMap<i32, f64> = HashMap::new();
     for t in turns {
@@ -1745,7 +1808,7 @@ fn absorb_ghost_clusters(
 
     let majors: Vec<i32> = dur_by_spk
         .iter()
-        .filter(|(_, &d)| d >= GHOST_CLUSTER_MAX_S)
+        .filter(|(_, &d)| d >= ghost_max_s)
         .map(|(&id, _)| id)
         .collect();
     if majors.is_empty() {
@@ -1755,7 +1818,7 @@ fn absorb_ghost_clusters(
 
     let mut map = HashMap::new();
     for (&spk_id, &dur) in &dur_by_spk {
-        if dur >= GHOST_CLUSTER_MAX_S {
+        if dur >= ghost_max_s {
             continue;
         }
         // Если даже короткий кластер уверенно узнан по базе голосов — сохраняем его.
@@ -1950,6 +2013,17 @@ pub fn assign_voices_global(
     owner_voice: Option<(&str, &[f32])>,
     threshold: f32,
 ) -> HashMap<i32, String> {
+    assign_voices_global_ex(order, centroids, voice_db, owner_voice, threshold, false)
+}
+
+fn assign_voices_global_ex(
+    order: &[i32],
+    centroids: &HashMap<i32, Vec<f32>>,
+    voice_db: &[(String, Vec<f32>)],
+    owner_voice: Option<(&str, &[f32])>,
+    threshold: f32,
+    is_room_only: bool,
+) -> HashMap<i32, String> {
     let mut assigned: HashMap<i32, String> = HashMap::new();
     let mut used_people: HashSet<usize> = HashSet::new();
     let mut unassigned_clusters: Vec<i32> = order
@@ -1958,11 +2032,14 @@ pub fn assign_voices_global(
         .filter(|id| centroids.get(id).is_some_and(|e| !e.is_empty()))
         .collect();
 
-    // 1. Проверяем утечку голоса владельца в `sys`: если кластер сильно совпадает с `_owner/owner.json`
-    //    (>= threshold + 0.04) и выигрывает у остальных голосов базы с запасом VOICE_MARGIN,
-    //    помечаем его именем владельца, не создавая фантомного «Спикер N».
+    // 1. Проверяем утечку голоса владельца в `sys` (или самого владельца на очной встрече):
+    //    при `is_room_only` не штрафуем владельца лишними +0.04, так как он говорит в свой же микрофон.
     if let Some((owner_name, owner_emb)) = owner_voice {
-        let owner_threshold = threshold + OWNER_VOICE_EXTRA_THRESHOLD;
+        let owner_threshold = if is_room_only {
+            (threshold - OWNER_VOICE_EXTRA_THRESHOLD).max(0.45)
+        } else {
+            threshold + OWNER_VOICE_EXTRA_THRESHOLD
+        };
         let mut best_owner_cluster: Option<(i32, f32)> = None;
         for &spk_id in &unassigned_clusters {
             let emb = &centroids[&spk_id];
@@ -2330,5 +2407,28 @@ mod tests {
         assert!((remapped[0].end - 10.0).abs() < 0.02);
         assert!((remapped[1].start - 40.0).abs() < 0.02);
         assert!((remapped[1].end - 48.0).abs() < 0.02);
+    }
+
+    #[test]
+    fn room_only_finalize_merges_060_pair_and_absorbs_3s_ghost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let turns = vec![
+            DiarTurn { start: 0.0, end: 25.0, speaker: 0 },
+            // Второй осколок того же спикера 0 (cos = 0.606 >= 0.58 для room_only)
+            DiarTurn { start: 26.0, end: 38.0, speaker: 1 },
+            // Призрак на 3.0 с (< 5.0 с для room_only)
+            DiarTurn { start: 39.0, end: 42.0, speaker: 2 },
+        ];
+        let mut centroids = HashMap::new();
+        centroids.insert(0, norm(vec![1.0, 0.0, 0.0]));
+        centroids.insert(1, norm(vec![0.606, 0.795, 0.0]));
+        centroids.insert(2, norm(vec![0.0, 0.0, 1.0]));
+        let mut weights = HashMap::new();
+        weights.insert(0, 25.0);
+        weights.insert(1, 12.0);
+        weights.insert(2, 3.0);
+
+        let res = finalize_diarization(turns, centroids, weights, tmp.path(), 0.72, None, true);
+        assert_eq!(res.clusters.len(), 1);
     }
 }

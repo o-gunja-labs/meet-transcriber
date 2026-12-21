@@ -52,6 +52,11 @@ import {
   Wand2,
   X,
 } from "lucide-react";
+import {
+  AiModelPickerSection,
+  AiRunSplitButton,
+  type AiRunTarget,
+} from "../../components/AiModelRunMenu";
 import { MarkdownView } from "../../components/MarkdownView";
 import { PipelineProgress } from "../../components/PipelineProgress";
 import {
@@ -170,6 +175,12 @@ function wordsMatchSegmentText(words: WordTiming[] | undefined, segText: string)
   return joined === actual;
 }
 
+/** Проверяет, выделяет ли пользователь текст (чтобы выделение не запускало плеер). */
+function hasActiveTextSelection(): boolean {
+  const sel = window.getSelection?.();
+  return Boolean(sel && !sel.isCollapsed && sel.toString().trim().length > 0);
+}
+
 /** Изолированный 10 Гц компонент пословной караоке-подсветки только для 1 текущей реплики. */
 const ActiveSegmentWords = memo(function ActiveSegmentWords({
   words,
@@ -186,6 +197,7 @@ const ActiveSegmentWords = memo(function ActiveSegmentWords({
             key={wi}
             onClick={(e) => {
               e.stopPropagation();
+              if (hasActiveTextSelection()) return;
               playClock.seek(w.start);
             }}
             className={`rounded-xs transition-colors hover:bg-accent/15 ${
@@ -307,6 +319,7 @@ export function RecordingCard({
   const [segDraft, setSegDraft] = useState("");
   const [relabelSegIdx, setRelabelSegIdx] = useState<number | null>(null);
   const [relabelDraft, setRelabelDraft] = useState("");
+  const [relabelScope, setRelabelScope] = useState<"one" | "run">("one");
   const [copiedSegIdx, setCopiedSegIdx] = useState<number | null>(null);
   const [copiedSummary, setCopiedSummary] = useState(false);
   const [assistantQuote, setAssistantQuote] = useState<string | null>(null);
@@ -319,9 +332,23 @@ export function RecordingCard({
   const [rediarizeOpen, setRediarizeOpen] = useState(false);
   const [improveOpen, setImproveOpen] = useState(false);
   const [resummaryConfirmOpen, setResummaryConfirmOpen] = useState(false);
+  const [pendingSummaryTarget, setPendingSummaryTarget] = useState<AiRunTarget | undefined>(
+    undefined,
+  );
+  const [toolsRunTarget, setToolsRunTarget] = useState<AiRunTarget>({
+    provider: null,
+    model: null,
+  });
   const [followPlayback, setFollowPlayback] = useState(true);
   const [textFixOpen, setTextFixOpen] = useState(false);
   const [textFixInitial, setTextFixInitial] = useState("");
+  const [textFixSegIdx, setTextFixSegIdx] = useState<number | null>(null);
+  const [selPill, setSelPill] = useState<{
+    text: string;
+    segIdx: number;
+    top: number;
+    left: number;
+  } | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
@@ -357,6 +384,7 @@ export function RecordingCard({
 
   const refreshCard = () => {
     qc.invalidateQueries({ queryKey: ["recording-detail", recordingId] });
+    qc.invalidateQueries({ queryKey: ["recording-speakers", recordingId] });
     qc.invalidateQueries({ queryKey: ["recording-slides", recordingId] });
     qc.invalidateQueries({ queryKey: ["recording-agenda", recordingId] });
     qc.invalidateQueries({ queryKey: ["recordings"] });
@@ -364,18 +392,21 @@ export function RecordingCard({
   };
 
   const summaryMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (target?: AiRunTarget) =>
       trackActivity(
         {
           id: `summary-${recordingId}`,
-          label: "Составляю итоги",
+          label: target?.label
+            ? `Составляю итоги (${target.label})`
+            : "Составляю итоги",
           detail: detail?.summary.title,
           recordingId,
         },
-        () => api.generateSummary(recordingId),
+        () => api.generateSummary(recordingId, target?.provider, target?.model),
       ),
     onSuccess: () => {
       setAiMessage(null);
+      setPendingSummaryTarget(undefined);
       showToast("Итоги встречи готовы", "success");
       refreshCard();
     },
@@ -386,15 +417,17 @@ export function RecordingCard({
   });
 
   const analysisMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (target?: AiRunTarget) =>
       trackActivity(
         {
           id: `analysis-${recordingId}`,
-          label: "Главы и важные моменты",
+          label: target?.label
+            ? `Главы и важные моменты (${target.label})`
+            : "Главы и важные моменты",
           detail: detail?.summary.title,
           recordingId,
         },
-        () => api.generateAnalysis(recordingId),
+        () => api.generateAnalysis(recordingId, target?.provider, target?.model),
       ),
     onSuccess: () => {
       setAiMessage(null);
@@ -408,15 +441,17 @@ export function RecordingCard({
   });
 
   const titleMut = useMutation({
-    mutationFn: () =>
+    mutationFn: (target?: AiRunTarget) =>
       trackActivity(
         {
           id: `title-${recordingId}`,
-          label: "Подбираю название",
+          label: target?.label
+            ? `Подбираю название (${target.label})`
+            : "Подбираю название",
           detail: detail?.summary.title,
           recordingId,
         },
-        () => api.generateTitle(recordingId),
+        () => api.generateTitle(recordingId, target?.provider, target?.model),
       ),
     onSuccess: () => {
       setAiMessage(null);
@@ -465,13 +500,18 @@ export function RecordingCard({
   });
 
   const relabelSegMut = useMutation({
-    mutationFn: (p: { index: number; speaker: string }) =>
-      api.relabelRecordingSegments(recordingId, [p.index], p.speaker.trim()),
+    mutationFn: (p: { indices: number[]; speaker: string }) =>
+      api.relabelRecordingSegments(recordingId, p.indices, p.speaker.trim()),
     onSuccess: (_count, vars) => {
       setRelabelSegIdx(null);
       setRelabelDraft("");
+      setRelabelScope("one");
       refreshCard();
-      showToast(`Спикер реплики изменён на «${vars.speaker.trim()}»`, "success");
+      const label =
+        vars.indices.length > 1
+          ? `Переназначено реплик (${vars.indices.length}) на «${vars.speaker.trim()}»`
+          : `Спикер реплики изменён на «${vars.speaker.trim()}»`;
+      showToast(label, "success");
     },
     onError: (e) => showToast(`Не удалось сменить спикера: ${String(e)}`, "error"),
   });
@@ -585,8 +625,11 @@ export function RecordingCard({
       }
       const chapter = chapterBySeg.get(i);
       const prev = out[out.length - 1];
+      // При активном фильтре спикера не склеиваем заголовки, чтобы каждую реплику можно было
+      // в один клик прослушать и переназначить нужному человеку.
       const sameAsPrevSpeaker = Boolean(
-        !chapter &&
+        !speakerFilter &&
+          !chapter &&
           prev &&
           prev.seg.speaker === seg.speaker &&
           seg.start - prev.seg.end < 90,
@@ -696,9 +739,23 @@ export function RecordingCard({
     setSearchQuery("");
     setActiveMatchIdx(0);
     setTextFixOpen(false);
+    setTextFixSegIdx(null);
+    setSelPill(null);
+    setRelabelSegIdx(null);
+    setRelabelScope("one");
     setAiMessage(null);
     setExportNotice(null);
   }, [recordingId]);
+
+  // Если фильтр по спикеру активен и после переназначения реплик не осталось — мягко снимаем фильтр.
+  useEffect(() => {
+    if (!speakerFilter || segments.length === 0) return;
+    const stillHas = segments.some((s) => s.speaker === speakerFilter);
+    if (!stillHas) {
+      setSpeakerFilter(null);
+      showToast(`Все реплики «${speakerFilter}» разобраны, фильтр снят`, "info");
+    }
+  }, [segments, setSpeakerFilter, showToast, speakerFilter]);
 
   useEffect(() => {
     setActiveMatchIdx(0);
@@ -728,10 +785,90 @@ export function RecordingCard({
   }, [safeMatchIdx, scrollToSegment, searchMatches]);
 
   const openTextFixWithSelection = useCallback(() => {
-    const sel = window.getSelection?.()?.toString().trim() ?? "";
-    setTextFixInitial(sel.length > 0 && sel.length <= 80 ? sel : "");
+    const selObj = window.getSelection?.();
+    const sel = selObj?.toString().trim() ?? "";
+    let segIdx: number | null = null;
+    if (selObj && selObj.rangeCount > 0) {
+      const node = selObj.getRangeAt(0).startContainer;
+      const el = (node instanceof Element ? node : node.parentElement)?.closest<HTMLElement>(
+        "[data-seg-idx]",
+      );
+      if (el?.dataset.segIdx !== undefined) {
+        const parsed = Number(el.dataset.segIdx);
+        if (Number.isInteger(parsed)) segIdx = parsed;
+      }
+    }
+    setSelPill(null);
+    setTextFixSegIdx(sel.length > 0 ? segIdx : null);
+    setTextFixInitial(sel.length > 0 && sel.length <= 120 ? sel : "");
     setTextFixOpen(true);
   }, []);
+
+  // Всплывающая кнопка «Исправить…» рядом с выделенным фрагментом текста в расшифровке
+  useEffect(() => {
+    if (cardTab !== "transcript") {
+      setSelPill(null);
+      return;
+    }
+    const updatePill = () => {
+      const sel = window.getSelection?.();
+      if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
+        setSelPill(null);
+        return;
+      }
+      const text = sel.toString().trim();
+      if (!text || text.length > 120) {
+        setSelPill(null);
+        return;
+      }
+      const range = sel.getRangeAt(0);
+      const startEl =
+        range.startContainer instanceof Element
+          ? range.startContainer
+          : range.startContainer.parentElement;
+      const endEl =
+        range.endContainer instanceof Element
+          ? range.endContainer
+          : range.endContainer.parentElement;
+      const segStart = startEl?.closest<HTMLElement>("[data-seg-idx]");
+      const segEnd = endEl?.closest<HTMLElement>("[data-seg-idx]");
+      if (
+        !segStart ||
+        segStart !== segEnd ||
+        !scrollRef.current?.contains(segStart) ||
+        startEl?.closest("input, textarea, form")
+      ) {
+        setSelPill(null);
+        return;
+      }
+      const segIdx = Number(segStart.dataset.segIdx);
+      if (!Number.isInteger(segIdx)) {
+        setSelPill(null);
+        return;
+      }
+      const rect = range.getBoundingClientRect();
+      if (!rect || (rect.width === 0 && rect.height === 0)) {
+        setSelPill(null);
+        return;
+      }
+      setSelPill({
+        text,
+        segIdx,
+        top: Math.max(8, rect.top - 36),
+        left: Math.min(window.innerWidth - 140, Math.max(12, rect.left + rect.width / 2 - 54)),
+      });
+    };
+    const hidePill = () => setSelPill(null);
+    const sc = scrollRef.current;
+    document.addEventListener("mouseup", updatePill);
+    document.addEventListener("keyup", updatePill);
+    sc?.addEventListener("scroll", hidePill, { passive: true });
+    return () => {
+      document.removeEventListener("mouseup", updatePill);
+      document.removeEventListener("keyup", updatePill);
+      sc?.removeEventListener("scroll", hidePill);
+    };
+  }, [cardTab, recordingId]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -907,19 +1044,23 @@ export function RecordingCard({
     }
   };
 
-  const triggerAnalysis = () => {
+  const triggerAnalysis = (target?: AiRunTarget) => {
+    const eff =
+      target ??
+      (toolsRunTarget.provider || toolsRunTarget.model ? toolsRunTarget : undefined);
     if (analysis) {
       setReanalyzeConfirmOpen(true);
     } else {
-      analysisMut.mutate();
+      analysisMut.mutate(eff);
     }
   };
 
-  const triggerSummary = () => {
+  const triggerSummary = (target?: AiRunTarget) => {
     if (detail.summary_md) {
+      setPendingSummaryTarget(target);
       setResummaryConfirmOpen(true);
     } else {
-      summaryMut.mutate();
+      summaryMut.mutate(target);
     }
   };
 
@@ -1286,7 +1427,7 @@ export function RecordingCard({
                   {summary.has_transcript && (
                     <DropdownMenuItem
                       disabled={aiBusy}
-                      onSelect={triggerAnalysis}
+                      onSelect={() => triggerAnalysis()}
                       className="items-start py-2"
                     >
                       <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
@@ -1307,7 +1448,13 @@ export function RecordingCard({
                   {summary.has_transcript && (
                     <DropdownMenuItem
                       disabled={aiBusy}
-                      onSelect={() => titleMut.mutate()}
+                      onSelect={() =>
+                        titleMut.mutate(
+                          toolsRunTarget.provider || toolsRunTarget.model
+                            ? toolsRunTarget
+                            : undefined,
+                        )
+                      }
                       className="items-start py-2"
                     >
                       <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
@@ -1532,24 +1679,17 @@ export function RecordingCard({
             )}
             {cardTab === "summary" && summary.has_transcript && (
               <div className="flex flex-wrap items-center gap-1.5 pb-2">
-                <Button
-                  size="sm"
-                  variant={detail.summary_md ? "ghost" : "default"}
+                <AiRunSplitButton
+                  label={
+                    detail.summary_md ? "Пересобрать итоги" : "Сформировать итоги"
+                  }
+                  busyLabel="Составляю итоги…"
+                  busy={summaryMut.isPending}
                   disabled={aiBusy}
-                  onClick={triggerSummary}
-                  className="h-7 gap-1.5 rounded-lg px-2.5 text-[11.5px]"
-                >
-                  {summaryMut.isPending ? (
-                    <Spinner size="sm" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5" />
-                  )}
-                  {summaryMut.isPending
-                    ? "Составляю итоги…"
-                    : detail.summary_md
-                      ? "Пересобрать итоги"
-                      : "Сформировать итоги"}
-                </Button>
+                  variant={detail.summary_md ? "secondary" : "default"}
+                  defaultProvider={bootstrapQ.data?.settings?.llm?.provider}
+                  onRun={triggerSummary}
+                />
 
                 {detail.summary_md && (
                   <Button
@@ -1585,9 +1725,19 @@ export function RecordingCard({
                       <ChevronDown className="h-3.5 w-3.5 text-muted" />
                     </Button>
                   </DropdownMenuTrigger>
-                  <DropdownMenuContent align="end" className="w-72">
+                  <DropdownMenuContent align="end" className="w-80">
+                    <div
+                      className="border-b border-separator/60 px-2.5 py-2"
+                      onKeyDown={(e) => e.stopPropagation()}
+                    >
+                      <AiModelPickerSection
+                        compact
+                        value={toolsRunTarget}
+                        onChange={setToolsRunTarget}
+                      />
+                    </div>
                     <DropdownMenuItem
-                      onSelect={triggerAnalysis}
+                      onSelect={() => triggerAnalysis()}
                       className="items-start py-2"
                     >
                       <Layers className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
@@ -1617,7 +1767,13 @@ export function RecordingCard({
                       </div>
                     </DropdownMenuItem>
                     <DropdownMenuItem
-                      onSelect={() => titleMut.mutate()}
+                      onSelect={() =>
+                        titleMut.mutate(
+                          toolsRunTarget.provider || toolsRunTarget.model
+                            ? toolsRunTarget
+                            : undefined,
+                        )
+                      }
                       className="items-start py-2"
                     >
                       <Sparkles className="mt-0.5 h-3.5 w-3.5 shrink-0 text-muted" />
@@ -1837,6 +1993,31 @@ export function RecordingCard({
               </div>
             ) : (
               <div className="mx-auto max-w-[740px] pb-8">
+                {speakerFilter && (
+                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-accent/35 bg-accent/8 px-3.5 py-2 text-xs">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <span
+                        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-semibold ${speakerBadgeClass(
+                          speakerFilter,
+                        )}`}
+                      >
+                        {speakerFilter.slice(0, 1).toUpperCase()}
+                      </span>
+                      <span className="text-foreground/90">
+                        Показаны реплики <strong>{speakerFilter}</strong> ({visibleSegments.length}). Нажмите на имя у реплики, чтобы прослушать и назначить человека.
+                      </span>
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onClick={() => setSpeakerFilter(null)}
+                      className="h-6.5 shrink-0 gap-1 rounded-lg px-2 text-[11px] text-accent hover:bg-accent/15"
+                    >
+                      <X className="h-3 w-3" />
+                      Сбросить
+                    </Button>
+                  </div>
+                )}
                 <div className="flex w-full flex-col">
                   {visibleSegments.map(({ idx, seg, chapter, sameAsPrevSpeaker }, rowIdx) => {
                     const isPlayingNow = activePlayingSegIdx === idx;
@@ -1899,10 +2080,15 @@ export function RecordingCard({
                             <div className="flex justify-end">
                               <button
                                 type="button"
-                                aria-label={`Спикер ${spkName}`}
+                                aria-label={`Назначить спикера для реплики ${spkName}`}
+                                title="Прослушать и назначить спикера этой реплики"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  setSpeakersOpen(true);
+                                  if (summary.has_audio) playClock.seek(seg.start);
+                                  setEditingSegIdx(null);
+                                  setRelabelDraft("");
+                                  setRelabelScope("one");
+                                  setRelabelSegIdx((cur) => (cur === idx ? null : idx));
                                 }}
                                 className={`flex h-5.5 w-5.5 shrink-0 items-center justify-center rounded-full text-[10.5px] font-semibold transition-transform hover:scale-105 ${speakerBadgeClass(
                                   spkName,
@@ -1913,9 +2099,14 @@ export function RecordingCard({
                             </div>
                             <button
                               type="button"
+                              title="Прослушать и назначить спикера этой реплики"
                               onClick={(e) => {
                                 e.stopPropagation();
-                                setSpeakersOpen(true);
+                                if (summary.has_audio) playClock.seek(seg.start);
+                                setEditingSegIdx(null);
+                                setRelabelDraft("");
+                                setRelabelScope("one");
+                                setRelabelSegIdx((cur) => (cur === idx ? null : idx));
                               }}
                               className="inline-flex min-w-0 items-baseline gap-2 text-left transition-opacity hover:opacity-80"
                             >
@@ -1933,7 +2124,9 @@ export function RecordingCard({
 
                         <div
                           onClick={() => {
-                            if (!isEditingSeg && !isRelabelingSeg) playClock.seek(seg.start);
+                            if (isEditingSeg || isRelabelingSeg) return;
+                            if (hasActiveTextSelection()) return;
+                            playClock.seek(seg.start);
                           }}
                           className={`group relative cursor-pointer rounded-xl border px-2.5 transition-colors ${
                             hasBadges || isPlayingNow || isCurrentSearchRow
@@ -2147,6 +2340,7 @@ export function RecordingCard({
                                         key={wi}
                                         onClick={(e) => {
                                           e.stopPropagation();
+                                          if (hasActiveTextSelection()) return;
                                           playClock.seek(w.start);
                                         }}
                                         className="rounded-xs transition-colors hover:bg-accent/15"
@@ -2161,76 +2355,170 @@ export function RecordingCard({
                                   {seg.text}
                                 </p>
                               )}
-                              {isRelabelingSeg && (
-                                <form
-                                  onClick={(e) => e.stopPropagation()}
-                                  onSubmit={(e) => {
-                                    e.preventDefault();
-                                    const next = relabelDraft.trim();
-                                    if (next && next !== spkName) {
-                                      relabelSegMut.mutate({ index: idx, speaker: next });
-                                    }
-                                  }}
-                                  className="mt-2 space-y-1.5 rounded-xl border border-accent/35 bg-surface px-2.5 py-2 shadow-xs"
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="text-[11px] font-medium text-muted">
-                                      Переназначить спикера этой реплики
-                                    </span>
-                                    <button
-                                      type="button"
-                                      aria-label="Закрыть смену спикера"
-                                      onClick={() => setRelabelSegIdx(null)}
-                                      className="rounded-md p-0.5 text-muted hover:bg-surface-secondary hover:text-foreground"
-                                    >
-                                      <X className="h-3.5 w-3.5" />
-                                    </button>
-                                  </div>
-                                  <div className="flex flex-wrap items-center gap-1.5">
-                                    {summary.speakers.map((sp) => (
-                                      <button
-                                        key={sp}
-                                        type="button"
-                                        disabled={relabelSegMut.isPending}
-                                        onClick={() => {
-                                          if (sp === spkName) {
-                                            setRelabelSegIdx(null);
-                                            return;
-                                          }
-                                          relabelSegMut.mutate({ index: idx, speaker: sp });
-                                        }}
-                                        className={`rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                                          sp === spkName
-                                            ? "bg-accent text-accent-foreground"
-                                            : "bg-surface-secondary text-foreground hover:bg-accent/15 hover:text-accent"
-                                        }`}
-                                      >
-                                        {sp}
-                                      </button>
-                                    ))}
-                                    <input
-                                      type="text"
-                                      value={relabelDraft}
-                                      onChange={(e) => setRelabelDraft(e.target.value)}
-                                      onKeyDown={(e) => {
-                                        if (e.key === "Escape") setRelabelSegIdx(null);
-                                      }}
-                                      placeholder="Другое имя…"
-                                      className="h-6 w-32 rounded-md border border-border bg-surface-secondary/60 px-2 text-[11.5px] text-foreground outline-none focus:border-accent"
-                                    />
-                                    {relabelDraft.trim() && (
-                                      <Button
-                                        size="sm"
-                                        type="submit"
-                                        disabled={relabelSegMut.isPending}
-                                        className="h-6 rounded-md px-2 text-[11px]"
-                                      >
-                                        Назначить
-                                      </Button>
+                              {isRelabelingSeg && (() => {
+                                const runIndices: number[] = [idx];
+                                for (let j = idx + 1; j < segments.length; j++) {
+                                  if (segments[j].speaker === seg.speaker) {
+                                    runIndices.push(j);
+                                  } else {
+                                    break;
+                                  }
+                                }
+                                const q = relabelDraft.trim().toLowerCase();
+                                const candidatesSet = new Set<string>();
+                                const candidates: string[] = [];
+                                for (const sp of summary.speakers) {
+                                  if (!candidatesSet.has(sp)) {
+                                    candidatesSet.add(sp);
+                                    candidates.push(sp);
+                                  }
+                                }
+                                for (const v of voices) {
+                                  if (v.name && !candidatesSet.has(v.name)) {
+                                    candidatesSet.add(v.name);
+                                    candidates.push(v.name);
+                                  }
+                                }
+                                const filteredCandidates = candidates.filter(
+                                  (name) => !q || name.toLowerCase().includes(q),
+                                );
+                                const targetIndices =
+                                  relabelScope === "run" ? runIndices : [idx];
+                                return (
+                                  <form
+                                    onClick={(e) => e.stopPropagation()}
+                                    onSubmit={(e) => {
+                                      e.preventDefault();
+                                      const next = relabelDraft.trim();
+                                      if (next && next !== spkName) {
+                                        relabelSegMut.mutate({
+                                          indices: targetIndices,
+                                          speaker: next,
+                                        });
+                                      }
+                                    }}
+                                    className="mt-2 space-y-2 rounded-xl border border-accent/40 bg-surface px-3 py-2.5 shadow-sm"
+                                  >
+                                    <div className="flex items-center justify-between gap-2">
+                                      <span className="text-[11.5px] font-medium text-foreground">
+                                        Кому назначить
+                                      </span>
+                                      <div className="flex items-center gap-1">
+                                        {summary.has_audio && (
+                                          <button
+                                            type="button"
+                                            onClick={() => playClock.seek(seg.start)}
+                                            className="inline-flex items-center gap-1 rounded-md bg-accent/12 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-accent hover:bg-accent/22"
+                                          >
+                                            <Play className="h-2.5 w-2.5 fill-current" />
+                                            {formatDuration(seg.start)}
+                                          </button>
+                                        )}
+                                        <button
+                                          type="button"
+                                          aria-label="Закрыть смену спикера"
+                                          onClick={() => setRelabelSegIdx(null)}
+                                          className="rounded-md p-0.5 text-muted hover:bg-surface-secondary hover:text-foreground"
+                                        >
+                                          <X className="h-3.5 w-3.5" />
+                                        </button>
+                                      </div>
+                                    </div>
+                                    {runIndices.length > 1 && (
+                                      <div className="inline-flex rounded-lg bg-surface-secondary/75 p-0.5 text-[11px]">
+                                        <button
+                                          type="button"
+                                          onClick={() => setRelabelScope("one")}
+                                          className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                                            relabelScope === "one"
+                                              ? "bg-surface text-foreground shadow-2xs"
+                                              : "text-muted hover:text-foreground"
+                                          }`}
+                                        >
+                                          Только эта реплика
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => setRelabelScope("run")}
+                                          className={`rounded-md px-2 py-0.5 font-medium transition-colors ${
+                                            relabelScope === "run"
+                                              ? "bg-surface text-foreground shadow-2xs"
+                                              : "text-muted hover:text-foreground"
+                                          }`}
+                                        >
+                                          Эта и следующие подряд ({runIndices.length})
+                                        </button>
+                                      </div>
                                     )}
-                                  </div>
-                                </form>
-                              )}
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      {filteredCandidates.slice(0, 14).map((sp) => (
+                                        <button
+                                          key={sp}
+                                          type="button"
+                                          disabled={relabelSegMut.isPending}
+                                          onClick={() => {
+                                            if (sp === spkName) {
+                                              setRelabelSegIdx(null);
+                                              return;
+                                            }
+                                            relabelSegMut.mutate({
+                                              indices: targetIndices,
+                                              speaker: sp,
+                                            });
+                                          }}
+                                          className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                                            sp === spkName
+                                              ? "bg-accent text-accent-foreground"
+                                              : "bg-surface-secondary text-foreground hover:bg-accent/15 hover:text-accent"
+                                          }`}
+                                        >
+                                          <span
+                                            className={`flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full text-[8px] font-semibold ${speakerBadgeClass(
+                                              sp,
+                                            )}`}
+                                          >
+                                            {sp.slice(0, 1).toUpperCase()}
+                                          </span>
+                                          <span>{sp}</span>
+                                        </button>
+                                      ))}
+                                      <input
+                                        type="text"
+                                        autoFocus
+                                        value={relabelDraft}
+                                        onChange={(e) => setRelabelDraft(e.target.value)}
+                                        onKeyDown={(e) => {
+                                          if (e.key === "Escape") setRelabelSegIdx(null);
+                                        }}
+                                        placeholder="Найти или новое имя…"
+                                        className="h-6.5 w-40 rounded-md border border-border bg-surface-secondary/60 px-2 text-[11.5px] text-foreground outline-none focus:border-accent"
+                                      />
+                                      {relabelDraft.trim() && (
+                                        <Button
+                                          size="sm"
+                                          type="submit"
+                                          disabled={relabelSegMut.isPending}
+                                          className="h-6.5 rounded-md px-2.5 text-[11px]"
+                                        >
+                                          Назначить
+                                        </Button>
+                                      )}
+                                    </div>
+                                    <div className="border-t border-separator/50 pt-1.5">
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setRelabelSegIdx(null);
+                                          setSpeakersOpen(true);
+                                        }}
+                                        className="text-[11px] text-muted hover:text-accent"
+                                      >
+                                        Все реплики спикера в панели «Спикеры»
+                                      </button>
+                                    </div>
+                                  </form>
+                                );
+                              })()}
                             </div>
                           </div>
                         </div>
@@ -2516,7 +2804,11 @@ export function RecordingCard({
             segments={segments}
             hasAudio={summary.has_audio}
             initialFind={textFixInitial}
-            onOpenChange={setTextFixOpen}
+            targetSegIdx={textFixSegIdx}
+            onOpenChange={(open) => {
+              setTextFixOpen(open);
+              if (!open) setTextFixSegIdx(null);
+            }}
             onApplied={refreshCard}
           />
         )}
@@ -2545,14 +2837,40 @@ export function RecordingCard({
         )}
       </Suspense>
 
+      {selPill && cardTab === "transcript" && (
+        <button
+          type="button"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => {
+            const p = selPill;
+            setSelPill(null);
+            setTextFixInitial(p.text);
+            setTextFixSegIdx(p.segIdx);
+            setTextFixOpen(true);
+          }}
+          style={{ top: selPill.top, left: selPill.left }}
+          className="meet-popover fixed z-40 inline-flex items-center gap-1.5 rounded-full border border-accent/45 bg-surface/96 px-3 py-1 text-xs font-medium text-foreground shadow-lg backdrop-blur-md transition-colors hover:bg-accent hover:text-accent-foreground"
+        >
+          <Replace className="h-3 w-3" />
+          Исправить…
+        </button>
+      )}
+
       <ConfirmDialog
         open={resummaryConfirmOpen}
-        onOpenChange={setResummaryConfirmOpen}
-        title="Пересобрать итоги встречи?"
+        onOpenChange={(open) => {
+          setResummaryConfirmOpen(open);
+          if (!open) setPendingSummaryTarget(undefined);
+        }}
+        title={
+          pendingSummaryTarget?.label
+            ? `Пересобрать итоги через ${pendingSummaryTarget.label}?`
+            : "Пересобрать итоги встречи?"
+        }
         description="Текущий текст итогов будет заменён новым вариантом от ИИ. Файлы, уже выгруженные в базу знаний, не изменятся до повторной выгрузки."
         confirmLabel="Пересобрать итоги"
         pending={summaryMut.isPending}
-        onConfirm={() => summaryMut.mutate()}
+        onConfirm={() => summaryMut.mutate(pendingSummaryTarget)}
       />
 
       <ConfirmDialog
@@ -2572,7 +2890,13 @@ export function RecordingCard({
         description="Текущие главы, оценки важности и ключевые наблюдения будут пересчитаны заново."
         confirmLabel="Переанализировать"
         pending={analysisMut.isPending}
-        onConfirm={() => analysisMut.mutate()}
+        onConfirm={() =>
+          analysisMut.mutate(
+            toolsRunTarget.provider || toolsRunTarget.model
+              ? toolsRunTarget
+              : undefined,
+          )
+        }
       />
 
       <ConfirmDialog

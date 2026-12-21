@@ -16,7 +16,7 @@ use meet_core::{AgendaItem, AppPaths, ChatEntry, Settings, SlideCapture, Speaker
 use meet_llm::{
     append_chat_entry, apply_agenda_updates, check_live_agenda, clear_chat,
     is_voice_addressing_assistant, is_voice_asking_to_see_screen, load_chat, match_voice_button,
-    run_participant_turn, update_live_summary, AssistantStreamEvent, LiveSummaryState,
+    run_participant_turn_with_user_cb, update_live_summary, AssistantStreamEvent, LiveSummaryState,
     LiveTranscriptLine, LlmConfig, ParticipantInput,
 };
 use meet_ml::asr::AsrEngine;
@@ -25,10 +25,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -52,6 +52,9 @@ pub struct RecorderManager {
     watcher: Arc<Mutex<Option<CallWatcherRunner>>>,
     live_segments: Arc<Mutex<Vec<LiveSegment>>>,
     live_stop: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    live_asr_active: Arc<AtomicBool>,
+    active_pcm_tap: Arc<Mutex<Option<Arc<meet_audio::PcmTap>>>>,
+    rec_wake: Arc<(Mutex<u64>, Condvar)>,
     live_chat_mem: Arc<Mutex<Vec<ChatEntry>>>,
     live_summary: Arc<Mutex<LiveSummaryState>>,
     live_dnd: Arc<AtomicBool>,
@@ -97,6 +100,9 @@ impl RecorderManager {
             watcher: Arc::new(Mutex::new(None)),
             live_segments: Arc::new(Mutex::new(Vec::new())),
             live_stop: Arc::new(Mutex::new(None)),
+            live_asr_active: Arc::new(AtomicBool::new(false)),
+            active_pcm_tap: Arc::new(Mutex::new(None)),
+            rec_wake: Arc::new((Mutex::new(0u64), Condvar::new())),
             live_chat_mem: Arc::new(Mutex::new(Vec::new())),
             live_summary: Arc::new(Mutex::new(LiveSummaryState::default())),
             live_dnd: Arc::new(AtomicBool::new(false)),
@@ -120,25 +126,26 @@ impl RecorderManager {
             pending_consents,
         });
 
-        // Фоновый поток телеметрии уровней (~10 Гц, только пока идёт запись),
+        // Фоновый поток телеметрии уровней (~5 Гц только пока идёт запись и есть видимые окна),
         // таймера в Menu Bar macOS и автозавершения записи при длительной тишине.
+        // В простое поток полностью спит на Condvar (0 пробуждений/с).
         let weak = Arc::downgrade(&mgr);
         thread::spawn(move || {
             let mut last_tray_sec: u64 = u64::MAX;
             let mut auto_stop_gen: u64 = 0;
             loop {
-                thread::sleep(Duration::from_millis(100));
                 let Some(this) = weak.upgrade() else {
                     break;
                 };
                 let snap = {
                     let Ok(g) = this.session.lock() else {
+                        this.wait_rec_wake(Duration::from_millis(200));
                         continue;
                     };
                     g.as_ref().map(RecordingSession::snapshot)
                 };
                 if let Some(snap) = snap {
-                    this.emit_event("recording:levels", &snap);
+                    this.emit_levels_to_visible(&snap);
                     let sec = snap.elapsed_s.max(0.0) as u64;
                     if sec != last_tray_sec {
                         last_tray_sec = sec;
@@ -167,7 +174,9 @@ impl RecorderManager {
                             );
                             let this_stop = Arc::clone(&this);
                             thread::spawn(move || {
-                                if let Ok(finished) = this_stop.stop_recording_inner(false, false) {
+                                if let Ok(finished) =
+                                    this_stop.stop_recording_inner(false, false, false)
+                                {
                                     if !finished.discarded {
                                         this_stop.send_notification(
                                             "Запись завершена",
@@ -180,9 +189,18 @@ impl RecorderManager {
                             });
                         }
                     }
-                } else if last_tray_sec != u64::MAX {
-                    last_tray_sec = u64::MAX;
-                    this.update_tray_elapsed(None);
+                    this.wait_rec_wake(Duration::from_millis(200));
+                } else {
+                    if last_tray_sec != u64::MAX {
+                        last_tray_sec = u64::MAX;
+                        this.update_tray_elapsed(None);
+                    }
+                    let wake = Arc::clone(&this.rec_wake);
+                    let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !this.is_recording() {
+                        drop(this);
+                        drop(wake.1.wait(guard));
+                    }
                 }
             }
         });
@@ -216,11 +234,16 @@ impl RecorderManager {
             let mut last_dnd = false;
 
             loop {
-                thread::sleep(Duration::from_millis(500));
                 let Some(this) = weak_agent.upgrade() else {
                     break;
                 };
                 if !this.is_recording() {
+                    let wake = Arc::clone(&this.rec_wake);
+                    let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !this.is_recording() {
+                        drop(this);
+                        drop(wake.1.wait(guard));
+                    }
                     continue;
                 }
 
@@ -262,10 +285,18 @@ impl RecorderManager {
                 }
 
                 if cur_dnd || auth_paused {
+                    let wake = Arc::clone(&this.rec_wake);
+                    let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if this.is_recording() && (this.live_dnd.load(Ordering::Relaxed) || auth_paused)
+                    {
+                        drop(this);
+                        drop(wake.1.wait(guard));
+                    }
                     continue;
                 }
                 // Если провайдер падает 3 раза подряд, снижаем частоту до 60 с, чтобы не спамить ошибками
                 if consecutive_fails >= 3 && last_turn_at.elapsed().as_secs_f64() < 60.0 {
+                    this.wait_rec_wake(Duration::from_millis(500));
                     continue;
                 }
 
@@ -481,26 +512,31 @@ impl RecorderManager {
                         }
                     }
                 }
+                this.wait_rec_wake(Duration::from_millis(500));
             }
         });
 
         // Фоновый поток автозахвата слайдов экрана (раз в 10 с, если включён `auto_slides`).
+        // В простое полностью спит на Condvar (0 пробуждений/с).
         let weak_slides = Arc::downgrade(&mgr);
         thread::spawn(move || {
-            let mut last_tick = Instant::now();
             loop {
-                thread::sleep(Duration::from_secs(2));
                 let Some(this) = weak_slides.upgrade() else {
                     break;
                 };
                 if !this.is_recording() || !this.live_auto_slides.load(Ordering::Relaxed) {
+                    let wake = Arc::clone(&this.rec_wake);
+                    let guard = wake.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !this.is_recording() || !this.live_auto_slides.load(Ordering::Relaxed) {
+                        drop(this);
+                        drop(wake.1.wait(guard));
+                    }
                     continue;
                 }
-                if last_tick.elapsed() < Duration::from_secs(10) {
-                    continue;
+                this.wait_rec_wake(Duration::from_secs(10));
+                if this.is_recording() && this.live_auto_slides.load(Ordering::Relaxed) {
+                    let _ = this.maybe_capture_auto_slide();
                 }
-                last_tick = Instant::now();
-                let _ = this.maybe_capture_auto_slide();
             }
         });
 
@@ -567,7 +603,7 @@ impl RecorderManager {
                         skip_auto_transcribe,
                         "Автозапись: звонок завершён"
                     );
-                    let _ = this.stop_recording_inner(false, skip_auto_transcribe);
+                    let _ = this.stop_recording_inner(false, skip_auto_transcribe, true);
                 }
                 WatcherAction::None => {}
             }
@@ -586,7 +622,22 @@ impl RecorderManager {
         }
         let ws = self.watcher_snapshot();
         self.emit_event("watcher:state", &ws);
+        self.wake_rec_threads();
         self.sync_tray();
+    }
+
+    fn wake_rec_threads(&self) {
+        let (lock, cv) = &*self.rec_wake;
+        if let Ok(mut g) = lock.lock() {
+            *g = g.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    fn wait_rec_wake(&self, dur: Duration) {
+        let (lock, cv) = &*self.rec_wake;
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        drop(cv.wait_timeout(guard, dur));
     }
 
     pub fn is_recording(&self) -> bool {
@@ -653,12 +704,73 @@ impl RecorderManager {
     }
 
     pub fn set_live_dnd(&self, dnd: bool) {
-        self.live_dnd.store(dnd, Ordering::Relaxed);
+        self.live_dnd.store(dnd, Ordering::SeqCst);
         self.emit_event("live:dnd_updated", &dnd);
+        if !dnd && self.is_recording() && !self.live_asr_active.swap(true, Ordering::SeqCst) {
+            let tap_opt = self.active_pcm_tap.lock().ok().and_then(|g| g.clone());
+            if let Some(pcm_tap) = tap_opt {
+                let (models_dir, voices_dir, preset, language, owner_name, voice_threshold, mic_dedupe) = {
+                    let s = self.settings.read().unwrap();
+                    (
+                        s.models_dir(&self.paths),
+                        s.voices_dir(&self.paths),
+                        s.asr.preset.clone(),
+                        s.asr.language.clone(),
+                        s.asr.owner_name.clone(),
+                        s.asr.voice_threshold,
+                        s.asr.mic_dedupe,
+                    )
+                };
+                self.spawn_live_asr(
+                    pcm_tap,
+                    models_dir,
+                    voices_dir,
+                    preset,
+                    language,
+                    owner_name,
+                    voice_threshold,
+                    mic_dedupe,
+                );
+            } else {
+                self.live_asr_active.store(false, Ordering::SeqCst);
+            }
+        }
+        self.wake_rec_threads();
     }
 
     pub fn live_yolo(&self) -> bool {
         self.live_yolo.load(Ordering::Relaxed)
+    }
+
+    /// Уведомить активную живую сессию о переключении режима прав (`readonly` / `confirm` / `auto`).
+    pub fn notify_autonomy_changed(&self, new_autonomy: &str) {
+        let has_live_chat = self
+            .live_chat_mem
+            .lock()
+            .map(|g| !g.is_empty())
+            .unwrap_or(false)
+            || self.is_recording();
+        if !has_live_chat {
+            return;
+        }
+        let (note_for_agent, note_for_chat) = match new_autonomy.trim().to_ascii_lowercase().as_str() {
+            "auto" => (
+                "Пользователь переключил права ассистента на «Авто» (чтение, создание и редактирование файлов, запуск команд и MCP разрешены; прежние ограничения «только чтение» сняты).",
+                "Права ассистента переключены на «Авто»: редактирование файлов и команды разрешены.",
+            ),
+            "confirm" => (
+                "Пользователь переключил права ассистента на «С подтверждением» (чтение свободно, для изменений файлов и команд вызывай инструмент — Meet покажет карточку подтверждения; прежние ограничения «только чтение» сняты).",
+                "Права ассистента переключены на «С подтверждением»: изменения файлов и команды пойдут через карточку подтверждения.",
+            ),
+            _ => (
+                "Пользователь переключил права ассистента на «Только чтение» (файлы не менять, команды не запускать).",
+                "Права ассистента переключены на «Только чтение».",
+            ),
+        };
+        if let Ok(mut notes) = self.live_notes.lock() {
+            notes.push(note_for_agent.to_string());
+        }
+        self.push_live_system_note(note_for_chat);
     }
 
     /// Включить или выключить сессионный режим YOLO (действует только до конца текущей встречи,
@@ -724,6 +836,7 @@ impl RecorderManager {
     pub fn set_live_auto_slides(&self, on: bool) -> bool {
         self.live_auto_slides.store(on, Ordering::SeqCst);
         self.emit_event("live:auto_slides_updated", &on);
+        self.wake_rec_threads();
         on
     }
 
@@ -1450,7 +1563,8 @@ impl RecorderManager {
             Vec::new()
         };
 
-        let (user_entry, assistant_entries) = run_participant_turn(
+        let mut user_emitted_early = false;
+        let (_user_entry, assistant_entries) = run_participant_turn_with_user_cb(
             folder.as_deref(),
             &mem_history,
             earlier_lines,
@@ -1463,6 +1577,15 @@ impl RecorderManager {
             &owner_name,
             &kb_exclude,
             input,
+            |u| {
+                user_emitted_early = true;
+                if folder.is_none() {
+                    if let Ok(mut mem) = self.live_chat_mem.lock() {
+                        mem.push(u.clone());
+                    }
+                }
+                self.emit_event("live:user_message", u);
+            },
             |ev| match ev {
                 AssistantStreamEvent::TextDelta { delta } => {
                     self.emit_event("live:chat_chunk", &serde_json::json!({ "delta": delta }));
@@ -1513,8 +1636,10 @@ impl RecorderManager {
 
         if folder.is_none() {
             if let Ok(mut mem) = self.live_chat_mem.lock() {
-                if let Some(u) = user_entry {
-                    mem.push(u);
+                if !user_emitted_early {
+                    if let Some(u) = _user_entry {
+                        mem.push(u);
+                    }
                 }
                 for a in &assistant_entries {
                     mem.push(a.clone());
@@ -1664,16 +1789,25 @@ impl RecorderManager {
             }
             g.clear();
         }
-        self.spawn_live_asr(
-            pcm_tap,
-            models_dir,
-            voices_dir,
-            preset,
-            language,
-            owner_name,
-            voice_threshold,
-            mic_dedupe,
-        );
+        if let Ok(mut slot) = self.active_pcm_tap.lock() {
+            *slot = Some(Arc::clone(&pcm_tap));
+        }
+        if with_assistant {
+            self.live_asr_active.store(true, Ordering::SeqCst);
+            self.spawn_live_asr(
+                pcm_tap,
+                models_dir,
+                voices_dir,
+                preset,
+                language,
+                owner_name,
+                voice_threshold,
+                mic_dedupe,
+            );
+        } else {
+            self.live_asr_active.store(false, Ordering::SeqCst);
+            info!("Запись запущена без ассистента: живая расшифровка отключена для экономии батареи");
+        }
 
         self.emit_event("live:dnd_updated", &dnd);
         self.emit_event("live:yolo_updated", &false);
@@ -1681,6 +1815,7 @@ impl RecorderManager {
         self.emit_event("live:briefing_updated", &Vec::<SpeakerBriefing>::new());
         self.emit_event("recording:state", &snap);
         self.emit_event("live:reset", &true);
+        self.wake_rec_threads();
         self.sync_tray();
         Ok(snap)
     }
@@ -1999,18 +2134,23 @@ impl RecorderManager {
     }
 
     pub fn stop_recording(&self, discard: bool) -> Result<FinishedRecording, String> {
-        self.stop_recording_inner(discard, false)
+        self.stop_recording_inner(discard, false, false)
     }
 
     fn stop_recording_inner(
         &self,
         discard: bool,
         skip_auto_transcribe: bool,
+        from_watcher: bool,
     ) -> Result<FinishedRecording, String> {
         if let Ok(mut slot) = self.live_stop.lock() {
             if let Some(flag) = slot.take() {
                 flag.store(true, Ordering::SeqCst);
             }
+        }
+        self.live_asr_active.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.active_pcm_tap.lock() {
+            *slot = None;
         }
         let session = {
             let mut guard = self
@@ -2023,6 +2163,15 @@ impl RecorderManager {
         };
 
         let finished = session.stop(discard).map_err(|e| e.to_string())?;
+        if !from_watcher {
+            if let Ok(g) = self.watcher.lock() {
+                if let Some(ref w) = *g {
+                    w.notify_manual_stop();
+                }
+            }
+            let ws = self.watcher_snapshot();
+            self.emit_event("watcher:state", &ws);
+        }
         if !finished.discarded {
             let agenda = self.live_agenda();
             if !agenda.is_empty() {
@@ -2045,6 +2194,7 @@ impl RecorderManager {
         self.emit_event("live:yolo_updated", &false);
         self.emit_event("live:agenda_updated", &Vec::<AgendaItem>::new());
         self.emit_event("recording:state", &RecordingSnapshot::default());
+        self.wake_rec_threads();
         self.sync_tray();
 
         if !finished.discarded {
@@ -2097,17 +2247,29 @@ impl RecorderManager {
         }
     }
 
+    /// Отправлять `recording:levels` (~5 Гц) только реально видимым и не свёрнутым окнам,
+    /// чтобы скрытые `main` и `tray-panel` не будили WebKit во время звонка.
+    fn emit_levels_to_visible(&self, payload: &RecordingSnapshot) {
+        let app = self.app.lock().ok().and_then(|g| g.clone());
+        let Some(app) = app else {
+            return;
+        };
+        for (label, win) in app.webview_windows() {
+            let visible = win.is_visible().unwrap_or(false);
+            let minimized = win.is_minimized().unwrap_or(false);
+            if visible && !minimized {
+                let _ = app.emit_to(&label, "recording:levels", payload);
+            }
+        }
+    }
+
     fn send_notification(&self, title: &str, body: &str) {
         let app = self.app.lock().ok().and_then(|g| g.clone());
         let Some(app) = app else {
             return;
         };
-        let title = title.to_string();
-        let body = body.to_string();
-        thread::spawn(move || {
-            use tauri_plugin_notification::NotificationExt;
-            let _ = app.notification().builder().title(title).body(body).show();
-        });
+        let recording = self.is_recording();
+        crate::windows::show_protected_toast(&app, title, body, recording, 5000);
     }
 
     fn update_tray_elapsed(&self, elapsed_s: Option<u64>) {

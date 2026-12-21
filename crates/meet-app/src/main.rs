@@ -145,7 +145,7 @@ fn main() {
         }))
         .plugin(
             tauri_plugin_window_state::Builder::new()
-                .with_denylist(&[windows::HUD_LABEL, windows::TRAY_LABEL])
+                .with_denylist(&[windows::HUD_LABEL, windows::TRAY_LABEL, windows::TOAST_LABEL])
                 .with_state_flags(
                     tauri_plugin_window_state::StateFlags::all()
                         - tauri_plugin_window_state::StateFlags::VISIBLE,
@@ -271,6 +271,12 @@ fn main() {
             commands::open_live_hud,
             commands::close_live_hud,
             commands::set_hud_mode,
+            commands::get_hud_mode,
+            commands::get_hud_protected,
+            commands::set_hud_protected,
+            commands::get_hud_screen_info,
+            commands::get_toast_payload,
+            commands::hide_protected_toast,
             commands::set_hud_pinned,
             commands::get_hud_pinned,
             commands::toggle_hud_maximize,

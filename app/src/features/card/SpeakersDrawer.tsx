@@ -232,32 +232,6 @@ export function SpeakersDrawer({
                     </div>
                   </div>
                   <div className="flex shrink-0 items-center gap-1 pt-0.5">
-                    <Tooltip>
-                      <TooltipTrigger asChild>
-                        <button
-                          type="button"
-                          aria-label={
-                            isFiltered
-                              ? `Снять фильтр по «${spk.name}»`
-                              : `Показать только реплики «${spk.name}»`
-                          }
-                          onClick={() => {
-                            setSpeakerFilter(isFiltered ? null : spk.name);
-                            setCardTab("transcript");
-                          }}
-                          className={`flex h-6 w-6 items-center justify-center rounded-md transition-colors ${
-                            isFiltered
-                              ? "bg-accent/15 text-accent"
-                              : "text-muted hover:bg-surface-secondary hover:text-foreground"
-                          }`}
-                        >
-                          <Filter className="h-3 w-3" />
-                        </button>
-                      </TooltipTrigger>
-                      <TooltipContent side="left">
-                        {isFiltered ? "Снять фильтр реплик" : "Показать только реплики спикера"}
-                      </TooltipContent>
-                    </Tooltip>
                     <span className="font-mono text-[11px] tabular-nums text-muted">
                       {spk.share_pct}%
                     </span>
@@ -315,6 +289,28 @@ export function SpeakersDrawer({
                     </p>
                   </div>
                 )}
+
+                <div className="mt-2.5 flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant={isFiltered ? "default" : "secondary"}
+                    aria-label={
+                      isFiltered
+                        ? `Снять фильтр по «${spk.name}»`
+                        : `Показать только реплики «${spk.name}»`
+                    }
+                    onClick={() => {
+                      setSpeakerFilter(isFiltered ? null : spk.name);
+                      setCardTab("transcript");
+                    }}
+                    className="h-7 flex-1 gap-1.5 rounded-lg text-[11px]"
+                  >
+                    <Filter className="h-3 w-3" />
+                    {isFiltered
+                      ? `Снять фильтр (${spk.segment_count})`
+                      : `Показать реплики (${spk.segment_count})`}
+                  </Button>
+                </div>
 
                 {/* Подсказки похожих голосов из базы (в 1 клик) */}
                 {suggestions.length > 0 && !isEditing && (

@@ -485,7 +485,7 @@ func watchDevices() -> Never {
 final class MicUsersWatch {
     private let queue = DispatchQueue(label: "meet-audiotap.mic-users")
     private let system = AudioObjectID(kAudioObjectSystemObject)
-    private let recheckEvery = 3.0
+    private let recheckEvery = 15.0
     /// Процессы CoreAudio и их подписки на IsRunning.
     private var processListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
     private var timer: DispatchSourceTimer?
@@ -498,7 +498,7 @@ final class MicUsersWatch {
             self.followProcesses()
             self.report()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now() + self.recheckEvery, repeating: self.recheckEvery)
+            timer.schedule(deadline: .now() + self.recheckEvery, repeating: self.recheckEvery, leeway: .seconds(2))
             timer.setEventHandler { [weak self] in self?.report() }
             timer.resume()
             self.timer = timer

@@ -9,7 +9,11 @@ const mockApi = vi.hoisted(() => ({
   getSettings: vi.fn(),
   getHudPinned: vi.fn(),
   setHudPinned: vi.fn(),
+  getHudMode: vi.fn(),
   setHudMode: vi.fn(),
+  getHudProtected: vi.fn(),
+  setHudProtected: vi.fn(),
+  getHudScreenInfo: vi.fn(),
   toggleHudMaximize: vi.fn(),
   closeLiveHud: vi.fn(),
   showMainWindow: vi.fn(),
@@ -62,7 +66,27 @@ describe("LiveHud E2E interactions", () => {
       ui: { theme: "light", aurora: "crimson", motion: true },
       assist: { profile: "work", autonomy: "confirm", frequency: "normal", kb_map: true, kb_exclude: [] },
     });
+    const storage = new Map<string, string>();
+    Object.defineProperty(window, "localStorage", {
+      writable: true,
+      value: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => void storage.set(k, String(v)),
+        removeItem: (k: string) => void storage.delete(k),
+        clear: () => storage.clear(),
+      },
+    });
     mockApi.getHudPinned.mockResolvedValue(true);
+    mockApi.getHudMode.mockResolvedValue("wide");
+    mockApi.setHudMode.mockResolvedValue(undefined);
+    mockApi.getHudProtected.mockResolvedValue(true);
+    mockApi.setHudProtected.mockImplementation(async (on: boolean) => on);
+    mockApi.getHudScreenInfo.mockResolvedValue({
+      monitor_count: 2,
+      single_monitor: false,
+      work_width: 1920,
+      work_height: 1080,
+    });
     mockApi.getRecordingStatus.mockResolvedValue({
       active: true,
       temporary: false,
@@ -124,12 +148,21 @@ describe("LiveHud E2E interactions", () => {
     });
   });
 
-  it("shows harness skills on '/', renders pinned message with buttons & reactions, and structured summary", async () => {
+  it("opens in wide mode by default, shows combined summary in chat, and renders optimistic user message", async () => {
+    let resolveAsk!: (v: unknown) => void;
+    mockApi.askLiveAssistant.mockImplementation(
+      () => new Promise((r) => { resolveAsk = r; }),
+    );
+
     render(
       <TooltipProvider>
         <LiveHud />
       </TooltipProvider>,
     );
+
+    // 0. Раскрытая расшифровка видна по умолчанию (wide-режим)
+    expect(await screen.findByText("Живая расшифровка")).toBeInTheDocument();
+    expect(screen.getByText("Проверь SMDEV-123 по ClickHouse")).toBeInTheDocument();
 
     // 1. Закреплённое проактивное сообщение и его кнопки
     expect(await screen.findByText("Вопрос к вам")).toBeInTheDocument();
@@ -155,14 +188,46 @@ describe("LiveHud E2E interactions", () => {
     fireEvent.click(screen.getByRole("button", { name: "Не отвлекать" }));
     expect(mockApi.setLiveDnd).toHaveBeenCalledWith(true);
 
-    // 5. Структурированная вкладка «Сводка»
-    fireEvent.click(screen.getByRole("button", { name: "Сводка" }));
-    expect(await screen.findByText("Производительность ClickHouse")).toBeInTheDocument();
+    // 5. Объединённая сводка прямо во вкладке «Чат» (отдельной вкладки «Сводка» больше нет)
+    expect(await screen.findAllByText("Производительность ClickHouse")).not.toHaveLength(0);
     expect(screen.getByText("Агрегации на стенде тормозят")).toBeInTheDocument();
-    expect(screen.getByText("Илья, пятница")).toBeInTheDocument();
+    expect(screen.getAllByText("Илья").length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByText("пятница")).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "Обновить" }));
     await waitFor(() => expect(mockApi.refreshLiveSummary).toHaveBeenCalledTimes(1));
-    expect(await screen.findByText("Обновлённая тема")).toBeInTheDocument();
+    expect(await screen.findAllByText("Обновлённая тема")).not.toHaveLength(0);
+
+    // 6. Непрозрачная поверхность HUD (без стеклянной прозрачности, Issue #18)
+    expect(document.querySelector(".meet-hud-surface")).toBeTruthy();
+    expect(document.querySelector(".meet-glass-panel")).toBeNull();
+
+    // 7. Переключение защиты экрана (Скрыт -> Виден)
+    const protBtn = screen.getByRole("button", { name: "Скрыт от демонстрации экрана" });
+    expect(protBtn).toHaveTextContent("Скрыт");
+    fireEvent.click(protBtn);
+    await waitFor(() => expect(mockApi.setHudProtected).toHaveBeenCalledWith(false));
+    expect(await screen.findByRole("button", { name: "Виден на демонстрации экрана" })).toHaveTextContent("Виден");
+
+    // 8. Переключение в компактный режим
+    fireEvent.click(screen.getByRole("button", { name: "Компактный режим HUD" }));
+    expect(localStorage.getItem("meet.hud.mode")).toBe("compact");
+    expect(mockApi.setHudMode).toHaveBeenCalledWith("compact");
+
+    // 9. Переключение в режим двух колонок и обратно запоминается (Issue #10)
+    fireEvent.click(screen.getByRole("button", { name: "Две колонки (расшифровка и чат)" }));
+    expect(localStorage.getItem("meet.hud.mode")).toBe("wide");
+    expect(mockApi.setHudMode).toHaveBeenCalledWith("wide");
+
+    fireEvent.click(screen.getByRole("button", { name: "Две колонки (расшифровка и чат)" }));
+    expect(localStorage.getItem("meet.hud.mode")).toBe("chat");
+    expect(mockApi.setHudMode).toHaveBeenCalledWith("chat");
+
+    // 7. Сообщение пользователя появляется мгновенно до ответа ИИ (Issue #11)
+    fireEvent.change(textarea, { target: { value: "Проверь статус релиза" } });
+    fireEvent.keyDown(textarea, { key: "Enter" });
+    expect(await screen.findByText("Проверь статус релиза")).toBeInTheDocument();
+    resolveAsk({ id: "m3", kind: "assistant", text: "Ок" });
+    await waitFor(() => expect(mockApi.askLiveAssistant).toHaveBeenCalledTimes(1));
   });
 });

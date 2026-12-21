@@ -17,6 +17,106 @@ const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
 const CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_MAX_RETRIES: u32 = 2;
+const AGY_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
+
+static AGY_AUTH_FAILED_AT: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn mark_agy_auth_failed() {
+    let cell = AGY_AUTH_FAILED_AT.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = cell.lock() {
+        *g = Some(Instant::now());
+    }
+}
+
+fn clear_agy_auth_failed() {
+    if let Some(cell) = AGY_AUTH_FAILED_AT.get() {
+        if let Ok(mut g) = cell.lock() {
+            *g = None;
+        }
+    }
+}
+
+fn is_agy_auth_on_cooldown() -> bool {
+    let Some(cell) = AGY_AUTH_FAILED_AT.get() else {
+        return false;
+    };
+    cell.lock()
+        .ok()
+        .and_then(|g| *g)
+        .is_some_and(|ts| ts.elapsed() < AGY_AUTH_COOLDOWN)
+}
+
+/// Запретить дочерним CLI-процессам (`agy`) открывать вкладку системного браузера с OAuth.
+fn suppress_cli_browser(cmd: &mut Command) {
+    cmd.env("NO_BROWSER", "1");
+    #[cfg(unix)]
+    cmd.env("BROWSER", "/usr/bin/false");
+    #[cfg(windows)]
+    cmd.env("BROWSER", "NUL");
+}
+
+/// Выбрать `configId` и значение режима исполнения `agy acp` из ответа `session/new`
+/// под выбранный режим автономии Meet.
+fn resolve_agy_acp_mode(
+    new_resp: &serde_json::Value,
+    autonomy: crate::consent::AutonomyMode,
+) -> Option<(String, String)> {
+    let mode_cfg = new_resp
+        .pointer("/result/configOptions")
+        .and_then(|v| v.as_array())
+        .and_then(|opts| {
+            opts.iter().find(|opt| {
+                opt.get("category").and_then(|c| c.as_str()) == Some("mode")
+                    || opt.get("id").and_then(|i| i.as_str()) == Some("mode")
+            })
+        });
+    let cfg_id = mode_cfg
+        .and_then(|opt| opt.get("id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("mode")
+        .to_string();
+
+    let mut available: Vec<String> = mode_cfg
+        .and_then(|opt| opt.get("options"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("value").and_then(|s| s.as_str()))
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if available.is_empty() {
+        available = new_resp
+            .pointer("/result/modes/availableModes")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| item.get("id").and_then(|s| s.as_str()))
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+    }
+
+    if available.is_empty() {
+        return None;
+    }
+
+    let preferred: &[&str] = match autonomy {
+        crate::consent::AutonomyMode::Yolo | crate::consent::AutonomyMode::Auto => {
+            &["auto", "accept-edits", "default"]
+        }
+        crate::consent::AutonomyMode::Confirm => &["default"],
+        crate::consent::AutonomyMode::Readonly => &["plan", "default"],
+    };
+
+    let target = preferred
+        .iter()
+        .find_map(|cand| available.iter().find(|a| a.eq_ignore_ascii_case(cand)))?;
+    Some((cfg_id, target.clone()))
+}
 
 /// Проверить, является ли ошибка провайдера ошибкой авторизации/входа.
 /// Используется, чтобы НИКОГДА не спамить интерактивным OAuth-браузером и
@@ -615,14 +715,15 @@ pub fn list_provider_models(cfg: &LlmConfig, provider_override: Option<&str>) ->
 
     match prov.as_str() {
         "agy" => {
+            if is_agy_auth_on_cooldown() {
+                return Vec::new();
+            }
             let Some(bin) = find_binary("agy") else {
                 return Vec::new();
             };
             let mut cmd = command_for_cli_binary(&bin);
             apply_proxy_env(&mut cmd, cfg);
-            cmd.env("NO_BROWSER", "1");
-            #[cfg(unix)]
-            cmd.env("BROWSER", "/usr/bin/false");
+            suppress_cli_browser(&mut cmd);
             cmd.arg("models");
             let Ok(stdout) = run_cli_with_timeout("agy", cmd, None, CLI_MODELS_TIMEOUT) else {
                 return Vec::new();
@@ -911,6 +1012,7 @@ fn probe_agy_acp_handshake(
         "--include-default-customizations=false",
     ]);
     apply_proxy_env(&mut cmd, cfg);
+    suppress_cli_browser(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -975,6 +1077,7 @@ fn probe_agy_acp_handshake(
                                 .and_then(|m| m.as_str())
                                 .unwrap_or("Ошибка протокола agy acp");
                             if code == -32000 && msg.contains("Authentication") {
+                                mark_agy_auth_failed();
                                 return Err(LlmError::Exec {
                                     provider: "agy".into(),
                                     message: "Требуется авторизация в Antigravity CLI (выполните `agy acp --login` в терминале)."
@@ -1568,9 +1671,13 @@ where
     FC: FnMut(ConsentPrompt) -> bool,
 {
     let mut cmd = command_for_cli_binary(bin);
+    let autonomy_mode = crate::consent::AutonomyMode::parse(&req.autonomy);
     let session_cwd: PathBuf = if req.allow_mcp {
         // не передаём `--include-default-customizations=false`!
         cmd.args(["acp", "--disable-telemetry"]);
+        if autonomy_mode == crate::consent::AutonomyMode::Yolo {
+            cmd.arg("--dangerously-skip-permissions");
+        }
         for dir in &req.add_dirs {
             if dir.is_dir() {
                 cmd.args(["--add-dir", &dir.to_string_lossy()]);
@@ -1598,8 +1705,8 @@ where
         clean_dir
     };
     let session_cwd_str = session_cwd.to_string_lossy().into_owned();
-    let autonomy_mode = crate::consent::AutonomyMode::parse(&req.autonomy);
     apply_proxy_env(&mut cmd, cfg);
+    suppress_cli_browser(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1683,89 +1790,85 @@ where
                                 let raw_params_str = params
                                     .map(|p| p.to_string().to_lowercase())
                                     .unwrap_or_default();
-                                let touches_excluded = req.kb_exclude.iter().any(|ex| {
-                                    let norm = ex.trim().to_lowercase();
-                                    !norm.is_empty() && raw_params_str.contains(&norm)
-                                });
                                 let tc = params.and_then(|p| p.get("toolCall"));
                                 let kind = tc
                                     .and_then(|t| t.get("kind"))
                                     .and_then(|k| k.as_str())
                                     .unwrap_or("")
                                     .to_lowercase();
-                                let is_write_or_exec = matches!(
-                                    kind.as_str(),
-                                    "execute" | "edit" | "delete" | "write"
-                                );
-                                let is_delete = kind == "delete";
-                                let permitted = if touches_excluded {
-                                    false
+                                let title = tc
+                                    .and_then(|t| t.get("title"))
+                                    .and_then(|s| s.as_str())
+                                    .unwrap_or("Действие инструмента")
+                                    .to_string();
+                                let detail = tc
+                                    .and_then(|t| t.get("rawInput"))
+                                    .map(summarize_json_input)
+                                    .unwrap_or_default();
+                                let tool_label = if kind.is_empty() || kind == "other" {
+                                    title.clone()
                                 } else {
-                                    match autonomy_mode {
-                                        crate::consent::AutonomyMode::Yolo => true,
-                                        crate::consent::AutonomyMode::Auto => {
-                                            if !is_delete {
-                                                true
-                                            } else {
-                                                let title = tc
-                                                    .and_then(|t| t.get("title"))
-                                                    .and_then(|s| s.as_str())
-                                                    .unwrap_or("Удаление")
-                                                    .to_string();
-                                                let detail = tc
-                                                    .and_then(|t| t.get("rawInput"))
-                                                    .map(summarize_json_input)
-                                                    .unwrap_or_default();
-                                                consent_cb(ConsentPrompt {
-                                                    id: uuid::Uuid::new_v4().to_string(),
-                                                    tool: if kind.is_empty() { "delete".into() } else { kind.clone() },
-                                                    target: title,
-                                                    detail,
-                                                })
-                                            }
-                                        }
-                                        crate::consent::AutonomyMode::Confirm => {
-                                            if !is_write_or_exec {
-                                                true
-                                            } else {
-                                                let title = tc
-                                                    .and_then(|t| t.get("title"))
-                                                    .and_then(|s| s.as_str())
-                                                    .unwrap_or("Действие инструмента")
-                                                    .to_string();
-                                                let detail = tc
-                                                    .and_then(|t| t.get("rawInput"))
-                                                    .map(summarize_json_input)
-                                                    .unwrap_or_default();
-                                                consent_cb(ConsentPrompt {
-                                                    id: uuid::Uuid::new_v4().to_string(),
-                                                    tool: if kind.is_empty() { "action".into() } else { kind.clone() },
-                                                    target: title,
-                                                    detail,
-                                                })
-                                            }
-                                        }
-                                        crate::consent::AutonomyMode::Readonly => !is_write_or_exec,
-                                    }
+                                    format!("{kind} {title}")
                                 };
+                                let permitted = decide_tool_consent(
+                                    autonomy_mode,
+                                    &req.kb_exclude,
+                                    &tool_label,
+                                    &title,
+                                    &detail,
+                                    &raw_params_str,
+                                    consent_cb,
+                                );
                                 if permitted {
                                     params
                                         .and_then(|p| p.get("options"))
                                         .and_then(|o| o.as_array())
                                         .and_then(|arr| {
-                                            arr.iter().find_map(|opt| {
-                                                let okind = opt
-                                                    .get("kind")
-                                                    .and_then(|v| v.as_str())
-                                                    .unwrap_or("");
-                                                if okind == "allow_once" || okind == "allow_always" {
-                                                    opt.get("optionId")
+                                            arr.iter()
+                                                .find_map(|opt| {
+                                                    let okind = opt
+                                                        .get("kind")
                                                         .and_then(|v| v.as_str())
-                                                        .map(String::from)
-                                                } else {
-                                                    None
-                                                }
-                                            })
+                                                        .unwrap_or("");
+                                                    if okind == "allow_once"
+                                                        || okind == "allow_always"
+                                                    {
+                                                        opt.get("optionId")
+                                                            .and_then(|v| v.as_str())
+                                                            .map(String::from)
+                                                    } else {
+                                                        None
+                                                    }
+                                                })
+                                                .or_else(|| {
+                                                    arr.iter().find_map(|opt| {
+                                                        let okind = opt
+                                                            .get("kind")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("")
+                                                            .to_ascii_lowercase();
+                                                        let opt_id = opt
+                                                            .get("optionId")
+                                                            .and_then(|v| v.as_str())
+                                                            .unwrap_or("");
+                                                        let opt_low = opt_id.to_ascii_lowercase();
+                                                        let is_reject = okind.contains("reject")
+                                                            || okind.contains("deny")
+                                                            || okind.contains("cancel")
+                                                            || opt_low.contains("reject")
+                                                            || opt_low.contains("deny")
+                                                            || opt_low.contains("cancel");
+                                                        if !is_reject
+                                                            && (okind.starts_with("allow")
+                                                                || opt_low.contains("allow"))
+                                                            && !opt_id.is_empty()
+                                                        {
+                                                            Some(opt_id.to_string())
+                                                        } else {
+                                                            None
+                                                        }
+                                                    })
+                                                })
                                         })
                                 } else {
                                     None
@@ -1873,6 +1976,7 @@ where
                                 .and_then(|m| m.as_str())
                                 .unwrap_or("Ошибка протокола agy acp");
                             if code == -32000 && msg.contains("Authentication") {
+                                mark_agy_auth_failed();
                                 return Err(LlmError::Exec {
                                     provider: "agy".into(),
                                     message: "Требуется авторизация в Antigravity CLI (выполните `agy acp --login` в терминале или выберите другой ИИ-провайдер в настройках)."
@@ -2029,6 +2133,28 @@ where
         }
     }
 
+    // 4.5. Синхронизация режима исполнения агента (`plan` / `default` / `auto`) с правами Meet
+    if req.allow_mcp {
+        if let Some((mode_cfg_id, target_mode)) = resolve_agy_acp_mode(&new_resp, autonomy_mode) {
+            send_acp_rpc(
+                &mut stdin,
+                &serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 41,
+                    "method": "session/set_config_option",
+                    "params": {
+                        "sessionId": session_id,
+                        "configId": mode_cfg_id,
+                        "value": target_mode
+                    }
+                }),
+            )?;
+            if let Err(err) = recv_until_id(41, &mut stdin, &mut dummy, on_event, on_consent) {
+                warn!(mode = %target_mode, error = %err, "agy acp отклонил переключение режима");
+            }
+        }
+    }
+
     // 5. Основной промпт со стримингом чанков
     let mut full_text = String::new();
     send_acp_rpc(
@@ -2063,6 +2189,7 @@ where
             message: format!("Antigravity CLI вернул ошибку: {err_msg}"),
         });
     }
+    clear_agy_auth_failed();
     Ok(full_text)
 }
 
@@ -2176,9 +2303,7 @@ fn run_agy_stream_json(
     let mut cmd = command_for_cli_binary(bin);
     apply_proxy_env(&mut cmd, cfg);
     // Не даём неинтерактивному дочернему процессу самовольно открывать системный браузер
-    cmd.env("NO_BROWSER", "1");
-    #[cfg(unix)]
-    cmd.env("BROWSER", "/usr/bin/false");
+    suppress_cli_browser(&mut cmd);
     cmd.args([
         "--input-format",
         "stream-json",
@@ -2220,8 +2345,17 @@ fn run_agy_stream_json(
         "{}\n",
         serde_json::to_string(&payload).map_err(|e| LlmError::InvalidJson(e.to_string()))?
     );
-    let raw_out = run_cli_with_stdin("agy", cmd, &stdin_line)?;
-    parse_agy_stream_json(&raw_out)
+    let res = run_cli_with_stdin("agy", cmd, &stdin_line)
+        .and_then(|raw_out| parse_agy_stream_json(&raw_out));
+    match &res {
+        Ok(_) => clear_agy_auth_failed(),
+        Err(err) => {
+            if is_auth_error(&err.to_string()) {
+                mark_agy_auth_failed();
+            }
+        }
+    }
+    res
 }
 
 fn parse_agy_stream_json(raw: &str) -> Result<String, LlmError> {
@@ -2519,7 +2653,13 @@ fn build_claude_command(
                 cmd.arg("--dangerously-skip-permissions");
             }
             crate::consent::AutonomyMode::Auto => {
-                cmd.args(["--permission-mode", "acceptEdits"]);
+                if interactive_consent {
+                    cmd.args(["--permission-mode", "acceptEdits"]);
+                } else {
+                    // Фолбэк для старого claude без --permission-prompt-tool stdio:
+                    // иначе Bash и MCP блокируются в acceptEdits.
+                    cmd.arg("--dangerously-skip-permissions");
+                }
             }
             crate::consent::AutonomyMode::Readonly => {
                 cmd.args([
@@ -3120,6 +3260,11 @@ where
     let mut cmd = command_for_cli_binary(bin);
     apply_proxy_env(&mut cmd, cfg);
     cmd.arg("app-server");
+    for dir in &req.add_dirs {
+        if dir.is_dir() {
+            cmd.args(["--add-dir", &dir.to_string_lossy()]);
+        }
+    }
     if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
         cmd.current_dir(cwd);
     }
@@ -3424,8 +3569,20 @@ where
     if let Some(cwd) = req.cwd.as_ref().filter(|d| d.is_dir()) {
         thread_params.insert("cwd".into(), serde_json::json!(cwd.to_string_lossy()));
     }
-    thread_params.insert("approvalPolicy".into(), serde_json::json!("on-request"));
-    thread_params.insert("sandbox".into(), serde_json::json!("workspace-write"));
+    match autonomy {
+        crate::consent::AutonomyMode::Yolo => {
+            thread_params.insert("approvalPolicy".into(), serde_json::json!("never"));
+            thread_params.insert("sandbox".into(), serde_json::json!("danger-full-access"));
+        }
+        crate::consent::AutonomyMode::Auto | crate::consent::AutonomyMode::Confirm => {
+            thread_params.insert("approvalPolicy".into(), serde_json::json!("on-request"));
+            thread_params.insert("sandbox".into(), serde_json::json!("workspace-write"));
+        }
+        crate::consent::AutonomyMode::Readonly => {
+            thread_params.insert("approvalPolicy".into(), serde_json::json!("never"));
+            thread_params.insert("sandbox".into(), serde_json::json!("read-only"));
+        }
+    }
 
     send_acp_rpc(
         &mut stdin,
@@ -4444,6 +4601,165 @@ HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
         ));
         assert!(!should_fallback_agy_acp_to_stream_json("failed to construct executor"));
         assert!(should_fallback_agy_acp_to_stream_json("Error: unknown command \"acp\" for \"agy\""));
+    }
+
+    #[test]
+    fn suppress_cli_browser_sets_no_browser_env() {
+        let mut cmd = Command::new("echo");
+        suppress_cli_browser(&mut cmd);
+        let envs: std::collections::HashMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| v.map(|val| (k.to_string_lossy().into_owned(), val.to_string_lossy().into_owned())))
+            .collect();
+        assert_eq!(envs.get("NO_BROWSER").map(String::as_str), Some("1"));
+        #[cfg(unix)]
+        assert_eq!(envs.get("BROWSER").map(String::as_str), Some("/usr/bin/false"));
+        #[cfg(windows)]
+        assert_eq!(envs.get("BROWSER").map(String::as_str), Some("NUL"));
+    }
+
+    #[test]
+    fn resolves_agy_acp_mode_per_autonomy() {
+        let new_resp = serde_json::json!({
+            "result": {
+                "configOptions": [
+                    {
+                        "id": "mode",
+                        "category": "mode",
+                        "options": [
+                            { "value": "default" },
+                            { "value": "accept-edits" },
+                            { "value": "auto" },
+                            { "value": "plan" }
+                        ]
+                    }
+                ]
+            }
+        });
+        assert_eq!(
+            resolve_agy_acp_mode(&new_resp, crate::consent::AutonomyMode::Auto),
+            Some(("mode".into(), "auto".into()))
+        );
+        assert_eq!(
+            resolve_agy_acp_mode(&new_resp, crate::consent::AutonomyMode::Yolo),
+            Some(("mode".into(), "auto".into()))
+        );
+        assert_eq!(
+            resolve_agy_acp_mode(&new_resp, crate::consent::AutonomyMode::Confirm),
+            Some(("mode".into(), "default".into()))
+        );
+        assert_eq!(
+            resolve_agy_acp_mode(&new_resp, crate::consent::AutonomyMode::Readonly),
+            Some(("mode".into(), "plan".into()))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mock_agy_acp_sets_mode_and_enforces_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("mock-agy");
+        std::fs::write(
+            &script,
+            r#"#!/usr/bin/env python3
+import sys, json, os
+assert os.environ.get("NO_BROWSER") == "1"
+saw_skip = "--dangerously-skip-permissions" in sys.argv
+saw_mode = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{"agentCapabilities":{"mcpCapabilities":{"http":False}}}}), flush=True)
+    elif m == "session/new":
+        print(json.dumps({
+            "jsonrpc":"2.0","id":mid,
+            "result":{
+                "sessionId":"s1",
+                "models":{"currentModelId":"m1","availableModels":[{"modelId":"m1"}]},
+                "configOptions":[{"id":"mode","category":"mode","options":[{"value":"default"},{"value":"auto"},{"value":"plan"}]}]
+            }
+        }), flush=True)
+    elif m == "session/set_config_option":
+        saw_mode = msg["params"]["value"]
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+    elif m == "session/prompt":
+        print(json.dumps({
+            "jsonrpc":"2.0","id":77,"method":"session/request_permission",
+            "params":{
+                "toolCall":{"kind":"write","title":"Edit file","rawInput":{"path":"note.md"}},
+                "options":[{"kind":"allow_once","optionId":"opt_allow"},{"kind":"reject_once","optionId":"opt_reject"}]
+            }
+        }), flush=True)
+        perm_resp = json.loads(sys.stdin.readline())
+        outcome = perm_resp["result"]["outcome"]["outcome"]
+        print(json.dumps({
+            "jsonrpc":"2.0","method":"session/update",
+            "params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"text":f"mode={saw_mode};skip={saw_skip};perm={outcome}"}}}
+        }), flush=True)
+        print(json.dumps({"jsonrpc":"2.0","id":mid,"result":{}}), flush=True)
+        break
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let cfg = LlmConfig {
+            provider: "agy".into(),
+            model: None,
+            effort: None,
+            openai_base_url: None,
+            openai_api_key: None,
+            proxy: Some("none".into()),
+        };
+
+        let out_auto = run_agy_acp(
+            &script,
+            &cfg,
+            &LlmRequest {
+                prompt: "Правь".into(),
+                allow_mcp: true,
+                autonomy: "auto".into(),
+                ..Default::default()
+            },
+            &mut |_| {},
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(out_auto, "mode=auto;skip=False;perm=selected");
+
+        let out_ro = run_agy_acp(
+            &script,
+            &cfg,
+            &LlmRequest {
+                prompt: "Правь".into(),
+                allow_mcp: true,
+                autonomy: "readonly".into(),
+                ..Default::default()
+            },
+            &mut |_| {},
+            &mut |_| true,
+        )
+        .unwrap();
+        assert_eq!(out_ro, "mode=plan;skip=False;perm=cancelled");
+
+        let out_yolo = run_agy_acp(
+            &script,
+            &cfg,
+            &LlmRequest {
+                prompt: "Правь".into(),
+                allow_mcp: true,
+                autonomy: "yolo".into(),
+                ..Default::default()
+            },
+            &mut |_| {},
+            &mut |_| false,
+        )
+        .unwrap();
+        assert_eq!(out_yolo, "mode=auto;skip=True;perm=selected");
     }
 
     #[test]
