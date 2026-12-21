@@ -67,7 +67,7 @@ const SECTIONS: {
     id: "general",
     title: "Общее",
     icon: Palette,
-    keywords: ["тема", "акцент", "палитра", "автозапуск", "папка", "записи", "модели", "анимации"],
+    keywords: ["тема", "акцент", "палитра", "автозапуск", "папка", "записи", "модели", "анимации", "трей", "индикатор", "таймер"],
   },
   {
     id: "audio",
@@ -458,6 +458,19 @@ export function SettingsView({
                   <Switch
                     checked={settings.ui.motion}
                     onCheckedChange={(v) => onPatch({ ui: { motion: v } })}
+                  />
+                </SettingRow>
+
+                <SettingRow
+                  label="Индикатор записи в трее"
+                  hint="Показывать красную иконку и таймер в строке меню во время записи"
+                  tip="Отключите, если делитесь всем экраном и не хотите показывать статус записи в верхней панели или трее. Управлять записью по-прежнему можно из меню трея и окна Meet."
+                >
+                  <Switch
+                    checked={settings.ui.tray_recording_indicator ?? true}
+                    onCheckedChange={(v) =>
+                      onPatch({ ui: { tray_recording_indicator: v } })
+                    }
                   />
                 </SettingRow>
 

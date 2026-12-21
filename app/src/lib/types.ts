@@ -211,6 +211,7 @@ export interface Settings {
     aurora: "blue" | "violet" | "green" | "red" | "amber";
     motion: boolean;
     autostart: boolean;
+    tray_recording_indicator?: boolean;
     terms_accepted: string | null;
     wizard_completed: boolean;
   };

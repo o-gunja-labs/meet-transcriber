@@ -2275,6 +2275,14 @@ impl RecorderManager {
     fn update_tray_elapsed(&self, elapsed_s: Option<u64>) {
         #[cfg(target_os = "macos")]
         {
+            let show_indicator = self
+                .settings
+                .read()
+                .map(|s| s.ui.tray_recording_indicator)
+                .unwrap_or(true);
+            if !show_indicator {
+                return;
+            }
             let app = self.app.lock().ok().and_then(|g| g.clone());
             let Some(app) = app else {
                 return;
@@ -2305,11 +2313,17 @@ impl RecorderManager {
         let snap = self.snapshot();
         let recording = snap.active;
         let temporary = snap.temporary;
-        let (auto_record, aurora) = self
+        let (auto_record, aurora, show_indicator) = self
             .settings
             .read()
-            .map(|s| (s.auto_record.enabled, s.ui.aurora.clone()))
-            .unwrap_or_else(|_| (true, "blue".into()));
+            .map(|s| {
+                (
+                    s.auto_record.enabled,
+                    s.ui.aurora.clone(),
+                    s.ui.tray_recording_indicator,
+                )
+            })
+            .unwrap_or_else(|_| (true, "blue".into(), true));
         let tip = if recording && temporary {
             "Meet — идёт временная запись"
         } else if recording {
@@ -2317,7 +2331,7 @@ impl RecorderManager {
         } else {
             "Meet — запись не идёт"
         };
-        let icon = if recording {
+        let icon = if recording && show_indicator {
             tauri::image::Image::from_bytes(include_bytes!("../icons/tray-recording-64.png"))
                 .ok()
                 .map(|img| img.to_owned())
@@ -2327,6 +2341,13 @@ impl RecorderManager {
         // Строго через `run_on_main_thread` (асинхронно, без deadlock): на macOS 26+
         // любое обращение к `NSSceneStatusItem` / `NSStatusBar` с фонового потока
         // роняет процесс с SIGTRAP (`threading violation: expected the main thread`).
+        #[cfg(target_os = "macos")]
+        let elapsed_title = if recording && show_indicator {
+            let sec = snap.elapsed_s.floor().max(0.0) as u64;
+            Some(format!("{:02}:{:02}", sec / 60, sec % 60))
+        } else {
+            None
+        };
         let handle = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(tray) = handle.tray_by_id("main-tray") {
@@ -2338,8 +2359,8 @@ impl RecorderManager {
                     let _ = tray.set_menu(Some(menu));
                 }
                 #[cfg(target_os = "macos")]
-                if !recording {
-                    let _ = tray.set_title(None::<&str>);
+                {
+                    let _ = tray.set_title(elapsed_title.as_deref());
                 }
             }
         });

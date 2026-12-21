@@ -239,6 +239,7 @@ let settings: Settings = {
         : "blue",
     motion: devMotionParam === "off" ? false : true,
     autostart: true,
+    tray_recording_indicator: true,
     terms_accepted: "2026-12-01",
     wizard_completed: true,
   },

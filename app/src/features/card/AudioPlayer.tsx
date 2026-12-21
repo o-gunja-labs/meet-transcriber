@@ -22,6 +22,7 @@ import {
   Volume1,
   Volume2,
   VolumeX,
+  Wand2,
 } from "lucide-react";
 import { formatDuration } from "../../lib/format";
 import { audioUrl } from "../../lib/ipc";
@@ -145,6 +146,8 @@ export function AudioPlayer({
 }: Props) {
   const trackMode = useUiStore((s) => s.trackMode);
   const setTrackMode = useUiStore((s) => s.setTrackMode);
+  const playbackDenoise = useUiStore((s) => s.playbackDenoise);
+  const setPlaybackDenoise = useUiStore((s) => s.setPlaybackDenoise);
   const onlyImportant = useUiStore((s) => s.onlyImportant);
   const setOnlyImportant = useUiStore((s) => s.setOnlyImportant);
   const commandPaletteOpen = useUiStore((s) => s.commandPaletteOpen);
@@ -173,8 +176,15 @@ export function AudioPlayer({
         : trackMode;
 
   const src = useMemo(
-    () => audioUrl(mediaPort, mediaToken, recordingId, effectiveTrackMode),
-    [mediaPort, mediaToken, recordingId, effectiveTrackMode],
+    () =>
+      audioUrl(
+        mediaPort,
+        mediaToken,
+        recordingId,
+        effectiveTrackMode,
+        playbackDenoise,
+      ),
+    [mediaPort, mediaToken, recordingId, effectiveTrackMode, playbackDenoise],
   );
 
   // Сброс только при смене recordingId (не при refetch durationFallback!)
@@ -472,6 +482,18 @@ export function AudioPlayer({
     setTrackMode(mode);
   };
 
+  const handleDenoiseToggle = () => {
+    const el = audioRef.current;
+    if (!pendingRestoreRef.current) {
+      pendingRestoreRef.current = {
+        time: el && el.readyState >= 1 ? el.currentTime : playClock.getTime(),
+        resume: Boolean(el && !el.paused),
+      };
+    }
+    setTrackLoading(true);
+    setPlaybackDenoise(!playbackDenoise);
+  };
+
   const trackButtons: { id: TrackMode; label: string; available: boolean }[] = [
     { id: "both", label: "Обе", available: tracks.playback || (tracks.sys && tracks.mic) },
     { id: "sys", label: "Собеседники", available: tracks.sys || tracks.source },
@@ -747,6 +769,30 @@ export function AudioPlayer({
               <TooltipContent side="top">Воспроизводить только важные моменты</TooltipContent>
             </Tooltip>
           )}
+
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                aria-pressed={playbackDenoise}
+                aria-label="Шумоподавление при прослушивании"
+                onClick={handleDenoiseToggle}
+                className={`flex items-center gap-1.5 rounded-lg border px-2 py-1 text-[11.5px] font-medium transition-colors @[700px]:px-2.5 ${
+                  playbackDenoise
+                    ? "border-accent/40 bg-accent/12 text-accent"
+                    : "border-border/60 bg-surface-secondary/60 text-muted hover:text-foreground"
+                }`}
+              >
+                <Wand2 className="h-3 w-3 shrink-0" />
+                <span className="hidden @[700px]:inline">Шумодав</span>
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top" className="max-w-xs">
+              {playbackDenoise
+                ? "Шумоподавление GTCRN включено: запись очищена от фонового шума (нажмите, чтобы слушать оригинал)"
+                : "Шумоподавление выключено: звучит оригинал записи (нажмите, чтобы убрать шумы)"}
+            </TooltipContent>
+          </Tooltip>
 
           <Tooltip>
             <TooltipTrigger asChild>
