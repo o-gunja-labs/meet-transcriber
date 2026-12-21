@@ -413,6 +413,7 @@ pub fn show_protected_toast(
         let win = if let Some(existing) = app_handle.get_webview_window(TOAST_LABEL) {
             existing
         } else {
+            #[allow(unused_mut)]
             let mut builder = WebviewWindowBuilder::new(
                 &app_handle,
                 TOAST_LABEL,

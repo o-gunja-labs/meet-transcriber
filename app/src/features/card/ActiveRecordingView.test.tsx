@@ -264,7 +264,8 @@ describe("ActiveRecordingView", () => {
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(await screen.findByText("Кто отвечает за стенд?")).toBeInTheDocument();
 
+    expect(api.askLiveAssistant).toHaveBeenCalledTimes(1);
     resolveAsk(MOCK_CHAT[1]);
-    await waitFor(() => expect(api.askLiveAssistant).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.queryByText("Кто отвечает за стенд?")).not.toBeInTheDocument());
   });
 });

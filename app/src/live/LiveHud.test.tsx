@@ -1,9 +1,11 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "../components/ui/tooltip";
 import { LiveHud } from "./LiveHud";
+
+afterEach(cleanup);
 
 const mockApi = vi.hoisted(() => ({
   getSettings: vi.fn(),
@@ -224,10 +226,15 @@ describe("LiveHud E2E interactions", () => {
     expect(mockApi.setHudMode).toHaveBeenCalledWith("chat");
 
     // 7. Сообщение пользователя появляется мгновенно до ответа ИИ (Issue #11)
+    const chatCallsBefore = mockApi.getLiveChat.mock.calls.length;
     fireEvent.change(textarea, { target: { value: "Проверь статус релиза" } });
     fireEvent.keyDown(textarea, { key: "Enter" });
     expect(await screen.findByText("Проверь статус релиза")).toBeInTheDocument();
+    expect(mockApi.askLiveAssistant).toHaveBeenCalledTimes(1);
     resolveAsk({ id: "m3", kind: "assistant", text: "Ок" });
-    await waitFor(() => expect(mockApi.askLiveAssistant).toHaveBeenCalledTimes(1));
+    await waitFor(() => {
+      expect(mockApi.getLiveChat.mock.calls.length).toBeGreaterThan(chatCallsBefore);
+      expect(screen.queryByText("Проверь статус релиза")).not.toBeInTheDocument();
+    });
   });
 });
