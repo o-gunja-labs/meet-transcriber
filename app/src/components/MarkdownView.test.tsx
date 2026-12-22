@@ -33,4 +33,35 @@ describe("MarkdownView", () => {
     fireEvent.click(screen.getByText("1:01:05"));
     expect(onSeek).toHaveBeenCalledWith(3665);
   });
+
+  it("does not hang on partial headings, h5/h6, hashtags, or indented # during streaming", () => {
+    const cases = [
+      "#",
+      "##",
+      "### ",
+      "##### Пятый уровень",
+      "###### Шестой уровень",
+      "#123 хештег в начале строки",
+      "  ## Заголовок с отступом",
+      "####### Семь решёток",
+      "```ts\nconst x = 1;",
+    ];
+    for (const sample of cases) {
+      const { unmount } = render(<MarkdownView content={sample} />);
+      unmount();
+    }
+
+    render(
+      <MarkdownView
+        content={[
+          "##### Пятый уровень",
+          "#123 хештег в начале строки",
+          "  ## Заголовок с отступом",
+        ].join("\n")}
+      />,
+    );
+    expect(screen.getByText("Пятый уровень")).toBeTruthy();
+    expect(screen.getByText("#123 хештег в начале строки")).toBeTruthy();
+    expect(screen.getByText("Заголовок с отступом")).toBeTruthy();
+  });
 });

@@ -71,8 +71,8 @@ export const MarkdownView = memo(function MarkdownView({
       continue;
     }
 
-    // Заголовки #..####
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    // Заголовки #..###### (включая возможные ведущие пробелы)
+    const headingMatch = line.match(/^\s*(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       const level = headingMatch[1].length;
       const text = headingMatch[2].trim();
@@ -249,12 +249,17 @@ export const MarkdownView = memo(function MarkdownView({
     while (
       i < lines.length &&
       lines[i].trim() &&
-      !lines[i].trimStart().startsWith("#") &&
+      !/^\s*#{1,6}\s+\S/.test(lines[i]) &&
       !lines[i].trimStart().startsWith("```") &&
       !lines[i].trimStart().startsWith(">") &&
       !/^\s*[-*•]\s+/.test(lines[i]) &&
       !/^\s*\d+[.)]\s+/.test(lines[i])
     ) {
+      para.push(lines[i].trim());
+      i++;
+    }
+    if (para.length === 0) {
+      // Гарантия прогресса цикла на любых неполных маркерах (например, одинокий `#` при стриминге)
       para.push(lines[i].trim());
       i++;
     }
@@ -270,7 +275,11 @@ export const MarkdownView = memo(function MarkdownView({
   return <div className={`space-y-2.5 ${className}`}>{blocks}</div>;
 });
 
-function renderInline(text: string, onSeek: (sec: number) => void): ReactNode[] {
+function renderInline(
+  text: string,
+  onSeek: (sec: number) => void,
+  depth = 0,
+): ReactNode[] {
   const tokenRe =
     /(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\)|\[\d{1,2}:\d{2}(?::\d{2})?\]|\*[^*]+\*)/g;
   const parts = text.split(tokenRe);
@@ -280,7 +289,7 @@ function renderInline(text: string, onSeek: (sec: number) => void): ReactNode[] 
     if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
       return (
         <strong key={idx} className="font-semibold text-foreground">
-          {renderInline(part.slice(2, -2), onSeek)}
+          {depth < 4 ? renderInline(part.slice(2, -2), onSeek, depth + 1) : part.slice(2, -2)}
         </strong>
       );
     }

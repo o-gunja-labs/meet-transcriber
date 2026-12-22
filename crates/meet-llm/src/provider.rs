@@ -16,6 +16,9 @@ const HTTP_TIMEOUT_SECS: u64 = 180;
 const HTTP_MODELS_TIMEOUT_SECS: u64 = 15;
 const CLI_TIMEOUT: Duration = Duration::from_secs(240);
 const CLI_MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CLI_STDERR_BYTES: usize = 256 * 1024;
+const MAX_CLI_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+const CLI_STDOUT_CHANNEL_CAP: usize = 256;
 const HTTP_MAX_RETRIES: u32 = 2;
 const AGY_AUTH_COOLDOWN: Duration = Duration::from_secs(300);
 
@@ -1013,6 +1016,7 @@ fn probe_agy_acp_handshake(
     ]);
     apply_proxy_env(&mut cmd, cfg);
     suppress_cli_browser(&mut cmd);
+    configure_isolated_process_group(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1037,14 +1041,8 @@ fn probe_agy_acp_handshake(
         provider: "agy".into(),
         message: "Не удалось открыть stdout agy acp".into(),
     })?;
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
-    let (tx, rx) = mpsc::channel::<String>();
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -1302,10 +1300,68 @@ fn model_has_effort_suffix(model: Option<&str>) -> bool {
         .any(|suf| m.ends_with(suf))
 }
 
+/// Вычитывает поток до EOF, сохраняя в памяти не более `max_bytes` байт.
+/// Остаток читает и отбрасывает, чтобы дочерний процесс не блокировался на записи в пайп
+/// и не раздувал память при шумном выводе.
+fn drain_stream_capped<R: Read>(mut reader: R, max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max_bytes.min(8192));
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < max_bytes {
+                    let take = (max_bytes - out.len()).min(n);
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn spawn_capped_stderr(
+    stderr: Option<std::process::ChildStderr>,
+) -> Option<std::thread::JoinHandle<String>> {
+    stderr.map(|err| {
+        std::thread::spawn(move || {
+            let buf = drain_stream_capped(err, MAX_CLI_STDERR_BYTES);
+            String::from_utf8_lossy(&buf).trim().to_string()
+        })
+    })
+}
+
+/// На Unix помещает CLI-процесс в собственную группу процессов, чтобы `ChildGuard` мог
+/// завершить всё дерево дочерних процессов (включая MCP-серверы) разом через `kill(-pgid, SIGKILL)`.
+#[allow(unused_variables)]
+fn configure_isolated_process_group(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+}
+
 struct ChildGuard(Child);
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            let pid = self.0.id();
+            if pid > 0 && pid <= i32::MAX as u32 {
+                // SAFETY: `kill(-pgid, SIGKILL)` завершает изолированную группу процессов,
+                // созданную через `configure_isolated_process_group` (`process_group(0)`).
+                unsafe {
+                    kill(-(pid as i32), 9);
+                }
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -1707,6 +1763,7 @@ where
     let session_cwd_str = session_cwd.to_string_lossy().into_owned();
     apply_proxy_env(&mut cmd, cfg);
     suppress_cli_browser(&mut cmd);
+    configure_isolated_process_group(&mut cmd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1733,16 +1790,10 @@ where
         message: "Не удалось открыть stdout agy acp".into(),
     })?;
 
-    // Дренируем stderr, чтобы процесс не заблокировался при большом логе
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+    // Дренируем stderr с лимитом памяти, чтобы процесс не заблокировался при большом логе
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -2728,6 +2779,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
+    configure_isolated_process_group(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -2751,13 +2803,7 @@ where
         provider: "claude".into(),
         message: "Не удалось открыть stdout claude".into(),
     })?;
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
 
     // Отправляем пользовательский промпт в формате stream-json и держим stdin открытым для control_response
     let user_msg = serde_json::json!({
@@ -2772,7 +2818,7 @@ where
         message: "Не удалось передать запрос в claude stream-json".into(),
     })?;
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -2880,6 +2926,7 @@ where
         provider: "claude".into(),
         message: e.to_string(),
     })?;
+    drop(child);
     let stderr = stderr_handle
         .take()
         .and_then(|h| h.join().ok())
@@ -3037,6 +3084,7 @@ fn run_claude_stream_json<FE>(
 where
     FE: FnMut(AssistantStreamEvent),
 {
+    configure_isolated_process_group(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -3063,15 +3111,9 @@ where
         provider: "claude".into(),
         message: "Не удалось открыть stdout claude".into(),
     })?;
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -3120,6 +3162,7 @@ where
         provider: "claude".into(),
         message: e.to_string(),
     })?;
+    drop(child);
     let stderr = stderr_handle
         .take()
         .and_then(|h| h.join().ok())
@@ -3288,6 +3331,7 @@ where
     FE: FnMut(AssistantStreamEvent),
     FC: FnMut(ConsentPrompt) -> bool,
 {
+    configure_isolated_process_group(&mut cmd);
     let mut child = ChildGuard(
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -3306,15 +3350,9 @@ where
         provider: "codex".into(),
         message: "Не удалось открыть stdout codex app-server".into(),
     })?;
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -3838,6 +3876,7 @@ fn run_codex_stream_json<FE>(
 where
     FE: FnMut(AssistantStreamEvent),
 {
+    configure_isolated_process_group(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -3864,15 +3903,9 @@ where
         provider: "codex".into(),
         message: "Не удалось открыть stdout codex".into(),
     })?;
-    let mut stderr_handle = child.0.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).trim().to_string()
-        })
-    });
+    let mut stderr_handle = spawn_capped_stderr(child.0.stderr.take());
 
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(CLI_STDOUT_CHANNEL_CAP);
     std::thread::spawn(move || {
         let reader = BufReader::new(stdout);
         for line in reader.lines().map_while(Result::ok) {
@@ -3931,6 +3964,7 @@ where
         provider: "codex".into(),
         message: e.to_string(),
     })?;
+    drop(child);
     let stderr = stderr_handle
         .take()
         .and_then(|h| h.join().ok())
@@ -3982,6 +4016,7 @@ fn run_cli_with_timeout(
     input: Option<&str>,
     timeout: Duration,
 ) -> Result<String, LlmError> {
+    configure_isolated_process_group(&mut cmd);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -3994,33 +4029,27 @@ fn run_cli_with_timeout(
     } else {
         Stdio::null()
     };
-    let mut child = cmd
-        .stdin(stdin_cfg)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LlmError::Exec {
-            provider: provider.into(),
-            message: e.to_string(),
-        })?;
+    let mut child = ChildGuard(
+        cmd.stdin(stdin_cfg)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| LlmError::Exec {
+                provider: provider.into(),
+                message: e.to_string(),
+            })?,
+    );
 
-    // Дренируем stdout и stderr в отдельных потоках, чтобы большой вывод не заблокировал пайп во время try_wait.
-    let stdout_handle = child.stdout.take().map(|mut out| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
-        })
+    // Дренируем stdout и stderr с лимитом памяти, чтобы большой вывод не заблокировал пайп
+    // и не раздувал RAM во время ожидания завершения процесса.
+    let stdout_handle = child.0.stdout.take().map(|out| {
+        std::thread::spawn(move || drain_stream_capped(out, MAX_CLI_STDOUT_BYTES))
     });
-    let stderr_handle = child.stderr.take().map(|mut err| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
-            buf
-        })
+    let stderr_handle = child.0.stderr.take().map(|err| {
+        std::thread::spawn(move || drain_stream_capped(err, MAX_CLI_STDERR_BYTES))
     });
 
-    if let (Some(data), Some(mut stdin)) = (input, child.stdin.take()) {
+    if let (Some(data), Some(mut stdin)) = (input, child.0.stdin.take()) {
         let bytes = data.as_bytes().to_vec();
         // Записываем stdin в отдельном потоке, чтобы не заблокироваться при большом промпте,
         // а BrokenPipe игнорируем — реальную причину падения покажет stderr.
@@ -4032,12 +4061,11 @@ fn run_cli_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
+        match child.0.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    drop(child);
                     if let Some(h) = stdout_handle {
                         let _ = h.join();
                     }
@@ -4055,8 +4083,7 @@ fn run_cli_with_timeout(
                 std::thread::sleep(Duration::from_millis(50));
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                drop(child);
                 return Err(LlmError::Exec {
                     provider: provider.into(),
                     message: e.to_string(),
@@ -4065,6 +4092,7 @@ fn run_cli_with_timeout(
         }
     };
 
+    drop(child);
     let stdout_bytes = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -5258,5 +5286,15 @@ for line in sys.stdin:
         let body_no_rf = build_openai_body("qwen3:8b", &msgs, true, false, false);
         assert!(body_no_rf.get("response_format").is_none());
         assert!(body_no_rf.get("options").is_none());
+    }
+
+    #[test]
+    fn drain_stream_capped_limits_memory_and_drains_rest() {
+        let payload = vec![b'x'; 1024 * 1024];
+        let mut cursor = std::io::Cursor::new(payload);
+        let kept = drain_stream_capped(&mut cursor, 1024);
+        assert_eq!(kept.len(), 1024);
+        assert!(kept.iter().all(|&b| b == b'x'));
+        assert_eq!(cursor.position(), 1024 * 1024);
     }
 }

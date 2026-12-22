@@ -1,7 +1,7 @@
 {
   "name": "meet-ui",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.2",
   "type": "module",
   "description": "Флагманский интерфейс Meet 1.0 на React 19, shadcn/ui и Tailwind CSS v4",
   "scripts": {
