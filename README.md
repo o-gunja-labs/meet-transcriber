@@ -10,7 +10,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="Лицензия Apache-2.0"></a>
-  <a href="https://github.com/rnv812/meet-transcriber/releases"><img src="https://img.shields.io/github/v/release/rnv812/meet-transcriber?include_prereleases&label=release" alt="Последний выпуск"></a>
+  <a href="https://github.com/o-gunja-labs/meet-transcriber/releases"><img src="https://img.shields.io/github/v/release/o-gunja-labs/meet-transcriber?include_prereleases&label=release" alt="Последний выпуск"></a>
   <img src="https://img.shields.io/badge/platform-macOS%20Apple%20Silicon%20%7C%20Windows%20x64-0078D6" alt="macOS Apple Silicon | Windows x64">
   <img src="https://img.shields.io/badge/core-Rust%20%2B%20ONNX%20%2B%20Tauri%202-F97316" alt="Rust + ONNX + Tauri 2">
 </p>
@@ -66,7 +66,7 @@
 
 ## Установка и переход с 0.6.x
 
-Готовые сборки публикуются на странице [Releases](https://github.com/rnv812/meet-transcriber/releases):
+Готовые сборки публикуются на странице [Releases](https://github.com/o-gunja-labs/meet-transcriber/releases):
 
 - **macOS (Apple Silicon):** скачайте `Meet_<версия>_aarch64.dmg` и перетащите `Meet.app` в «Программы». Пакет подписан тем же сертификатом, что и `0.6.x`, поэтому разрешения macOS сохраняются.
 - **Windows (x64):** запустите `meet_<версия>_x64-setup.exe`.
@@ -75,7 +75,7 @@
 **Совместимость, очистка и откат**
 - Архив встреч (`YYYY-MM-DD_HH-MM/`), база голосов (`voices/*.json`) и `config.json` из `0.6.x` подхватываются напрямую без миграций и остаются обратно совместимыми.
 - Когда убедитесь, что Meet 1.0 работает как нужно, старый Python-движок и прежние модели `0.6.x` (обычно 2–8 ГБ) можно безопасно удалить прямо в приложении: **Настройки → Система → Диагностика → Очистить…**.
-- Для отката на стабильную `0.6.8` достаточно установить [v0.6.8](https://github.com/rnv812/meet-transcriber/releases/tag/v0.6.8) поверх — все записи, включая сделанные в `1.0`, останутся на месте.
+- Для отката на стабильную `0.6.8` достаточно установить [v0.6.8](https://github.com/o-gunja-labs/meet-transcriber/releases/tag/v0.6.8) поверх — все записи, включая сделанные в `1.0`, останутся на месте.
 
 ## Команды CLI
 
@@ -138,4 +138,4 @@ cd app && npm run tauri:dev
 
 **Meet 1.0** is a native desktop app for **macOS (Apple Silicon)** and **Windows (x64)** written in **Rust + ONNX + Tauri 2**. It records meetings on two separate 48 kHz Opus tracks (microphone + system audio via CoreAudio Process Tap / ScreenCaptureKit on macOS and WASAPI loopback on Windows) and transcribes them fully locally with **GigaAM-v4** / **Whisper Turbo**, **Silero VAD**, **Pyannote Segmentation 3.0**, and **WeSpeaker ResNet34** speaker recognition — with zero Python, `uv`, or `ffmpeg` dependencies.
 
-Audio, transcripts, SQLite FTS5 search index, and voice profiles stay on your machine. Optional AI features (summaries, chapters, transcript cleanup, live meeting HUD, and meeting chat) connect to your local CLI tools (`agy`, `claude`, `codex`) or any OpenAI-compatible endpoint (Ollama, LM Studio, OpenRouter). Existing `0.6.x` recordings, voice profiles, and `config.json` are directly compatible and can be rolled back cleanly. Pre-built installers and CLI archives are available on the [Releases](https://github.com/rnv812/meet-transcriber/releases) page under the Apache-2.0 license.
+Audio, transcripts, SQLite FTS5 search index, and voice profiles stay on your machine. Optional AI features (summaries, chapters, transcript cleanup, live meeting HUD, and meeting chat) connect to your local CLI tools (`agy`, `claude`, `codex`) or any OpenAI-compatible endpoint (Ollama, LM Studio, OpenRouter). Existing `0.6.x` recordings, voice profiles, and `config.json` are directly compatible and can be rolled back cleanly. Pre-built installers and CLI archives are available on the [Releases](https://github.com/o-gunja-labs/meet-transcriber/releases) page under the Apache-2.0 license.

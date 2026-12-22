@@ -1273,14 +1273,14 @@ export async function devInvoke<T>(cmd: string, args?: Record<string, unknown>):
         latest: "1.0.0-rc.2",
         has_update: true,
         is_prerelease: true,
-        url: "https://github.com/rnv812/meet-transcriber/releases/tag/v1.0.0-rc.2",
+        url: "https://github.com/o-gunja-labs/meet-transcriber/releases/tag/v1.0.0-rc.2",
         notes: "Обновление с проверкой SHA-256",
         error: null,
         asset_name: "Meet_1.0.0-rc.2_aarch64.dmg",
         asset_url:
-          "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0-rc.2/Meet_1.0.0-rc.2_aarch64.dmg",
+          "https://github.com/o-gunja-labs/meet-transcriber/releases/download/v1.0.0-rc.2/Meet_1.0.0-rc.2_aarch64.dmg",
         checksums_url:
-          "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0-rc.2/SHA256SUMS.txt",
+          "https://github.com/o-gunja-labs/meet-transcriber/releases/download/v1.0.0-rc.2/SHA256SUMS.txt",
         asset_size: 48 * 1024 * 1024,
       } as T;
     case "notify_update_available":

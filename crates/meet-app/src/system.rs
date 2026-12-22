@@ -787,7 +787,7 @@ fn build_update_http_agent(timeout_secs: u64) -> ureq::Agent {
 
 pub fn check_for_updates() -> UpdateInfo {
     let current = app_version().to_string();
-    let url = "https://api.github.com/repos/rnv812/meet-transcriber/releases?per_page=15";
+    let url = "https://api.github.com/repos/o-gunja-labs/meet-transcriber/releases?per_page=15";
     let agent = build_update_http_agent(15);
     let res = agent
         .get(url)
@@ -897,6 +897,14 @@ pub fn compute_file_sha256(path: &Path) -> Result<String, String> {
         .collect())
 }
 
+fn is_allowed_update_url(url: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "https://github.com/o-gunja-labs/meet-transcriber/releases/download/",
+        "https://github.com/rnv812/meet-transcriber/releases/download/",
+    ];
+    ALLOWED_PREFIXES.iter().any(|prefix| url.starts_with(prefix))
+}
+
 /// Скачать установщик релиза, проверить контрольную сумму `SHA256SUMS.txt` и запустить установку.
 pub fn download_and_install_update<F>(
     asset_url: &str,
@@ -907,12 +915,11 @@ pub fn download_and_install_update<F>(
 where
     F: FnMut(UpdateProgress),
 {
-    const ALLOWED_PREFIX: &str = "https://github.com/rnv812/meet-transcriber/releases/download/";
-    if !asset_url.starts_with(ALLOWED_PREFIX) {
+    if !is_allowed_update_url(asset_url) {
         return Err("Адрес файла обновления не принадлежит репозиторию Meet".into());
     }
     if let Some(cu) = checksums_url {
-        if !cu.starts_with(ALLOWED_PREFIX) {
+        if !is_allowed_update_url(cu) {
             return Err("Адрес SHA256SUMS.txt не принадлежит репозиторию Meet".into());
         }
     }
@@ -2426,6 +2433,22 @@ mod tests {
         assert_eq!(parse_windows_reg_path(sample_sz).as_deref(), Some(r"C:\Tools"));
         let empty = "    Path    REG_EXPAND_SZ    \n";
         assert_eq!(parse_windows_reg_path(empty).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn allowed_update_url_accepts_current_and_legacy_repo_only() {
+        assert!(is_allowed_update_url(
+            "https://github.com/o-gunja-labs/meet-transcriber/releases/download/v1.0.1/Meet_1.0.1_aarch64.dmg"
+        ));
+        assert!(is_allowed_update_url(
+            "https://github.com/rnv812/meet-transcriber/releases/download/v1.0.0/Meet_1.0.0_aarch64.dmg"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://github.com/evil/meet-transcriber/releases/download/v1.0.1/Meet.dmg"
+        ));
+        assert!(!is_allowed_update_url(
+            "https://example.com/o-gunja-labs/meet-transcriber/releases/download/v1.0.1/Meet.dmg"
+        ));
     }
 
     #[test]
